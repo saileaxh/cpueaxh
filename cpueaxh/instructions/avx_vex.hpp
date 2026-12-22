@@ -218,6 +218,7 @@ struct AVXPcmpstrResult {
     bool of;
 };
 
+CPUEAXH_TARGET_ATTR("sse4.2")
 static AVXPcmpstrResult avx_execute_pcmpestr(__m128i lhs, int length_a, __m128i rhs, int length_b, uint8_t imm8) {
     AVXPcmpstrResult result = {};
 
@@ -274,6 +275,7 @@ static AVXPcmpstrResult avx_execute_pcmpestr(__m128i lhs, int length_a, __m128i 
 #undef AVX_PCMPESTR_CASE
 }
 
+CPUEAXH_TARGET_ATTR("sse4.2")
 static AVXPcmpstrResult avx_execute_pcmpistr(__m128i lhs, __m128i rhs, uint8_t imm8) {
     AVXPcmpstrResult result = {};
 
@@ -1421,6 +1423,7 @@ static XMMRegister apply_avx_unary_math_ss128(CPU_CONTEXT* ctx, uint8_t opcode, 
     return result;
 }
 
+CPUEAXH_TARGET_ATTR("sse3")
 static XMMRegister apply_avx_haddhsub_ps128(uint8_t opcode, XMMRegister lhs, XMMRegister rhs) {
     __m128 lhs_vec = sse_math_xmm_to_m128(lhs);
     __m128 rhs_vec = sse_math_xmm_to_m128(rhs);
@@ -1435,6 +1438,7 @@ static AVXRegister256 apply_avx_haddhsub_ps256(uint8_t opcode, AVXRegister256 lh
     return result;
 }
 
+CPUEAXH_TARGET_ATTR("sse3")
 static XMMRegister apply_avx_haddhsub_pd128(uint8_t opcode, XMMRegister lhs, XMMRegister rhs) {
     __m128d lhs_vec = sse2_math_pd_xmm_to_m128d(lhs);
     __m128d rhs_vec = sse2_math_pd_xmm_to_m128d(rhs);
@@ -1490,6 +1494,7 @@ static unsigned int avx_host_rounding_mode(uint32_t mxcsr) {
     }
 }
 
+CPUEAXH_TARGET_ATTR("sse4.1")
 static __m128 apply_avx_round_ps_intrinsic(__m128 value, uint8_t imm8, uint32_t mxcsr) {
     if ((imm8 & 0x04) != 0) {
         unsigned int old_mode = _MM_GET_ROUNDING_MODE();
@@ -1506,6 +1511,7 @@ static __m128 apply_avx_round_ps_intrinsic(__m128 value, uint8_t imm8, uint32_t 
     }
 }
 
+CPUEAXH_TARGET_ATTR("sse4.1")
 static __m128d apply_avx_round_pd_intrinsic(__m128d value, uint8_t imm8, uint32_t mxcsr) {
     if ((imm8 & 0x04) != 0) {
         unsigned int old_mode = _MM_GET_ROUNDING_MODE();
@@ -1522,6 +1528,7 @@ static __m128d apply_avx_round_pd_intrinsic(__m128d value, uint8_t imm8, uint32_
     }
 }
 
+CPUEAXH_TARGET_ATTR("sse4.1")
 static __m128 apply_avx_round_ss_intrinsic(__m128 src1, __m128 rhs, uint8_t imm8, uint32_t mxcsr) {
     if ((imm8 & 0x04) != 0) {
         unsigned int old_mode = _MM_GET_ROUNDING_MODE();
@@ -1538,6 +1545,7 @@ static __m128 apply_avx_round_ss_intrinsic(__m128 src1, __m128 rhs, uint8_t imm8
     }
 }
 
+CPUEAXH_TARGET_ATTR("sse4.1")
 static __m128d apply_avx_round_sd_intrinsic(__m128d src1, __m128d rhs, uint8_t imm8, uint32_t mxcsr) {
     if ((imm8 & 0x04) != 0) {
         unsigned int old_mode = _MM_GET_ROUNDING_MODE();
@@ -3672,6 +3680,7 @@ static XMMRegister apply_avx_arith_sd128(CPU_CONTEXT* ctx, uint8_t opcode, XMMRe
     return result;
 }
 
+CPUEAXH_TARGET_ATTR("fma")
 static XMMRegister apply_avx_fmadd_sd128(CPU_CONTEXT* ctx, uint8_t opcode, XMMRegister src1, XMMRegister src2, uint64_t src3_bits) {
     XMMRegister src3 = {};
     src3.low = src3_bits;

@@ -1,8 +1,7 @@
 #pragma once
 
-#include <intrin.h>
-
 #include "cpueaxh.hpp"
+#include "cpueaxh_platform.hpp"
 #include "cpu/def.h"
 #include "memory/manager.hpp"
 #include "cpu/memory.hpp"

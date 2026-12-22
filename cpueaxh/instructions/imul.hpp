@@ -131,7 +131,7 @@ void imul_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint6
         return;
     }
     int64_t high = 0;
-    int64_t low = _mul128(lhs, rhs, &high);
+    int64_t low = cpueaxh_mul128(lhs, rhs, &high);
 
     set_reg64(ctx, REG_RAX, (uint64_t)low);
     set_reg64(ctx, REG_RDX, (uint64_t)high);
@@ -181,7 +181,7 @@ void imul_r64_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, u
         return;
     }
     int64_t high = 0;
-    int64_t low = _mul128(lhs, rhs, &high);
+    int64_t low = cpueaxh_mul128(lhs, rhs, &high);
 
     write_imul_reg_operand(ctx, modrm, 64, (uint64_t)low);
     update_flags_imul(ctx, high != (low < 0 ? -1LL : 0LL));
@@ -230,7 +230,7 @@ void imul_r64_rm64_imm8(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t di
     }
     int64_t factor = (int64_t)imm;
     int64_t high = 0;
-    int64_t low = _mul128(src, factor, &high);
+    int64_t low = cpueaxh_mul128(src, factor, &high);
 
     write_imul_reg_operand(ctx, modrm, 64, (uint64_t)low);
     update_flags_imul(ctx, high != (low < 0 ? -1LL : 0LL));
@@ -279,7 +279,7 @@ void imul_r64_rm64_imm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t d
     }
     int64_t factor = (int64_t)imm;
     int64_t high = 0;
-    int64_t low = _mul128(src, factor, &high);
+    int64_t low = cpueaxh_mul128(src, factor, &high);
 
     write_imul_reg_operand(ctx, modrm, 64, (uint64_t)low);
     update_flags_imul(ctx, high != (low < 0 ? -1LL : 0LL));

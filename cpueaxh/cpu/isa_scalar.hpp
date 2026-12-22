@@ -711,19 +711,7 @@ inline uint64_t isa_pext(uint64_t src, uint64_t mask, int width) {
 }
 
 inline void isa_umul128(uint64_t a, uint64_t b, uint64_t* out_lo, uint64_t* out_hi) {
-#if defined(_M_X64) && !defined(CPUEAXH_PLATFORM_KERNEL)
-    *out_lo = _umul128(a, b, out_hi);
-#else
-    const uint64_t a0 = (uint32_t)a, a1 = a >> 32;
-    const uint64_t b0 = (uint32_t)b, b1 = b >> 32;
-    const uint64_t p00 = a0 * b0;
-    const uint64_t p01 = a0 * b1;
-    const uint64_t p10 = a1 * b0;
-    const uint64_t p11 = a1 * b1;
-    const uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
-    *out_lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
-    *out_hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
-#endif
+    *out_lo = cpueaxh_umul128(a, b, out_hi);
 }
 
 // Execute F3 0F BC (TZCNT) and F3 0F BD (LZCNT).

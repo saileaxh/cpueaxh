@@ -1,7 +1,5 @@
 // instrusments/roundss.hpp - ROUNDSS instruction implementation
 
-#include <intrin.h>
-
 static int decode_roundss_xmm_reg_index(CPU_CONTEXT* ctx, uint8_t modrm) {
     int reg = (modrm >> 3) & 0x07;
     if (ctx->rex_r) {
@@ -85,6 +83,7 @@ static unsigned int roundss_host_rounding_mode(uint32_t mxcsr) {
     }
 }
 
+CPUEAXH_TARGET_ATTR("sse4.1")
 static __m128 apply_roundss_intrinsic(__m128 destination, __m128 source, uint8_t imm8, uint32_t mxcsr) {
     if ((imm8 & 0x04) != 0) {
         unsigned int old_mode = _MM_GET_ROUNDING_MODE();

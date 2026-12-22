@@ -1,7 +1,5 @@
 // instrusments/roundsd.hpp - ROUNDSD instruction implementation
 
-#include <intrin.h>
-
 static int decode_roundsd_xmm_reg_index(CPU_CONTEXT* ctx, uint8_t modrm) {
     int reg = (modrm >> 3) & 0x07;
     if (ctx->rex_r) {
@@ -85,6 +83,7 @@ static unsigned int roundsd_host_rounding_mode(uint32_t mxcsr) {
     }
 }
 
+CPUEAXH_TARGET_ATTR("sse4.1")
 static __m128d apply_roundsd_intrinsic(__m128d destination, __m128d source, uint8_t imm8, uint32_t mxcsr) {
     if ((imm8 & 0x04) != 0) {
         unsigned int old_mode = _MM_GET_ROUNDING_MODE();

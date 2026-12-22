@@ -72,16 +72,16 @@ bool not_rm_atomic(CPU_CONTEXT* ctx, uint8_t modrm, uint64_t mem_addr, int opera
 
         switch (operand_size) {
         case 8:
-            (void)_InterlockedXor8((volatile char*)ptr, (char)0xFF);
+            (void)cpueaxh_atomic_xor8(ptr, 0xFFu);
             return true;
         case 16:
-            (void)_InterlockedXor16((volatile short*)ptr, (short)0xFFFF);
+            (void)cpueaxh_atomic_xor16(ptr, 0xFFFFu);
             return true;
         case 32:
-            (void)_InterlockedXor((volatile long*)ptr, (long)0xFFFFFFFFu);
+            (void)cpueaxh_atomic_xor32(ptr, 0xFFFFFFFFu);
             return true;
         case 64:
-            (void)_InterlockedXor64((volatile __int64*)ptr, (__int64)0xFFFFFFFFFFFFFFFFull);
+            (void)cpueaxh_atomic_xor64(ptr, 0xFFFFFFFFFFFFFFFFULL);
             return true;
         default:
             raise_ud_ctx(ctx);

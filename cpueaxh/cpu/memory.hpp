@@ -563,16 +563,16 @@ inline bool cpu_atomic_compare_exchange_memory(CPU_CONTEXT* ctx, uint64_t addres
     if (ptr) {
         switch (operand_size) {
         case 8:
-            old_value = (uint8_t)_InterlockedCompareExchange8((volatile char*)ptr, (char)desired_value, (char)expected_value);
+            old_value = cpueaxh_atomic_cmpxchg8(ptr, (uint8_t)desired_value, (uint8_t)expected_value);
             break;
         case 16:
-            old_value = (uint16_t)_InterlockedCompareExchange16((volatile short*)ptr, (short)desired_value, (short)expected_value);
+            old_value = cpueaxh_atomic_cmpxchg16(ptr, (uint16_t)desired_value, (uint16_t)expected_value);
             break;
         case 32:
-            old_value = (uint32_t)_InterlockedCompareExchange((volatile long*)ptr, (long)desired_value, (long)expected_value);
+            old_value = cpueaxh_atomic_cmpxchg32(ptr, (uint32_t)desired_value, (uint32_t)expected_value);
             break;
         case 64:
-            old_value = (uint64_t)_InterlockedCompareExchange64((volatile long long*)ptr, (long long)desired_value, (long long)expected_value);
+            old_value = cpueaxh_atomic_cmpxchg64(ptr, desired_value, expected_value);
             break;
         }
         old_value &= mask;

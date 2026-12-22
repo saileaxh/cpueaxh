@@ -170,43 +170,43 @@ bool execute_locked_bt_memory(CPU_CONTEXT* ctx, BitTestOperation operation, uint
 
         switch (operand_size) {
         case 32: {
-            unsigned char carry = 0;
-            const long bit_mask = (long)(1UL << bit_index);
+            bool carry = false;
+            const uint32_t bit_mask = (1u << bit_index);
             switch (operation) {
             case BIT_TEST_OP_BTS:
-                carry = (unsigned char)_interlockedbittestandset((volatile long*)ptr, (long)bit_index);
+                carry = cpueaxh_atomic_bts32(ptr, (uint32_t)bit_index);
                 break;
             case BIT_TEST_OP_BTR:
-                carry = (unsigned char)_interlockedbittestandreset((volatile long*)ptr, (long)bit_index);
+                carry = cpueaxh_atomic_btr32(ptr, (uint32_t)bit_index);
                 break;
             case BIT_TEST_OP_BTC:
-                carry = (unsigned char)((_InterlockedXor((volatile long*)ptr, bit_mask) & bit_mask) != 0);
+                carry = (cpueaxh_atomic_xor32(ptr, bit_mask) & bit_mask) != 0;
                 break;
             default:
                 raise_ud_ctx(ctx);
                 return true;
             }
-            set_flag(ctx, RFLAGS_CF, carry != 0);
+            set_flag(ctx, RFLAGS_CF, carry);
             return true;
         }
         case 64: {
-            unsigned char carry = 0;
-            const __int64 bit_mask = ((__int64)1ULL << bit_index);
+            bool carry = false;
+            const uint64_t bit_mask = (1ULL << bit_index);
             switch (operation) {
             case BIT_TEST_OP_BTS:
-                carry = (unsigned char)_interlockedbittestandset64((volatile __int64*)ptr, (long long)bit_index);
+                carry = cpueaxh_atomic_bts64(ptr, (uint32_t)bit_index);
                 break;
             case BIT_TEST_OP_BTR:
-                carry = (unsigned char)_interlockedbittestandreset64((volatile __int64*)ptr, (long long)bit_index);
+                carry = cpueaxh_atomic_btr64(ptr, (uint32_t)bit_index);
                 break;
             case BIT_TEST_OP_BTC:
-                carry = (unsigned char)((_InterlockedXor64((volatile __int64*)ptr, bit_mask) & bit_mask) != 0);
+                carry = (cpueaxh_atomic_xor64(ptr, bit_mask) & bit_mask) != 0;
                 break;
             default:
                 raise_ud_ctx(ctx);
                 return true;
             }
-            set_flag(ctx, RFLAGS_CF, carry != 0);
+            set_flag(ctx, RFLAGS_CF, carry);
             return true;
         }
         default:

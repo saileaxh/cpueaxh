@@ -90,7 +90,7 @@ inline void execute_xgetbv_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructi
         }
     }
 
-    unsigned __int64 value = _xgetbv(xcr_index);
+    uint64_t value = cpueaxh_host_xgetbv(xcr_index);
     set_reg32(ctx, REG_RAX, (uint32_t)value);
     set_reg32(ctx, REG_RDX, (uint32_t)(value >> 32));
 }

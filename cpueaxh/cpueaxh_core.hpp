@@ -9,8 +9,7 @@
 
 #pragma once
 
-#include <intrin.h>
-
+#include "cpueaxh_platform.hpp"
 #include "cpu/def.h"
 #include "memory/manager.hpp"
 #include "cpu/decoded.hpp"

@@ -1,7 +1,5 @@
 // instrusments/rdtsc.hpp - RDTSC instruction implementation
 
-#include <intrin.h>
-
 static inline bool rdtsc_tsd_forbidden(CPU_CONTEXT* ctx) {
     if (!ctx) {
         return false;
@@ -80,7 +78,7 @@ inline void execute_rdtsc_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructio
         return;
     }
 
-    unsigned __int64 tsc = __rdtsc();
+    uint64_t tsc = cpueaxh_host_rdtsc();
     set_reg32(ctx, REG_RAX, (uint32_t)(tsc & 0xFFFFFFFFULL));
     set_reg32(ctx, REG_RDX, (uint32_t)(tsc >> 32));
 }

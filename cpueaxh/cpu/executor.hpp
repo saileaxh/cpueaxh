@@ -686,31 +686,8 @@ static inline bool cpu_executor_exec_inline_uop(CPU_CONTEXT* ctx, const DecodedI
         return true;
     }
     case DECODED_INLINE_IMUL64_RR: {
-#if defined(_MSC_VER) && defined(_M_X64)
-        __int64 hi = 0;
-        const __int64 lo = _mul128((__int64)ctx->regs[dec->u_dst], (__int64)ctx->regs[dec->u_src], &hi);
-#elif defined(__SIZEOF_INT128__)
-        const __int128 prod = (__int128)(int64_t)ctx->regs[dec->u_dst] * (__int128)(int64_t)ctx->regs[dec->u_src];
-        const int64_t lo = (int64_t)prod;
-        const int64_t hi = (int64_t)(prod >> 64);
-#else
-        const int64_t a = (int64_t)ctx->regs[dec->u_dst];
-        const int64_t b = (int64_t)ctx->regs[dec->u_src];
-        const uint64_t ua = (a < 0) ? (uint64_t)(-(a + 1)) + 1ULL : (uint64_t)a;
-        const uint64_t ub = (b < 0) ? (uint64_t)(-(b + 1)) + 1ULL : (uint64_t)b;
-        const uint64_t a0 = (uint32_t)ua, a1 = ua >> 32;
-        const uint64_t b0 = (uint32_t)ub, b1 = ub >> 32;
-        const uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
-        const uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
-        uint64_t uhi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
-        uint64_t ulo = (uint32_t)p00 | (mid << 32);
-        if ((a < 0) != (b < 0)) {
-            ulo = ~ulo + 1ULL;
-            uhi = ~uhi + (ulo == 0 ? 1ULL : 0ULL);
-        }
-        const int64_t lo = (int64_t)ulo;
-        const int64_t hi = (int64_t)uhi;
-#endif
+        int64_t hi = 0;
+        const int64_t lo = cpueaxh_mul128((int64_t)ctx->regs[dec->u_dst], (int64_t)ctx->regs[dec->u_src], &hi);
         ctx->regs[dec->u_dst] = (uint64_t)lo;
         if (hi != (lo >> 63)) ctx->rflags |= (RFLAGS_CF | RFLAGS_OF);
         else ctx->rflags &= ~(RFLAGS_CF | RFLAGS_OF);
@@ -2289,16 +2266,8 @@ static int cpueaxh_bb_exec_cpp(BBAsmExecFrame* frame) {
         case BB_OP_SHIFT64_RI: cpu_apply_shift64_const(ctx, op->u_op, op->u_dst, op->u_src); ++op; continue;
         case BB_OP_SHIFT32_RI: cpu_apply_shift32_const(ctx, op->u_op, op->u_dst, op->u_src); ++op; continue;
         case BB_OP_IMUL64_RR: {
-#if defined(_MSC_VER) && defined(_M_X64)
-            __int64 hi = 0;
-            const __int64 lo = _mul128((__int64)regs[op->u_dst], (__int64)regs[op->u_src], &hi);
-#elif defined(__SIZEOF_INT128__)
-            const __int128 prod = (__int128)(int64_t)regs[op->u_dst] * (__int128)(int64_t)regs[op->u_src];
-            const int64_t lo = (int64_t)prod;
-            const int64_t hi = (int64_t)(prod >> 64);
-#else
-            return bounce_slow(0u, 0);
-#endif
+            int64_t hi = 0;
+            const int64_t lo = cpueaxh_mul128((int64_t)regs[op->u_dst], (int64_t)regs[op->u_src], &hi);
             regs[op->u_dst] = (uint64_t)lo;
             if (hi != (lo >> 63)) ctx->rflags |= (RFLAGS_CF | RFLAGS_OF);
             else ctx->rflags &= ~(RFLAGS_CF | RFLAGS_OF);

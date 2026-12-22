@@ -130,26 +130,26 @@ void execute_rdrand_register(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     set_flag(ctx, RFLAGS_PF, false);
 
     if (inst->operand_size == 64) {
-        unsigned __int64 value = 0;
-        unsigned char ok = _rdrand64_step(&value);
-        set_reg64(ctx, rm, ok ? (uint64_t)value : 0ULL);
-        set_flag(ctx, RFLAGS_CF, ok != 0);
+        uint64_t value = 0;
+        const bool ok = cpueaxh_host_rdrand64(&value);
+        set_reg64(ctx, rm, ok ? value : 0ULL);
+        set_flag(ctx, RFLAGS_CF, ok);
         return;
     }
 
     if (inst->operand_size == 32) {
-        unsigned int value = 0;
-        unsigned char ok = _rdrand32_step(&value);
-        set_reg32(ctx, rm, ok ? (uint32_t)value : 0U);
-        set_flag(ctx, RFLAGS_CF, ok != 0);
+        uint32_t value = 0;
+        const bool ok = cpueaxh_host_rdrand32(&value);
+        set_reg32(ctx, rm, ok ? value : 0U);
+        set_flag(ctx, RFLAGS_CF, ok);
         return;
     }
 
     if (inst->operand_size == 16) {
-        unsigned short value = 0;
-        unsigned char ok = _rdrand16_step(&value);
-        set_reg16(ctx, rm, ok ? (uint16_t)value : 0U);
-        set_flag(ctx, RFLAGS_CF, ok != 0);
+        uint16_t value = 0;
+        const bool ok = cpueaxh_host_rdrand16(&value);
+        set_reg16(ctx, rm, ok ? value : 0U);
+        set_flag(ctx, RFLAGS_CF, ok);
         return;
     }
 

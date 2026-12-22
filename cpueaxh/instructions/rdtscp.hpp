@@ -1,7 +1,5 @@
 // instrusments/rdtscp.hpp - RDTSCP instruction implementation
 
-#include <intrin.h>
-
 static inline bool cpu_has_rdtscp_feature() {
     int cpu_info[4] = {};
     cpu_query_cpuid(cpu_info, 0x80000000u, 0);
@@ -90,8 +88,8 @@ inline void execute_rdtscp_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructi
         return;
     }
 
-    unsigned int tsc_aux = 0;
-    unsigned __int64 tsc = __rdtscp(&tsc_aux);
+    uint32_t tsc_aux = 0;
+    uint64_t tsc = cpueaxh_host_rdtscp(&tsc_aux);
     set_reg32(ctx, REG_RAX, (uint32_t)(tsc & 0xFFFFFFFFULL));
     set_reg32(ctx, REG_RDX, (uint32_t)(tsc >> 32));
     set_reg32(ctx, REG_RCX, ctx->processor_id);

@@ -93,6 +93,7 @@ static XMMRegister aesenc_m128i_to_xmm(__m128i value) {
     return result;
 }
 
+CPUEAXH_TARGET_ATTR("aes")
 static XMMRegister apply_aes_round128(XMMRegister state, XMMRegister round_key, bool is_last_round) {
     __m128i state_value = aesenc_xmm_to_m128i(state);
     __m128i round_key_value = aesenc_xmm_to_m128i(round_key);
@@ -101,6 +102,7 @@ static XMMRegister apply_aes_round128(XMMRegister state, XMMRegister round_key, 
         : _mm_aesenc_si128(state_value, round_key_value));
 }
 
+CPUEAXH_TARGET_ATTR("aes")
 static XMMRegister apply_aesdec_round128(XMMRegister state, XMMRegister round_key, bool is_last_round) {
     __m128i state_value = aesenc_xmm_to_m128i(state);
     __m128i round_key_value = aesenc_xmm_to_m128i(round_key);

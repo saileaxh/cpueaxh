@@ -101,7 +101,7 @@ void mul_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint64_t high = 0;
-    uint64_t low = _umul128(lhs, rhs, &high);
+    uint64_t low = cpueaxh_umul128(lhs, rhs, &high);
 
     set_reg64(ctx, REG_RAX, low);
     set_reg64(ctx, REG_RDX, high);

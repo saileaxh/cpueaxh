@@ -1,5 +1,6 @@
 // instrusments/aesimc.hpp - AESIMC/VAESIMC implementation
 
+CPUEAXH_TARGET_ATTR("aes")
 static XMMRegister apply_aesimc128(XMMRegister source) {
     return aesenc_m128i_to_xmm(_mm_aesimc_si128(aesenc_xmm_to_m128i(source)));
 }

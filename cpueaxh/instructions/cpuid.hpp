@@ -1,7 +1,5 @@
 // instrusments/cpuid.hpp - CPUID instruction implementation
 
-#include <intrin.h>
-
 struct CPUID_CACHE_ENTRY {
     bool valid;
     uint32_t leaf;
@@ -29,7 +27,7 @@ static void cpu_query_cpuid(int out[4], uint32_t leaf, uint32_t subleaf) {
     }
 
     int values[4] = {};
-    __cpuidex(values, (int)leaf, (int)subleaf);
+    cpueaxh_host_cpuidex(values, (int)leaf, (int)subleaf);
 
     for (int index = 0; index < (int)(sizeof(g_cpuid_cache) / sizeof(g_cpuid_cache[0])); index++) {
         if (g_cpuid_cache[index].valid) {
