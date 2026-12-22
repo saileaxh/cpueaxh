@@ -225,18 +225,15 @@ inline void cpu_try_execute_rep_bulk64(
                 CPUEAXH_MEMSET(dst_host, 0, chunk_bytes);
             }
             else if (elem_size == 2u) {
-                uint16_t __unaligned* p = reinterpret_cast<uint16_t __unaligned*>(dst_host);
                 const uint16_t v = (uint16_t)acc_val;
-                for (uint64_t k = 0; k < chunk_elems; ++k) p[k] = v;
+                for (uint64_t k = 0; k < chunk_elems; ++k) CPUEAXH_MEMCPY(dst_host + k * 2u, &v, 2u);
             }
             else if (elem_size == 4u) {
-                uint32_t __unaligned* p = reinterpret_cast<uint32_t __unaligned*>(dst_host);
                 const uint32_t v = (uint32_t)acc_val;
-                for (uint64_t k = 0; k < chunk_elems; ++k) p[k] = v;
+                for (uint64_t k = 0; k < chunk_elems; ++k) CPUEAXH_MEMCPY(dst_host + k * 4u, &v, 4u);
             }
             else {
-                uint64_t __unaligned* p = reinterpret_cast<uint64_t __unaligned*>(dst_host);
-                for (uint64_t k = 0; k < chunk_elems; ++k) p[k] = acc_val;
+                for (uint64_t k = 0; k < chunk_elems; ++k) CPUEAXH_MEMCPY(dst_host + k * 8u, &acc_val, 8u);
             }
             mm_notify_guest_write(ctx->mem_mgr, dest_addr, chunk_bytes);
             rdi += (uint64_t)chunk_bytes;

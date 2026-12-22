@@ -34,7 +34,9 @@ uint64_t cpueaxh_platform_now_us() {
 extern "C" int _fltused = 0;
 #endif
 
+#if defined(_MSC_VER) && defined(_M_X64)
 extern "C" cpueaxh_err cpueaxh_host_call_asm(cpueaxh_x86_context* context, cpueaxh_cb_host_bridge_t bridge, void* bridge_block);
+#endif
 
 // Keep host_bridge.asm hardcoded offsets in lockstep with cpueaxh_x86_context.
 static_assert(offsetof(cpueaxh_x86_context, regs) == 0, "host_bridge.asm CTX_RAX offset mismatch");
@@ -1858,7 +1860,7 @@ extern "C" cpueaxh_err cpueaxh_exception_clear(cpueaxh_engine* engine) {
 }
 
 static bool cpueaxh_host_supports_avx() {
-#if defined(_M_X64) || defined(_M_IX86)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     int regs[4] = {};
     __cpuid(regs, 1);
     const int needed = (1 << 27) | (1 << 28); // OSXSAVE | AVX
@@ -1878,6 +1880,7 @@ extern "C" cpueaxh_err cpueaxh_host_call(cpueaxh_engine* engine, cpueaxh_cb_host
         return error != CPUEAXH_ERR_OK ? error : CPUEAXH_ERR_ARG;
     }
 
+#if defined(_MSC_VER) && defined(_M_X64)
     CPUEAXH_HOST_BRIDGE_BLOCK fallback_block = {};
     CPUEAXH_HOST_BRIDGE_BLOCK* block = engine->active_bridge_block ? engine->active_bridge_block : &fallback_block;
     block->has_avx = engine->host_has_avx ? 1ULL : 0ULL;
@@ -1889,6 +1892,9 @@ extern "C" cpueaxh_err cpueaxh_host_call(cpueaxh_engine* engine, cpueaxh_cb_host
         cpueaxh_context_in(&engine->context, &context);
     }
     return error;
+#else
+    return CPUEAXH_ERR_MODE;
+#endif
 }
 
 extern "C" cpueaxh_err cpueaxh_hook_add(cpueaxh_engine* engine, cpueaxh_hook* out_hook, uint32_t type, void* callback, void* user_data, uint64_t begin, uint64_t end) {
