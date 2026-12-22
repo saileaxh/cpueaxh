@@ -2542,12 +2542,14 @@ static inline void cpu_fast_tlb_flush_all(CPU_CONTEXT* ctx) {
     }
 }
 
+static constexpr uint64_t CPU_FAST_TLB_GEN_DISABLED = ~0ULL;
+
 static inline void cpu_fast_tlb_sync(CPU_CONTEXT* ctx) {
     MEMORY_MANAGER* const mem_mgr = ctx->mem_mgr;
     if ((ctx->active_hook_mask & CPU_MEM_CALLBACK_HOOKS_MASK) != 0 || mem_mgr->patch_count != 0) {
-        if (ctx->fast_tlb_gen != 0) {
+        if (ctx->fast_tlb_gen != CPU_FAST_TLB_GEN_DISABLED) {
             cpu_fast_tlb_flush_all(ctx);
-            ctx->fast_tlb_gen = 0;
+            ctx->fast_tlb_gen = CPU_FAST_TLB_GEN_DISABLED;
         }
         return;
     }

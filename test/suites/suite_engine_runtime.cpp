@@ -811,6 +811,39 @@ bool test_demand_zero_fast_tlb_coherency(TestContext& tctx) {
         " rax3=" + to_hex64(rax3) + " rcx3=" + to_hex64(rcx3));
 }
 
+bool test_null_page_unmapped_hook_fast_tlb(TestContext& tctx) {
+    if (!tctx.should_run_case("null_page_unmapped_hook_fast_tlb")) return true;
+    cpueaxh_engine* eng = nullptr;
+    cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng);
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+
+    const std::uint64_t kCode = 0x100000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    // 48 8B 47 08 : mov rax, [rdi+8]  (with rdi=0 -> reads unmapped 0x8)
+    const std::uint8_t code[] = { 0x48, 0x8B, 0x47, 0x08, 0x90 };
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+
+    struct UnmappedState { int hits = 0; std::uint64_t last_addr = 0; } st;
+    auto cb = +[](cpueaxh_engine*, uint32_t, uint64_t addr, size_t, uint64_t, void* ud) -> int {
+        auto* s = static_cast<UnmappedState*>(ud);
+        s->hits++;
+        s->last_addr = addr;
+        return 0; // do not recover -> raise unmapped error
+    };
+    cpueaxh_hook hh = 0;
+    cpueaxh_hook_add(eng, &hh, CPUEAXH_HOOK_MEM_READ_UNMAPPED, reinterpret_cast<void*>(cb), &st, 1, 0);
+
+    std::uint64_t rdi = 0;
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &rdi);
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + 4, 0, 0);
+    cpueaxh_close(eng);
+
+    bool ok = (err != CPUEAXH_ERR_OK && st.hits == 1 && st.last_addr == 8ULL);
+    return tctx.check(ok, "null_page_unmapped_hook_fast_tlb",
+        "err=" + std::to_string(err) + " hits=" + std::to_string(st.hits) + " addr=" + to_hex64(st.last_addr));
+}
+
 } // namespace
 
 bool run_suite_engine_runtime(TestContext& ctx) {
@@ -827,6 +860,8 @@ bool run_suite_engine_runtime(TestContext& ctx) {
     ok = test_memory_footprint_and_demand_zero(ctx) && ok;
     if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
     ok = test_demand_zero_fast_tlb_coherency(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_null_page_unmapped_hook_fast_tlb(ctx) && ok;
     ctx.end_suite();
     return ok;
 }

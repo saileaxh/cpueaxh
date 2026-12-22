@@ -41,4 +41,14 @@ void init_cpu_context(CPU_CONTEXT* ctx, MEMORY_MANAGER* mem_mgr, bool start_in_c
     // so leave the cache invalid here -- the first cpu_inst_cache_mode_key
     // call after init will recompute and prime it from the final state.
     ctx->cached_mode_key_valid = 0;
+
+    // Sentinel page_tag = 1ULL (non-page-aligned) so zero-initialized slot 0
+    // can never falsely match guest page 0x0 even before the first sync.
+    for (size_t k = 0; k < CPU_FAST_TLB_SIZE; ++k) {
+        ctx->fast_tlb_r[k].page_tag = 1ULL;
+        ctx->fast_tlb_r[k].addend   = 0;
+        ctx->fast_tlb_w[k].page_tag = 1ULL;
+        ctx->fast_tlb_w[k].addend   = 0;
+    }
+    ctx->fast_tlb_gen = 0;
 }
