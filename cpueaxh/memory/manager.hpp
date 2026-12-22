@@ -1199,6 +1199,16 @@ inline bool mm_query_physical(MEMORY_MANAGER* mgr, uint64_t phys_address, MM_ACC
                 }
                 region->pages[page_idx] = host_page;
                 mgr->committed_page_count++;
+                if (mgr->paging_enabled) {
+                    mm_flush_tlb(mgr, false);
+                }
+                else {
+                    mgr->tlb_generation++;
+                    const size_t zero_slot = mm_cache_slot(page_base);
+                    if (mgr->page_cache[zero_slot].valid && mgr->page_cache[zero_slot].page_base == page_base) {
+                        mgr->page_cache[zero_slot].valid = 0;
+                    }
+                }
             }
             else {
                 host_page = const_cast<uint8_t*>(mm_shared_zero_page());

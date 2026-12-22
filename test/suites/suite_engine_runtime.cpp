@@ -751,6 +751,66 @@ bool test_memory_footprint_and_demand_zero(TestContext& tctx) {
     return tctx.check(ok, "memory_demand_zero_split_and_cache_trim", d.str());
 }
 
+bool test_demand_zero_fast_tlb_coherency(TestContext& tctx) {
+    if (!tctx.should_run_case("demand_zero_fast_tlb_coherency")) return true;
+    cpueaxh_engine* eng = nullptr;
+    cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng);
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kData = 0x400000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+    cpueaxh_mem_map(eng, kData, 0x2000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE);
+
+    // 0x100000: 48 8B 47 08    mov rax, [rdi+8]
+    // 0x100004: 48 8B 4F 08    mov rcx, [rdi+8]   (hits FastTLB_R on demand-zero page)
+    // 0x100008: 90             nop
+    const std::uint8_t read_code[] = { 0x48, 0x8B, 0x47, 0x08, 0x48, 0x8B, 0x4F, 0x08, 0x90 };
+    cpueaxh_mem_write(eng, kCode, read_code, sizeof(read_code));
+
+    std::uint64_t rdi = kData, rax = 1, rcx = 1;
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &rdi);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RAX, &rax);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RCX, &rcx);
+
+    cpueaxh_err e1 = cpueaxh_emu_start(eng, kCode, kCode + 8, 0, 0);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &rax);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RCX, &rcx);
+
+    // Now commit the demand-zero page externally via cpueaxh_mem_write, then re-run
+    // the exact same BB. FastTLB_R must NOT return stale 0 from shared_zero_page!
+    const std::uint64_t kMagic = 0x1122334455667788ULL;
+    cpueaxh_mem_write(eng, kData + 8, &kMagic, sizeof(kMagic));
+    std::uint64_t rax2 = 0, rcx2 = 0;
+    cpueaxh_err e2 = cpueaxh_emu_start(eng, kCode, kCode + 8, 0, 0);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &rax2);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RCX, &rcx2);
+
+    // Also test read -> write -> read on a second demand-zero page inside one BB.
+    // 0x100020: 48 8B 47 08    mov rax, [rdi+8]
+    // 0x100024: 48 89 5F 08    mov [rdi+8], rbx
+    // 0x100028: 48 8B 4F 08    mov rcx, [rdi+8]
+    const std::uint8_t rw_code[] = { 0x48, 0x8B, 0x47, 0x08, 0x48, 0x89, 0x5F, 0x08, 0x48, 0x8B, 0x4F, 0x08, 0x90 };
+    cpueaxh_mem_write(eng, kCode + 0x20, rw_code, sizeof(rw_code));
+    std::uint64_t rdi2 = kData + 0x1000, rbx = 0xDEADBEEFCAFEBABEULL, rax3 = 1, rcx3 = 0;
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &rdi2);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RBX, &rbx);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RAX, &rax3);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RCX, &rcx3);
+    cpueaxh_err e3 = cpueaxh_emu_start(eng, kCode + 0x20, kCode + 0x2C, 0, 0);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &rax3);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RCX, &rcx3);
+
+    cpueaxh_close(eng);
+
+    bool ok = (e1 == CPUEAXH_ERR_OK && rax == 0 && rcx == 0 &&
+               e2 == CPUEAXH_ERR_OK && rax2 == kMagic && rcx2 == kMagic &&
+               e3 == CPUEAXH_ERR_OK && rax3 == 0 && rcx3 == rbx);
+    return tctx.check(ok, "demand_zero_fast_tlb_coherency",
+        "rax=" + to_hex64(rax) + " rax2=" + to_hex64(rax2) + " rcx2=" + to_hex64(rcx2) +
+        " rax3=" + to_hex64(rax3) + " rcx3=" + to_hex64(rcx3));
+}
+
 } // namespace
 
 bool run_suite_engine_runtime(TestContext& ctx) {
@@ -765,6 +825,8 @@ bool run_suite_engine_runtime(TestContext& ctx) {
     ok = test_escape_architecture_torture(ctx) && ok;
     if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
     ok = test_memory_footprint_and_demand_zero(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_demand_zero_fast_tlb_coherency(ctx) && ok;
     ctx.end_suite();
     return ok;
 }

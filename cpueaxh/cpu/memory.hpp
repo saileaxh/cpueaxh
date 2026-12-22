@@ -169,7 +169,7 @@ inline uint8_t* cpu_try_fast_page_ptr(CPU_CONTEXT* ctx, uint64_t address, size_t
     }
     const uint64_t page_base = address & CPUEAXH_PAGE_MASK;
     const MM_PAGE_CACHE_ENTRY* const entry = &mgr->page_cache[mm_cache_slot(address)];
-    if (!entry->valid || entry->page_base != page_base || (entry->perms & access) == 0) {
+    if (!entry->valid || entry->page_base != page_base || !entry->host_page || (entry->perms & access) == 0) {
         return NULL;
     }
     if (ctx->cpl == 3 && (entry->cpu_attrs & MM_CPU_ATTR_USER) == 0) {

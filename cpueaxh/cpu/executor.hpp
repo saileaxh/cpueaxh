@@ -2567,7 +2567,7 @@ static inline void cpu_fast_tlb_try_fill(CPU_CONTEXT* ctx, uint64_t addr, bool i
     }
     const uint64_t page_base = addr & CPUEAXH_PAGE_MASK;
     const MM_PAGE_CACHE_ENTRY* const e = &mem_mgr->page_cache[mm_cache_slot(addr)];
-    if (!e->valid || e->page_base != page_base) {
+    if (!e->valid || e->page_base != page_base || !e->host_page) {
         return;
     }
     if (ctx->cpl == 3u && (e->cpu_attrs & MM_CPU_ATTR_USER) == 0) {
