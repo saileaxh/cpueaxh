@@ -34,6 +34,22 @@ CTX_XMM12  EQU 336
 CTX_XMM13  EQU 352
 CTX_XMM14  EQU 368
 CTX_XMM15  EQU 384
+CTX_YMM_UPPER0  EQU 400
+CTX_YMM_UPPER1  EQU 416
+CTX_YMM_UPPER2  EQU 432
+CTX_YMM_UPPER3  EQU 448
+CTX_YMM_UPPER4  EQU 464
+CTX_YMM_UPPER5  EQU 480
+CTX_YMM_UPPER6  EQU 496
+CTX_YMM_UPPER7  EQU 512
+CTX_YMM_UPPER8  EQU 528
+CTX_YMM_UPPER9  EQU 544
+CTX_YMM_UPPER10 EQU 560
+CTX_YMM_UPPER11 EQU 576
+CTX_YMM_UPPER12 EQU 592
+CTX_YMM_UPPER13 EQU 608
+CTX_YMM_UPPER14 EQU 624
+CTX_YMM_UPPER15 EQU 640
 ; mxcsr lives after xmm[16] (144..400), ymm_upper[16] (400..656),
 ; zmm_upper[16] (656..1168), opmask[8] (1168..1232) and mm[8]
 ; (1232..1296) in cpueaxh_x86_context. The previous value (720)
@@ -48,6 +64,7 @@ BLOCK_SAVED_STACK0 EQU 24
 BLOCK_SAVED_STACK1 EQU 32
 BLOCK_SAVED_STACK2 EQU 40
 BLOCK_SAVED_RAX    EQU 48
+BLOCK_HAS_AVX      EQU 56
 
 LOCAL_XMM0   EQU 0
 LOCAL_XMM1   EQU 16
@@ -66,7 +83,23 @@ LOCAL_XMM13  EQU 208
 LOCAL_XMM14  EQU 224
 LOCAL_XMM15  EQU 240
 LOCAL_MXCSR  EQU 256
-LOCAL_SIZE   EQU 272
+LOCAL_YMM_UPPER0  EQU 272
+LOCAL_YMM_UPPER1  EQU 288
+LOCAL_YMM_UPPER2  EQU 304
+LOCAL_YMM_UPPER3  EQU 320
+LOCAL_YMM_UPPER4  EQU 336
+LOCAL_YMM_UPPER5  EQU 352
+LOCAL_YMM_UPPER6  EQU 368
+LOCAL_YMM_UPPER7  EQU 384
+LOCAL_YMM_UPPER8  EQU 400
+LOCAL_YMM_UPPER9  EQU 416
+LOCAL_YMM_UPPER10 EQU 432
+LOCAL_YMM_UPPER11 EQU 448
+LOCAL_YMM_UPPER12 EQU 464
+LOCAL_YMM_UPPER13 EQU 480
+LOCAL_YMM_UPPER14 EQU 496
+LOCAL_YMM_UPPER15 EQU 512
+LOCAL_SIZE        EQU 528
 
 .code
 
@@ -106,6 +139,25 @@ cpueaxh_host_call_asm PROC
     movdqu xmmword ptr [rsp + LOCAL_XMM14], xmm14
     movdqu xmmword ptr [rsp + LOCAL_XMM15], xmm15
     stmxcsr dword ptr [rsp + LOCAL_MXCSR]
+    cmp qword ptr [r8 + BLOCK_HAS_AVX], 0
+    je skip_save_host_ymm
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER0], ymm0, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER1], ymm1, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER2], ymm2, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER3], ymm3, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER4], ymm4, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER5], ymm5, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER6], ymm6, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER7], ymm7, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER8], ymm8, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER9], ymm9, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER10], ymm10, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER11], ymm11, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER12], ymm12, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER13], ymm13, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER14], ymm14, 1
+    vextractf128 xmmword ptr [rsp + LOCAL_YMM_UPPER15], ymm15, 1
+skip_save_host_ymm:
 
     mov qword ptr [r8 + BLOCK_HOST_RSP], rsp
     mov qword ptr [r8 + BLOCK_CTXPTR], rcx
@@ -139,6 +191,25 @@ cpueaxh_host_call_asm PROC
     movdqu xmm13, xmmword ptr [rcx + CTX_XMM13]
     movdqu xmm14, xmmword ptr [rcx + CTX_XMM14]
     movdqu xmm15, xmmword ptr [rcx + CTX_XMM15]
+    cmp qword ptr [r8 + BLOCK_HAS_AVX], 0
+    je skip_load_guest_ymm
+    vinsertf128 ymm0, ymm0, xmmword ptr [rcx + CTX_YMM_UPPER0], 1
+    vinsertf128 ymm1, ymm1, xmmword ptr [rcx + CTX_YMM_UPPER1], 1
+    vinsertf128 ymm2, ymm2, xmmword ptr [rcx + CTX_YMM_UPPER2], 1
+    vinsertf128 ymm3, ymm3, xmmword ptr [rcx + CTX_YMM_UPPER3], 1
+    vinsertf128 ymm4, ymm4, xmmword ptr [rcx + CTX_YMM_UPPER4], 1
+    vinsertf128 ymm5, ymm5, xmmword ptr [rcx + CTX_YMM_UPPER5], 1
+    vinsertf128 ymm6, ymm6, xmmword ptr [rcx + CTX_YMM_UPPER6], 1
+    vinsertf128 ymm7, ymm7, xmmword ptr [rcx + CTX_YMM_UPPER7], 1
+    vinsertf128 ymm8, ymm8, xmmword ptr [rcx + CTX_YMM_UPPER8], 1
+    vinsertf128 ymm9, ymm9, xmmword ptr [rcx + CTX_YMM_UPPER9], 1
+    vinsertf128 ymm10, ymm10, xmmword ptr [rcx + CTX_YMM_UPPER10], 1
+    vinsertf128 ymm11, ymm11, xmmword ptr [rcx + CTX_YMM_UPPER11], 1
+    vinsertf128 ymm12, ymm12, xmmword ptr [rcx + CTX_YMM_UPPER12], 1
+    vinsertf128 ymm13, ymm13, xmmword ptr [rcx + CTX_YMM_UPPER13], 1
+    vinsertf128 ymm14, ymm14, xmmword ptr [rcx + CTX_YMM_UPPER14], 1
+    vinsertf128 ymm15, ymm15, xmmword ptr [rcx + CTX_YMM_UPPER15], 1
+skip_load_guest_ymm:
 
     mov rax, qword ptr [rcx + CTX_RFLAGS]
     push rax
@@ -209,6 +280,25 @@ cpueaxh_host_bridge_resume LABEL PROC
     movdqu xmmword ptr [r10 + CTX_XMM13], xmm13
     movdqu xmmword ptr [r10 + CTX_XMM14], xmm14
     movdqu xmmword ptr [r10 + CTX_XMM15], xmm15
+    cmp qword ptr [r11 + BLOCK_HAS_AVX], 0
+    je skip_save_guest_ymm
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER0], ymm0, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER1], ymm1, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER2], ymm2, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER3], ymm3, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER4], ymm4, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER5], ymm5, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER6], ymm6, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER7], ymm7, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER8], ymm8, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER9], ymm9, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER10], ymm10, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER11], ymm11, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER12], ymm12, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER13], ymm13, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER14], ymm14, 1
+    vextractf128 xmmword ptr [r10 + CTX_YMM_UPPER15], ymm15, 1
+skip_save_guest_ymm:
 
     mov rax, qword ptr [r11 + BLOCK_SAVED_STACK0]
     mov qword ptr [rsp], rax
@@ -236,6 +326,25 @@ cpueaxh_host_bridge_resume LABEL PROC
     movdqu xmm13, xmmword ptr [rsp + LOCAL_XMM13]
     movdqu xmm14, xmmword ptr [rsp + LOCAL_XMM14]
     movdqu xmm15, xmmword ptr [rsp + LOCAL_XMM15]
+    cmp qword ptr [r11 + BLOCK_HAS_AVX], 0
+    je skip_restore_host_ymm
+    vinsertf128 ymm0, ymm0, xmmword ptr [rsp + LOCAL_YMM_UPPER0], 1
+    vinsertf128 ymm1, ymm1, xmmword ptr [rsp + LOCAL_YMM_UPPER1], 1
+    vinsertf128 ymm2, ymm2, xmmword ptr [rsp + LOCAL_YMM_UPPER2], 1
+    vinsertf128 ymm3, ymm3, xmmword ptr [rsp + LOCAL_YMM_UPPER3], 1
+    vinsertf128 ymm4, ymm4, xmmword ptr [rsp + LOCAL_YMM_UPPER4], 1
+    vinsertf128 ymm5, ymm5, xmmword ptr [rsp + LOCAL_YMM_UPPER5], 1
+    vinsertf128 ymm6, ymm6, xmmword ptr [rsp + LOCAL_YMM_UPPER6], 1
+    vinsertf128 ymm7, ymm7, xmmword ptr [rsp + LOCAL_YMM_UPPER7], 1
+    vinsertf128 ymm8, ymm8, xmmword ptr [rsp + LOCAL_YMM_UPPER8], 1
+    vinsertf128 ymm9, ymm9, xmmword ptr [rsp + LOCAL_YMM_UPPER9], 1
+    vinsertf128 ymm10, ymm10, xmmword ptr [rsp + LOCAL_YMM_UPPER10], 1
+    vinsertf128 ymm11, ymm11, xmmword ptr [rsp + LOCAL_YMM_UPPER11], 1
+    vinsertf128 ymm12, ymm12, xmmword ptr [rsp + LOCAL_YMM_UPPER12], 1
+    vinsertf128 ymm13, ymm13, xmmword ptr [rsp + LOCAL_YMM_UPPER13], 1
+    vinsertf128 ymm14, ymm14, xmmword ptr [rsp + LOCAL_YMM_UPPER14], 1
+    vinsertf128 ymm15, ymm15, xmmword ptr [rsp + LOCAL_YMM_UPPER15], 1
+skip_restore_host_ymm:
 
     add rsp, LOCAL_SIZE
     pop r15

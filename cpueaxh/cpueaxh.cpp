@@ -1,5 +1,32 @@
 #include "cpueaxh.hpp"
-#include "cpueaxh_internal.hpp"
+#include "cpueaxh_core.hpp"
+
+#if defined(_WIN32) && !defined(CPUEAXH_PLATFORM_KERNEL) && !defined(_KERNEL_MODE) && !defined(_NTDDK_) && !defined(_WDM_INCLUDED_) && !defined(_NTIFS_)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+uint64_t cpueaxh_platform_now_us() {
+    static LARGE_INTEGER cached_freq = {};
+    if (cached_freq.QuadPart == 0) {
+        LARGE_INTEGER f = {};
+        if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+            cached_freq = f;
+        }
+        else {
+            return 0;
+        }
+    }
+    LARGE_INTEGER counter = {};
+    if (!QueryPerformanceCounter(&counter) || counter.QuadPart < 0) {
+        return 0;
+    }
+    const uint64_t c = (uint64_t)counter.QuadPart;
+    const uint64_t f = (uint64_t)cached_freq.QuadPart;
+    return (c / f) * 1000000ULL + ((c % f) * 1000000ULL) / f;
+}
+#endif
 
 #define CPUEAXH_MAX_HOOKS 64
 
@@ -9,6 +36,14 @@ extern "C" int _fltused = 0;
 
 extern "C" cpueaxh_err cpueaxh_host_call_asm(cpueaxh_x86_context* context, cpueaxh_cb_host_bridge_t bridge, void* bridge_block);
 
+// Keep host_bridge.asm hardcoded offsets in lockstep with cpueaxh_x86_context.
+static_assert(offsetof(cpueaxh_x86_context, regs) == 0, "host_bridge.asm CTX_RAX offset mismatch");
+static_assert(offsetof(cpueaxh_x86_context, rip) == 128, "host_bridge.asm CTX_RIP offset mismatch");
+static_assert(offsetof(cpueaxh_x86_context, rflags) == 136, "host_bridge.asm CTX_RFLAGS offset mismatch");
+static_assert(offsetof(cpueaxh_x86_context, xmm) == 144, "host_bridge.asm CTX_XMM0 offset mismatch");
+static_assert(offsetof(cpueaxh_x86_context, ymm_upper) == 400, "host_bridge.asm CTX_YMM_UPPER0 offset mismatch");
+static_assert(offsetof(cpueaxh_x86_context, mxcsr) == 1296, "host_bridge.asm CTX_MXCSR offset mismatch");
+
 struct CPUEAXH_HOST_BRIDGE_BLOCK {
     uint64_t host_rsp;
     uint64_t context_ptr;
@@ -17,7 +52,10 @@ struct CPUEAXH_HOST_BRIDGE_BLOCK {
     uint64_t saved_stack1;
     uint64_t saved_stack2;
     uint64_t saved_rax;
+    uint64_t has_avx;
 };
+
+static_assert(offsetof(CPUEAXH_HOST_BRIDGE_BLOCK, has_avx) == 56, "host_bridge.asm BLOCK_HAS_AVX offset mismatch");
 
 struct CPUEAXH_HOOK_ENTRY {
     bool used;
@@ -44,17 +82,65 @@ struct cpueaxh_engine {
     MEMORY_MANAGER memory_manager;
     CPU_CONTEXT context;
     InstCache inst_cache;
+    BasicBlockCache bb_cache;
     CPUEAXH_HOOK_ENTRY hooks[CPUEAXH_MAX_HOOKS];
     uint16_t hook_type_counts[CPUEAXH_HOOK_MEM_FETCH_PROT + 1];
-    uint8_t escape_index_by_id[CPUEAXH_ESCAPE_INSN_MAX + 1];
+    uint64_t escape_active_mask;
+    uint16_t escape_any_count;
     CPUEAXH_ESCAPE_ENTRY* escapes;
     size_t escape_count;
     size_t escape_capacity;
+    CPUEAXH_HOST_BRIDGE_BLOCK* active_bridge_block;
     cpueaxh_hook next_hook;
     uint32_t memory_mode;
+    uint32_t cache_profile;
     int stop_requested;
+    uint8_t host_has_avx;
     cpueaxh_err last_error;
 };
+
+static void cpueaxh_release_caches(cpueaxh_engine* engine) {
+    if (!engine) {
+        return;
+    }
+    cpu_bb_cache_destroy(&engine->bb_cache);
+    cpu_inst_cache_destroy(&engine->inst_cache);
+    engine->context.bb_cache = NULL;
+    engine->context.inst_cache = NULL;
+}
+
+static void cpueaxh_ensure_caches(cpueaxh_engine* engine) {
+    if (!engine || engine->cache_profile == CPUEAXH_CACHE_PROFILE_NONE) {
+        return;
+    }
+    uint32_t ic_bits = CPU_INST_CACHE_BITS;
+    uint32_t bb_bits = CPU_BB_CACHE_BITS;
+    switch (engine->cache_profile) {
+    case CPUEAXH_CACHE_PROFILE_TINY:
+        ic_bits = 9u;  // 512 slots
+        bb_bits = 8u;  // 256 slots + 1536 ops
+        break;
+    case CPUEAXH_CACHE_PROFILE_PERF:
+        ic_bits = 12u; // 4096 slots
+        bb_bits = 11u; // 2048 slots + 12288 ops
+        break;
+    case CPUEAXH_CACHE_PROFILE_DEFAULT:
+    default:
+        ic_bits = CPU_INST_CACHE_BITS; // 2048 slots
+        bb_bits = CPU_BB_CACHE_BITS;   // 1024 slots + 6144 ops
+        break;
+    }
+    if (!engine->inst_cache.slots) {
+        if (cpu_inst_cache_init(&engine->inst_cache, ic_bits)) {
+            engine->context.inst_cache = &engine->inst_cache;
+        }
+    }
+    if (engine->inst_cache.slots && !engine->bb_cache.slots) {
+        if (cpu_bb_cache_init(&engine->bb_cache, bb_bits)) {
+            engine->context.bb_cache = &engine->bb_cache;
+        }
+    }
+}
 
 static void cpueaxh_copy_segment_out(cpueaxh_x86_segment* out_segment, const SegmentRegister* in_segment) {
     out_segment->selector = in_segment->selector;
@@ -266,7 +352,6 @@ static CPUEAXH_SEGMENT_FIELD_KIND cpueaxh_segment_field_kind_from_regid(int regi
 }
 
 static void cpueaxh_context_out(cpueaxh_x86_context* out_context, const CPU_CONTEXT* in_context) {
-    CPUEAXH_MEMSET(out_context, 0, sizeof(*out_context));
     CPUEAXH_MEMCPY(out_context->regs, in_context->regs, sizeof(out_context->regs));
     CPUEAXH_MEMCPY(out_context->xmm, in_context->xmm, sizeof(out_context->xmm));
     CPUEAXH_MEMCPY(out_context->ymm_upper, in_context->ymm_upper, sizeof(out_context->ymm_upper));
@@ -276,6 +361,7 @@ static void cpueaxh_context_out(cpueaxh_x86_context* out_context, const CPU_CONT
     out_context->rip = in_context->rip;
     out_context->rflags = in_context->rflags;
     out_context->mxcsr = in_context->mxcsr;
+    out_context->reserved0 = 0;
     cpueaxh_copy_segment_out(&out_context->es, &in_context->es);
     cpueaxh_copy_segment_out(&out_context->cs, &in_context->cs);
     cpueaxh_copy_segment_out(&out_context->ss, &in_context->ss);
@@ -284,13 +370,18 @@ static void cpueaxh_context_out(cpueaxh_x86_context* out_context, const CPU_CONT
     cpueaxh_copy_segment_out(&out_context->gs, &in_context->gs);
     out_context->gdtr_base = in_context->gdtr_base;
     out_context->gdtr_limit = in_context->gdtr_limit;
+    out_context->reserved1 = 0;
     out_context->ldtr_base = in_context->ldtr_base;
     out_context->ldtr_limit = in_context->ldtr_limit;
+    out_context->reserved2 = 0;
     out_context->cpl = in_context->cpl;
+    CPUEAXH_MEMSET(out_context->reserved3, 0, sizeof(out_context->reserved3));
     out_context->code_exception = in_context->exception.code;
     out_context->error_code_exception = in_context->exception.error_code;
+    out_context->internal_bridge_block = 0;
     CPUEAXH_MEMCPY(out_context->control_regs, in_context->control_regs, sizeof(out_context->control_regs));
     out_context->processor_id = in_context->processor_id;
+    out_context->reserved4 = 0;
 }
 
 static void cpueaxh_context_in(CPU_CONTEXT* out_context, const cpueaxh_x86_context* in_context) {
@@ -394,8 +485,9 @@ static bool cpueaxh_is_hook_type_index_valid(uint32_t type) {
     return type <= CPUEAXH_HOOK_MEM_FETCH_PROT;
 }
 
-static bool cpueaxh_is_escape_index_valid(cpueaxh_escape_insn_id instruction_id) {
-    return instruction_id > CPUEAXH_ESCAPE_INSN_NONE && instruction_id <= CPUEAXH_ESCAPE_INSN_MAX;
+static bool cpueaxh_is_escape_id_valid(cpueaxh_escape_insn_id instruction_id) {
+    return instruction_id == CPUEAXH_ESCAPE_INSN_ANY ||
+        (instruction_id > CPUEAXH_ESCAPE_INSN_NONE && instruction_id <= CPUEAXH_ESCAPE_INSN_MAX);
 }
 
 static void cpueaxh_rebuild_escape_index(cpueaxh_engine* engine) {
@@ -403,32 +495,32 @@ static void cpueaxh_rebuild_escape_index(cpueaxh_engine* engine) {
         return;
     }
 
-    CPUEAXH_MEMSET(engine->escape_index_by_id, 0, sizeof(engine->escape_index_by_id));
+    uint64_t mask = 0;
+    uint16_t any_count = 0;
     for (size_t index = 0; index < engine->escape_count; index++) {
         const cpueaxh_escape_insn_id instruction_id = engine->escapes[index].instruction_id;
-        if (cpueaxh_is_escape_index_valid(instruction_id) && index < 0xFF) {
-            engine->escape_index_by_id[instruction_id] = (uint8_t)(index + 1);
+        if (instruction_id == CPUEAXH_ESCAPE_INSN_ANY) {
+            any_count++;
         }
+        else if (instruction_id > CPUEAXH_ESCAPE_INSN_NONE && instruction_id <= CPUEAXH_ESCAPE_INSN_MAX) {
+            mask |= (1ULL << instruction_id);
+        }
+    }
+    engine->escape_active_mask = mask;
+    engine->escape_any_count = any_count;
+    if (engine->escape_count != 0) {
+        engine->context.active_hook_mask |= CPU_ACTIVE_ESCAPE_BIT;
+    }
+    else {
+        engine->context.active_hook_mask &= ~CPU_ACTIVE_ESCAPE_BIT;
     }
 }
 
-static CPUEAXH_ESCAPE_ENTRY* cpueaxh_lookup_escape_entry(cpueaxh_engine* engine, cpueaxh_escape_insn_id instruction_id) {
-    if (!engine || !cpueaxh_is_escape_index_valid(instruction_id)) {
-        return NULL;
+static inline bool cpueaxh_has_escape_for_id(const cpueaxh_engine* engine, uint32_t instruction_id) {
+    if (!engine || instruction_id == CPUEAXH_ESCAPE_INSN_NONE || instruction_id > CPUEAXH_ESCAPE_INSN_MAX) {
+        return false;
     }
-
-    const uint8_t encoded_index = engine->escape_index_by_id[instruction_id];
-    if (encoded_index == 0) {
-        return NULL;
-    }
-
-    const size_t index = (size_t)(encoded_index - 1);
-    if (index >= engine->escape_count) {
-        return NULL;
-    }
-
-    CPUEAXH_ESCAPE_ENTRY* escape = &engine->escapes[index];
-    return escape->instruction_id == instruction_id ? escape : NULL;
+    return engine->escape_any_count != 0 || ((engine->escape_active_mask & (1ULL << instruction_id)) != 0);
 }
 
 static void cpueaxh_adjust_hook_type_count(cpueaxh_engine* engine, uint32_t type, int delta) {
@@ -444,14 +536,12 @@ static void cpueaxh_adjust_hook_type_count(cpueaxh_engine* engine, uint32_t type
         const uint16_t amount = (uint16_t)(-delta);
         count = count > amount ? (uint16_t)(count - amount) : 0;
     }
-}
-
-bool cpu_has_hook_type(const CPU_CONTEXT* ctx, uint32_t type) {
-    if (!ctx || !ctx->owner_engine || !cpueaxh_is_hook_type_index_valid(type)) {
-        return false;
+    if (count != 0) {
+        engine->context.active_hook_mask |= (1u << type);
     }
-
-    return ctx->owner_engine->hook_type_counts[type] != 0;
+    else {
+        engine->context.active_hook_mask &= ~(1u << type);
+    }
 }
 
 void cpu_notify_memory_hook(CPU_CONTEXT* ctx, uint32_t type, uint64_t address, size_t size, uint64_t value) {
@@ -497,107 +587,6 @@ bool cpu_notify_invalid_memory_hook(CPU_CONTEXT* ctx, uint32_t type, uint64_t ad
     }
 
     return handled;
-}
-
-// `ctx` is required so that 64-bit guests have REX (0x40..0x4F) treated as a
-// prefix here. Passing NULL would silently misclassify any REX-encoded escape
-// instruction (e.g. `rdrand r8` = 49 0F C7 F0): without REX-skipping, 0x49
-// gets eaten as the opcode, no escape entry matches, and the decoder later
-// raises a spurious UD via is_rdrand_instruction() / is_rdssp_instruction().
-static cpueaxh_escape_insn_id cpueaxh_classify_escape_instruction(const CPU_CONTEXT* ctx, const uint8_t* bytes, int fetched, uint32_t* instruction_size) {
-    if (!bytes || !instruction_size || fetched <= 0) {
-        return CPUEAXH_ESCAPE_INSN_NONE;
-    }
-
-    *instruction_size = 0;
-
-    int prefix_len = 0;
-    uint16_t opc = peek_opcode(ctx, bytes, fetched, &prefix_len);
-    if (opc == 0xFFFF) {
-        return CPUEAXH_ESCAPE_INSN_NONE;
-    }
-
-    if (opc == 0x00CC) {
-        *instruction_size = (uint32_t)(prefix_len + 1);
-        return CPUEAXH_ESCAPE_INSN_INT3;
-    }
-    if (opc == 0x00CD && fetched >= (prefix_len + 2)) {
-        *instruction_size = (uint32_t)(prefix_len + 2);
-        return CPUEAXH_ESCAPE_INSN_INT;
-    }
-    if (opc == 0x00F4) {
-        *instruction_size = (uint32_t)(prefix_len + 1);
-        return CPUEAXH_ESCAPE_INSN_HLT;
-    }
-
-    if (opc == 0x00E4 || opc == 0x00E5) {
-        if (fetched >= (prefix_len + 2)) {
-            *instruction_size = (uint32_t)(prefix_len + 2);
-            return CPUEAXH_ESCAPE_INSN_IN;
-        }
-        return CPUEAXH_ESCAPE_INSN_NONE;
-    }
-    if (opc == 0x00EC || opc == 0x00ED) {
-        *instruction_size = (uint32_t)(prefix_len + 1);
-        return CPUEAXH_ESCAPE_INSN_IN;
-    }
-    if (opc == 0x006C || opc == 0x006D) {
-        *instruction_size = (uint32_t)(prefix_len + 1);
-        return CPUEAXH_ESCAPE_INSN_INS;
-    }
-    if (opc == 0x00E6 || opc == 0x00E7) {
-        if (fetched >= (prefix_len + 2)) {
-            *instruction_size = (uint32_t)(prefix_len + 2);
-            return CPUEAXH_ESCAPE_INSN_OUT;
-        }
-        return CPUEAXH_ESCAPE_INSN_NONE;
-    }
-    if (opc == 0x00EE || opc == 0x00EF) {
-        *instruction_size = (uint32_t)(prefix_len + 1);
-        return CPUEAXH_ESCAPE_INSN_OUT;
-    }
-
-    if (opc == 0x0F05) {
-        *instruction_size = (uint32_t)(prefix_len + 2);
-        return CPUEAXH_ESCAPE_INSN_SYSCALL;
-    }
-    if (opc == 0x0F34) {
-        *instruction_size = (uint32_t)(prefix_len + 2);
-        return CPUEAXH_ESCAPE_INSN_SYSENTER;
-    }
-    if (opc == 0x0FA2) {
-        *instruction_size = (uint32_t)(prefix_len + 2);
-        return CPUEAXH_ESCAPE_INSN_CPUID;
-    }
-    if (opc == 0x0F31) {
-        *instruction_size = (uint32_t)(prefix_len + 2);
-        return CPUEAXH_ESCAPE_INSN_RDTSC;
-    }
-    if (opc == 0x0F01 && (prefix_len + 2) < fetched && bytes[prefix_len + 2] == 0xD0) {
-        *instruction_size = (uint32_t)(prefix_len + 3);
-        return CPUEAXH_ESCAPE_INSN_XGETBV;
-    }
-    if (opc == 0x0F01 && (prefix_len + 2) < fetched && bytes[prefix_len + 2] == 0xF9) {
-        *instruction_size = (uint32_t)(prefix_len + 3);
-        return CPUEAXH_ESCAPE_INSN_RDTSCP;
-    }
-    if (opc == 0x0FC7 && is_rdrand_instruction(bytes, (size_t)fetched)) {
-        *instruction_size = (uint32_t)(prefix_len + 3);
-        return CPUEAXH_ESCAPE_INSN_RDRAND;
-    }
-    if (opc == 0x0F20 && fetched >= (prefix_len + 3)) {
-        *instruction_size = (uint32_t)(prefix_len + 3);
-        return CPUEAXH_ESCAPE_INSN_READCRX;
-    }
-    if (opc == 0x0F22 && fetched >= (prefix_len + 3)) {
-        *instruction_size = (uint32_t)(prefix_len + 3);
-        return CPUEAXH_ESCAPE_INSN_WRITECRX;
-    }
-    bool is_rdssp_64 = false;
-    if (opc == 0x0F1E && is_rdssp_instruction(bytes, (size_t)fetched, &is_rdssp_64, instruction_size)) {
-        return is_rdssp_64 ? CPUEAXH_ESCAPE_INSN_RDSSPQ : CPUEAXH_ESCAPE_INSN_RDSSPD;
-    }
-    return CPUEAXH_ESCAPE_INSN_NONE;
 }
 
 static cpueaxh_err cpueaxh_ensure_escape_capacity(cpueaxh_engine* engine, size_t required_count) {
@@ -943,97 +932,121 @@ static cpueaxh_err cpueaxh_reg_write_raw(CPU_CONTEXT* context, int regid, const 
     return CPUEAXH_ERR_ARG;
 }
 
-static bool cpueaxh_is_optional_escape_instruction(cpueaxh_escape_insn_id instruction_id) {
-    return instruction_id == CPUEAXH_ESCAPE_INSN_RDSSPD ||
-        instruction_id == CPUEAXH_ESCAPE_INSN_RDSSPQ;
-}
-
 static void cpueaxh_dispatch_code_hooks(cpueaxh_engine* engine, uint32_t type, uint64_t address) {
     if (!engine || !cpueaxh_is_hook_type_index_valid(type) || engine->hook_type_counts[type] == 0) {
         return;
     }
 
-    // Early-out the moment we've visited every entry of this type. The legacy
-    // loop walked all CPUEAXH_MAX_HOOKS slots even when only one hook of the
-    // requested type was registered, which dominated the per-instruction cost
-    // for hosts that wire up exactly one CODE_PRE / CODE_POST hook (the
-    // common "trace every instruction" pattern). hook_type_counts[type] is
-    // already maintained on add/remove, so we can stop iterating once we've
-    // dispatched that many entries.
     uint16_t remaining = engine->hook_type_counts[type];
     for (int index = 0; index < CPUEAXH_MAX_HOOKS && remaining != 0; index++) {
         CPUEAXH_HOOK_ENTRY* hook = &engine->hooks[index];
         if (!hook->used || hook->type != type) {
             continue;
         }
-
-        // Found one matching this type. Decrement now (regardless of range
-        // match) so the loop can terminate as soon as we've seen them all.
         remaining--;
-
         if (!hook->code_callback) {
             continue;
         }
-
         if (!cpueaxh_range_contains(hook->begin, hook->end, address)) {
             continue;
         }
-
         hook->code_callback(engine, address, hook->user_data);
     }
 }
 
-static bool cpueaxh_try_dispatch_escape(cpueaxh_engine* engine, uint64_t address, uint8_t* bytes, int fetched, uint32_t* escaped_size, cpueaxh_err* callback_error, CPUEAXH_HOST_BRIDGE_BLOCK* bridge_block) {
-    if (!engine || !bytes || fetched <= 0 || !escaped_size || !callback_error) {
+static bool cpueaxh_try_dispatch_escape(cpueaxh_engine* engine, uint64_t address, const DecodedInst* decoded, cpueaxh_err* out_error, bool* out_fetch_notified) {
+    if (!engine || !decoded || !out_error) {
+        return false;
+    }
+    if (out_fetch_notified) {
+        *out_fetch_notified = false;
+    }
+
+    const uint32_t instruction_id = decoded->escape_insn_id;
+    if (!cpueaxh_has_escape_for_id(engine, instruction_id)) {
         return false;
     }
 
-    uint32_t instruction_size = 0;
-    cpueaxh_escape_insn_id instruction_id = cpueaxh_classify_escape_instruction(&engine->context, bytes, fetched, &instruction_size);
-    if (instruction_id == CPUEAXH_ESCAPE_INSN_NONE || instruction_size == 0) {
+    const uint32_t instruction_size = decoded->escape_length;
+    if (instruction_size == 0) {
         return false;
     }
 
-    CPUEAXH_ESCAPE_ENTRY* escape = cpueaxh_lookup_escape_entry(engine, instruction_id);
-    if (escape && escape->callback && cpueaxh_range_contains(escape->begin, escape->end, address)) {
-        cpueaxh_x86_context context = {};
-        uint64_t rip_before = engine->context.rip;
-        cpueaxh_context_out(&context, &engine->context);
-        context.internal_bridge_block = reinterpret_cast<uint64_t>(bridge_block);
+    cpueaxh_escape_info info = {};
+    info.instruction_id = instruction_id;
+    info.instruction_size = instruction_size;
+    info.address = address;
+    info.instruction = decoded->bytes;
 
-        cpueaxh_err error = escape->callback(engine, &context, bytes, escape->user_data);
-        if (error != CPUEAXH_ERR_OK) {
-            *callback_error = error;
+    bool fetch_notified = false;
+    for (size_t index = 0; index < engine->escape_count; ) {
+        const CPUEAXH_ESCAPE_ENTRY entry = engine->escapes[index];
+        if (!entry.callback ||
+            (entry.instruction_id != instruction_id && entry.instruction_id != CPUEAXH_ESCAPE_INSN_ANY) ||
+            !cpueaxh_range_contains(entry.begin, entry.end, address)) {
+            ++index;
+            continue;
+        }
+
+        if (!fetch_notified) {
+            cpu_notify_decoded_fetch(&engine->context, address, decoded);
+            fetch_notified = true;
+            if (out_fetch_notified) {
+                *out_fetch_notified = true;
+            }
+        }
+
+        const uint64_t rip_before = engine->context.rip;
+        const cpueaxh_escape_action action = entry.callback(engine, &info, entry.user_data);
+
+        if (action == CPUEAXH_ESCAPE_ACTION_PASSTHROUGH) {
+            // Advance index only if this entry wasn't deleted by its own callback!
+            if (index < engine->escape_count && engine->escapes[index].handle == entry.handle) {
+                ++index;
+            }
+            continue;
+        }
+
+        if (action == CPUEAXH_ESCAPE_ACTION_HANDLED) {
+            engine->context.last_inst_size = (int)instruction_size;
+            if (cpu_has_exception(&engine->context)) {
+                *out_error = CPUEAXH_ERR_EXCEPTION;
+            }
+            else {
+                if (engine->context.rip == rip_before) {
+                    engine->context.rip = rip_before + (uint64_t)instruction_size;
+                }
+                *out_error = CPUEAXH_ERR_OK;
+            }
             return true;
         }
 
-        cpueaxh_context_in(&engine->context, &context);
-        if (engine->context.rip == rip_before) {
-            engine->context.rip = rip_before + (uint64_t)instruction_size;
+        if (action == CPUEAXH_ESCAPE_ACTION_STOP) {
+            engine->context.last_inst_size = (int)instruction_size;
+            engine->stop_requested = 1;
+            *out_error = CPUEAXH_ERR_OK;
+            return true;
         }
-        engine->context.last_inst_size = (int)instruction_size;
-        *escaped_size = instruction_size;
-        if (cpu_has_exception(&engine->context)) {
-            *callback_error = CPUEAXH_ERR_EXCEPTION;
+
+        if (action == CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION) {
+            if (!cpu_has_exception(&engine->context)) {
+                if (instruction_id == CPUEAXH_ESCAPE_INSN_INT3) {
+                    cpu_raise_exception(&engine->context, CPU_EXCEPTION_BP, 0);
+                }
+                else {
+                    cpu_raise_exception(&engine->context, CPU_EXCEPTION_UD, 0);
+                }
+            }
+            *out_error = CPUEAXH_ERR_EXCEPTION;
+            return true;
         }
-        else {
-            *callback_error = CPUEAXH_ERR_OK;
-        }
+
+        // Unknown action value: fail closed as argument error.
+        *out_error = CPUEAXH_ERR_ARG;
         return true;
     }
 
-    if (cpueaxh_is_optional_escape_instruction(instruction_id)) {
-        return false;
-    }
-
-    if (instruction_id == CPUEAXH_ESCAPE_INSN_INT3) {
-        cpu_raise_exception(&engine->context, CPU_EXCEPTION_BP, 0);
-    }
-    else {
-        cpu_raise_exception(&engine->context, CPU_EXCEPTION_UD, 0);
-    }
-    *callback_error = CPUEAXH_ERR_EXCEPTION;
-    return true;
+    return false;
 }
 
 static cpueaxh_err cpueaxh_translate_step_error(cpueaxh_engine* engine, int status) {
@@ -1066,6 +1079,8 @@ static cpueaxh_err cpueaxh_translate_step_error(cpueaxh_engine* engine, int stat
     }
 }
 
+static bool cpueaxh_host_supports_avx();
+
 extern "C" cpueaxh_err cpueaxh_open(uint32_t arch, uint32_t mode, cpueaxh_engine** out_engine) {
     if (!out_engine) {
         return CPUEAXH_ERR_ARG;
@@ -1086,20 +1101,63 @@ extern "C" cpueaxh_err cpueaxh_open(uint32_t arch, uint32_t mode, cpueaxh_engine
     }
 
     mm_init(&engine->memory_manager);
-    if (!cpu_inst_cache_init(&engine->inst_cache)) {
-        // Failure to allocate the cache is non-fatal: the executor falls back
-        // to per-step decoding when ctx->inst_cache is NULL. Keep going so
-        // memory-constrained kernel callers are not denied the engine.
-        engine->inst_cache.slots = NULL;
-    }
+    // Caches are allocated lazily on the first cpueaxh_emu_start so idle or
+    // short-lived engines only occupy ~36 KB until execution begins.
     init_cpu_context(&engine->context, &engine->memory_manager, mode == CPUEAXH_MODE_COMPAT32);
     engine->context.owner_engine = engine;
-    engine->context.inst_cache = engine->inst_cache.slots ? &engine->inst_cache : NULL;
+    engine->context.inst_cache = NULL;
+    engine->context.bb_cache = NULL;
     engine->next_hook = 1;
     engine->memory_mode = CPUEAXH_MEMORY_MODE_GUEST;
+    engine->cache_profile = CPUEAXH_CACHE_PROFILE_DEFAULT;
+    engine->host_has_avx = cpueaxh_host_supports_avx() ? 1u : 0u;
     cpueaxh_apply_memory_mode(engine, CPUEAXH_MEMORY_MODE_GUEST);
     engine->last_error = CPUEAXH_ERR_OK;
     *out_engine = engine;
+    return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_set_cache_profile(cpueaxh_engine* engine, uint32_t profile) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK) {
+        return error;
+    }
+    if (profile > CPUEAXH_CACHE_PROFILE_NONE) {
+        return CPUEAXH_ERR_ARG;
+    }
+    if (engine->cache_profile != profile) {
+        cpueaxh_release_caches(engine);
+        engine->cache_profile = profile;
+    }
+    return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_cache_trim(cpueaxh_engine* engine) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK) {
+        return error;
+    }
+    cpueaxh_release_caches(engine);
+    return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_mem_stats(const cpueaxh_engine* engine, cpueaxh_mem_stats_info* out_stats) {
+    cpueaxh_err error = cpueaxh_validate_engine(const_cast<cpueaxh_engine*>(engine));
+    if (error != CPUEAXH_ERR_OK) {
+        return error;
+    }
+    if (!out_stats) {
+        return CPUEAXH_ERR_ARG;
+    }
+    out_stats->engine_bytes = sizeof(cpueaxh_engine);
+    out_stats->inst_cache_bytes = engine->inst_cache.slots
+        ? (size_t)engine->inst_cache.slot_count * sizeof(InstCacheEntry) : 0;
+    out_stats->bb_cache_bytes = (engine->bb_cache.slots && engine->bb_cache.op_pool)
+        ? ((size_t)engine->bb_cache.slot_count * sizeof(BasicBlock) +
+           (size_t)engine->bb_cache.op_pool_capacity * sizeof(BBMicroOp)) : 0;
+    out_stats->guest_committed_pages = engine->memory_manager.committed_page_count;
+    out_stats->guest_mapped_regions = engine->memory_manager.region_count;
+    out_stats->patch_count = engine->memory_manager.patch_count;
     return CPUEAXH_ERR_OK;
 }
 
@@ -1107,6 +1165,7 @@ extern "C" void cpueaxh_close(cpueaxh_engine* engine) {
     if (!engine) {
         return;
     }
+    cpu_bb_cache_destroy(&engine->bb_cache);
     cpu_inst_cache_destroy(&engine->inst_cache);
     mm_destroy(&engine->memory_manager);
     CPUEAXH_FREE(engine->escapes);
@@ -1299,10 +1358,11 @@ extern "C" cpueaxh_err cpueaxh_mem_write(cpueaxh_engine* engine, uint64_t addres
     }
     cpueaxh_err result = cpueaxh_mem_write_raw(engine, address, bytes, size);
     // Externally-driven writes can target executable regions (e.g. loading a
-    // code section). Bump the code version so any cached decoded entries that
-    // covered the rewritten bytes are dropped on the next lookup.
+    // code section). Bump per-page code version(s) for small writes or global
+    // epoch for multi-page writes so stale decoded entries are invalidated
+    // without needlessly flushing unrelated code pages.
     if (size != 0) {
-        mm_bump_code_version(&engine->memory_manager);
+        mm_notify_external_write(&engine->memory_manager, address, size);
     }
     return result;
 }
@@ -1388,21 +1448,30 @@ extern "C" cpueaxh_err cpueaxh_set_processor_id(cpueaxh_engine* engine, uint32_t
 }
 
 extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin, uint64_t until, uint64_t timeout, size_t count) {
-    (void)timeout;
     cpueaxh_err error = cpueaxh_validate_engine(engine);
     if (error != CPUEAXH_ERR_OK) {
         return error;
+    }
+
+    uint64_t deadline_us = 0;
+    if (timeout != 0) {
+        const uint64_t now_us = cpueaxh_platform_now_us();
+        if (now_us != 0) {
+            deadline_us = (now_us + timeout < now_us) ? (uint64_t)-1 : (now_us + timeout);
+        }
     }
 
     if (begin != 0) {
         engine->context.rip = begin;
     }
 
+    cpueaxh_ensure_caches(engine);
     engine->stop_requested = 0;
     cpu_clear_exception(&engine->context);
     CPUEAXH_HOST_BRIDGE_BLOCK host_bridge_block = {};
+    CPUEAXH_HOST_BRIDGE_BLOCK* const prev_bridge_block = engine->active_bridge_block;
+    engine->active_bridge_block = &host_bridge_block;
     cpueaxh_err result = CPUEAXH_ERR_OK;
-    const bool has_registered_escapes = engine->escape_count != 0;
     bool has_any_hook = false;
     for (uint32_t hook_type = CPUEAXH_HOOK_CODE_PRE; hook_type <= CPUEAXH_HOOK_MEM_FETCH_PROT; hook_type++) {
         if (engine->hook_type_counts[hook_type] != 0) {
@@ -1410,48 +1479,42 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
             break;
         }
     }
-    // Pre-compute whether code-hooks need to be checked at all on the step
-    // path. Hoisted above the no-hook fast path so subsequent `goto
-    // cpueaxh_emu_start_finish` jumps don't skip initialisation.
-    const bool need_pre_hook  = engine->hook_type_counts[CPUEAXH_HOOK_CODE_PRE] != 0;
-    const bool need_post_hook = engine->hook_type_counts[CPUEAXH_HOOK_CODE_POST] != 0;
-
+    // Re-read CODE_PRE / CODE_POST / escape counts dynamically inside the loop
+    // so hooks or escapes added/removed from callbacks take effect immediately.
     size_t executed = 0;
-    if (!has_any_hook && !has_registered_escapes) {
-        for (;;) {
-            if (count != 0 && executed >= count) {
-                break;
-            }
-            if (until != 0 && engine->context.rip == until) {
-                break;
-            }
-            if (engine->stop_requested) {
-                break;
-            }
-
-            int status = cpu_step(&engine->context);
-            if (status == CPU_STEP_OK) {
-                executed++;
-                continue;
-            }
-            if (status == CPU_STEP_HALT) {
-                engine->last_error = CPUEAXH_ERR_OK;
-                goto cpueaxh_emu_start_finish;
-            }
-
+    size_t next_timeout_check = 4096;
+    if (!has_any_hook && engine->escape_count == 0) {
+        int status = cpu_run_bb_loop(&engine->context, until, count, &engine->stop_requested, false, &executed, deadline_us);
+        if (status == CPU_STEP_HALT) {
+            engine->last_error = CPUEAXH_ERR_OK;
+            goto cpueaxh_emu_start_finish;
+        }
+        if (status != CPU_STEP_OK) {
             error = cpueaxh_translate_step_error(engine, status);
             engine->last_error = error;
             result = error;
             goto cpueaxh_emu_start_finish;
         }
-
-        engine->last_error = CPUEAXH_ERR_OK;
-        goto cpueaxh_emu_start_finish;
+        if ((count != 0 && executed >= count) ||
+            (until != 0 && engine->context.rip == until) ||
+            engine->stop_requested ||
+            (deadline_us != 0 && cpueaxh_platform_now_us() >= deadline_us)) {
+            engine->last_error = CPUEAXH_ERR_OK;
+            goto cpueaxh_emu_start_finish;
+        }
+        // Otherwise a callback dynamically installed a hook or escape; fall
+        // through seamlessly into the dynamic hook/escape loop below.
     }
 
     for (;;) {
         if (count != 0 && executed >= count) {
             break;
+        }
+        if (deadline_us != 0 && executed >= next_timeout_check) {
+            if (cpueaxh_platform_now_us() >= deadline_us) {
+                break;
+            }
+            next_timeout_check = executed + 4096;
         }
         if (until != 0 && engine->context.rip == until) {
             break;
@@ -1460,92 +1523,88 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
             break;
         }
 
-        uint64_t address = engine->context.rip;
-        if (need_pre_hook) {
-            cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_PRE, address);
-        }
-        if (engine->stop_requested) {
-            break;
+        // When no CODE_PRE / CODE_POST / MEM_FETCH hooks are active (e.g. only
+        // escapes or data memory hooks are registered), run directly in the
+        // BasicBlock + DFE loop until we hit a potential escape or a hook change.
+        if (engine->hook_type_counts[CPUEAXH_HOOK_CODE_PRE] == 0 &&
+            engine->hook_type_counts[CPUEAXH_HOOK_CODE_POST] == 0 &&
+            engine->hook_type_counts[CPUEAXH_HOOK_MEM_FETCH] == 0) {
+            const bool need_not_escape = (engine->escape_count != 0);
+            int burst_status = cpu_run_bb_loop(&engine->context, until, count, &engine->stop_requested, need_not_escape, &executed, deadline_us);
+            if (burst_status == CPU_STEP_HALT) {
+                engine->last_error = CPUEAXH_ERR_OK;
+                goto cpueaxh_emu_start_finish;
+            }
+            if (burst_status != CPU_STEP_OK) {
+                error = cpueaxh_translate_step_error(engine, burst_status);
+                engine->last_error = error;
+                result = error;
+                goto cpueaxh_emu_start_finish;
+            }
+            if ((count != 0 && executed >= count) ||
+                (until != 0 && engine->context.rip == until) ||
+                engine->stop_requested ||
+                (deadline_us != 0 && cpueaxh_platform_now_us() >= deadline_us)) {
+                break;
+            }
         }
 
-        // Fast path for the dominant case: the current PC has been seen
-        // before and was decoded as a definitely-not-escape instruction. We
-        // skip both fetch_instruction_bytes and cpueaxh_try_dispatch_escape
-        // entirely and let cpu_step (which itself re-uses the cache) execute
-        // via the fast handler. This is what turned "escapes registered but
-        // ~never fire" and "code-hook installed" workloads from dispatch-
-        // bound back into pure-execute throughput.
-        //
-        // The escape side of the short-circuit is unconditional: if no
-        // escapes are registered then cpueaxh_try_dispatch_escape would be a
-        // no-op anyway, so we never need to walk the slow path on that
-        // account; the KNOWN_NOT_ESCAPE flag is set on the cache entry by
-        // the decoder for the same set of opcodes, so a cache hit with that
-        // flag set is guaranteed-safe to bypass even when the engine has
-        // both hooks AND escapes wired up.
-        InstCache* const fast_cache = engine->context.inst_cache;
-        if (fast_cache && fast_cache->slots) {
-            const InstCacheModeKey fast_mode = cpu_inst_cache_mode_key(&engine->context);
-            InstCacheEntry* const fast_slot =
-                &fast_cache->slots[cpu_inst_cache_index(address)];
-            if (fast_slot->tag == address &&
-                fast_slot->version == engine->context.mem_mgr->code_version &&
-                fast_slot->mode.bits == fast_mode.bits &&
-                (fast_slot->decoded.flags & DECODED_FLAG_KNOWN_NOT_ESCAPE)) {
-                // We just did the (rip, version, mode) tag compare; hand the
-                // resolved slot straight to cpu_step_decoded so it skips the
-                // duplicate lookup that cpu_step would otherwise perform.
-                int status = cpu_step_decoded(&engine->context, fast_slot);
-                if (status == CPU_STEP_OK) {
-                    executed++;
-                    if (need_post_hook) {
-                        cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_POST, address);
-                    }
-                    continue;
+        uint64_t address = engine->context.rip;
+        if (engine->hook_type_counts[CPUEAXH_HOOK_CODE_PRE] != 0) {
+            cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_PRE, address);
+            if (engine->stop_requested) {
+                break;
+            }
+            // Refresh address in case CODE_PRE modified RIP.
+            address = engine->context.rip;
+            if (until != 0 && address == until) {
+                break;
+            }
+        }
+
+        // Resolve the cached (or freshly decoded) instruction once. Both the
+        // escape dispatcher and the core executor consume this single DecodedInst.
+        DecodedInst local_decoded;
+        int resolve_status = CPU_STEP_OK;
+        DecodedInst* decoded = cpu_resolve_decoded_at(&engine->context, address, &local_decoded, &resolve_status);
+        if (!decoded) {
+            error = cpueaxh_translate_step_error(engine, resolve_status);
+            engine->last_error = error;
+            result = error;
+            goto cpueaxh_emu_start_finish;
+        }
+
+        bool fetch_notified = false;
+        if (engine->escape_count != 0 && decoded->escape_insn_id != CPUEAXH_ESCAPE_INSN_NONE) {
+            if (cpueaxh_try_dispatch_escape(engine, address, decoded, &error, &fetch_notified)) {
+                if (error != CPUEAXH_ERR_OK) {
+                    engine->last_error = error;
+                    result = error;
+                    goto cpueaxh_emu_start_finish;
                 }
-                if (status == CPU_STEP_HALT) {
-                    if (need_post_hook) {
-                        cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_POST, address);
-                    }
+                if (engine->stop_requested) {
                     engine->last_error = CPUEAXH_ERR_OK;
                     goto cpueaxh_emu_start_finish;
                 }
 
-                error = cpueaxh_translate_step_error(engine, status);
-                engine->last_error = error;
-                result = error;
-                goto cpueaxh_emu_start_finish;
+                executed++;
+                if (engine->hook_type_counts[CPUEAXH_HOOK_CODE_POST] != 0) {
+                    cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_POST, address);
+                }
+                continue;
             }
         }
 
-        uint8_t bytes[MAX_INST_FETCH];
-        int fetched = fetch_instruction_bytes(&engine->context, address, bytes);
-
-        uint32_t escaped_size = 0;
-        if (cpueaxh_try_dispatch_escape(engine, address, bytes, fetched, &escaped_size, &error, &host_bridge_block)) {
-            if (error != CPUEAXH_ERR_OK) {
-                engine->last_error = error;
-                result = error;
-                goto cpueaxh_emu_start_finish;
-            }
-
-            executed++;
-            if (need_post_hook) {
-                cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_POST, address);
-            }
-            continue;
-        }
-
-        int status = cpu_step_with_prefetch(&engine->context, bytes, fetched);
+        int status = cpu_step_resolved_decoded(&engine->context, decoded, address, fetch_notified);
         if (status == CPU_STEP_OK) {
             executed++;
-            if (need_post_hook) {
+            if (engine->hook_type_counts[CPUEAXH_HOOK_CODE_POST] != 0) {
                 cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_POST, address);
             }
             continue;
         }
         if (status == CPU_STEP_HALT) {
-            if (need_post_hook) {
+            if (engine->hook_type_counts[CPUEAXH_HOOK_CODE_POST] != 0) {
                 cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_POST, address);
             }
             engine->last_error = CPUEAXH_ERR_OK;
@@ -1560,6 +1619,7 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
 
     engine->last_error = CPUEAXH_ERR_OK;
 cpueaxh_emu_start_finish:
+    engine->active_bridge_block = prev_bridge_block;
     return result;
 }
 
@@ -1628,12 +1688,38 @@ extern "C" cpueaxh_err cpueaxh_exception_clear(cpueaxh_engine* engine) {
     return CPUEAXH_ERR_OK;
 }
 
-extern "C" cpueaxh_err cpueaxh_host_call(cpueaxh_x86_context* context, cpueaxh_cb_host_bridge_t bridge) {
-    if (!context || !bridge || context->internal_bridge_block == 0) {
-        return CPUEAXH_ERR_ARG;
+static bool cpueaxh_host_supports_avx() {
+#if defined(_M_X64) || defined(_M_IX86)
+    int regs[4] = {};
+    __cpuid(regs, 1);
+    const int needed = (1 << 27) | (1 << 28); // OSXSAVE | AVX
+    if ((regs[2] & needed) != needed) {
+        return false;
+    }
+    const unsigned long long xcr0 = _xgetbv(0);
+    return (xcr0 & 0x6ULL) == 0x6ULL;
+#else
+    return false;
+#endif
+}
+
+extern "C" cpueaxh_err cpueaxh_host_call(cpueaxh_engine* engine, cpueaxh_cb_host_bridge_t bridge) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK || !bridge) {
+        return error != CPUEAXH_ERR_OK ? error : CPUEAXH_ERR_ARG;
     }
 
-    return cpueaxh_host_call_asm(context, bridge, reinterpret_cast<void*>(context->internal_bridge_block));
+    CPUEAXH_HOST_BRIDGE_BLOCK fallback_block = {};
+    CPUEAXH_HOST_BRIDGE_BLOCK* block = engine->active_bridge_block ? engine->active_bridge_block : &fallback_block;
+    block->has_avx = engine->host_has_avx ? 1ULL : 0ULL;
+
+    cpueaxh_x86_context context;
+    cpueaxh_context_out(&context, &engine->context);
+    error = cpueaxh_host_call_asm(&context, bridge, block);
+    if (error == CPUEAXH_ERR_OK) {
+        cpueaxh_context_in(&engine->context, &context);
+    }
+    return error;
 }
 
 extern "C" cpueaxh_err cpueaxh_hook_add(cpueaxh_engine* engine, cpueaxh_hook* out_hook, uint32_t type, void* callback, void* user_data, uint64_t begin, uint64_t end) {
@@ -1714,14 +1800,10 @@ extern "C" cpueaxh_err cpueaxh_hook_del(cpueaxh_engine* engine, cpueaxh_hook hoo
     return CPUEAXH_ERR_HOOK;
 }
 
-extern "C" cpueaxh_err cpueaxh_escape_add(cpueaxh_engine* engine, cpueaxh_escape_handle* out_hook, cpueaxh_escape_insn_id instruction_id, void* callback, void* user_data, uint64_t begin, uint64_t end) {
+extern "C" cpueaxh_err cpueaxh_escape_add(cpueaxh_engine* engine, cpueaxh_escape_handle* out_hook, cpueaxh_escape_insn_id instruction_id, cpueaxh_cb_escape_t callback, void* user_data, uint64_t begin, uint64_t end) {
     cpueaxh_err error = cpueaxh_validate_engine(engine);
-    if (error != CPUEAXH_ERR_OK || !out_hook || !callback || instruction_id == CPUEAXH_ESCAPE_INSN_NONE) {
+    if (error != CPUEAXH_ERR_OK || !out_hook || !callback || !cpueaxh_is_escape_id_valid(instruction_id)) {
         return error != CPUEAXH_ERR_OK ? error : CPUEAXH_ERR_ARG;
-    }
-
-    if (cpueaxh_lookup_escape_entry(engine, instruction_id)) {
-        return CPUEAXH_ERR_HOOK;
     }
 
     error = cpueaxh_ensure_escape_capacity(engine, engine->escape_count + 1);
@@ -1731,7 +1813,7 @@ extern "C" cpueaxh_err cpueaxh_escape_add(cpueaxh_engine* engine, cpueaxh_escape
 
     CPUEAXH_ESCAPE_ENTRY* escape = &engine->escapes[engine->escape_count++];
     escape->handle = engine->next_hook++;
-    escape->callback = (cpueaxh_cb_escape_t)callback;
+    escape->callback = callback;
     escape->user_data = user_data;
     escape->begin = begin;
     escape->end = end;

@@ -33,17 +33,17 @@ struct DecodedInst;
 using DecodedFastFn = void(*)(CPU_CONTEXT*, const DecodedInst*);
 
 // Prefix bits the legacy execute_* functions read from CPU_CONTEXT after
-// decode_* populates them as a side effect. The fast path stamps the cached
-// values back into ctx before invoking the shared executor body so behaviour
-// matches the legacy decode-and-execute flow byte for byte.
+// decode_* populates them as a side effect. Packed into a 1-byte bitfield
+// struct to keep DecodedInst cache-line compact.
 struct DecodedPrefixState {
-    uint8_t rex_present;          // 0/1
-    uint8_t rex_w;                // 0/1
-    uint8_t rex_r;                // 0/1
-    uint8_t rex_x;                // 0/1
-    uint8_t rex_b;                // 0/1
-    uint8_t operand_size_override; // 0/1
-    uint8_t address_size_override; // 0/1
+    uint8_t rex_present           : 1;
+    uint8_t rex_w                 : 1;
+    uint8_t rex_r                 : 1;
+    uint8_t rex_x                 : 1;
+    uint8_t rex_b                 : 1;
+    uint8_t operand_size_override : 1;
+    uint8_t address_size_override : 1;
+    uint8_t reserved              : 1;
 };
 
 enum DecodedFlags : uint16_t {
@@ -96,6 +96,10 @@ enum DecodedFlags : uint16_t {
     // iteration faults. The exception path must preserve scalar progress
     // (RCX/RSI/RDI/RFLAGS), unlike ordinary single-instruction rollback.
     DECODED_FLAG_PARTIAL_PROGRESS = 1u << 7,
+
+    // HLT (0xF4): when no escape handler intercepts it, stops execution cleanly
+    // with CPU_STEP_HALT (advancing RIP past HLT).
+    DECODED_FLAG_HALT = 1u << 8,
 };
 
 // Inline kind discriminator for the small set of instructions the executor
@@ -112,32 +116,87 @@ enum DecodedInlineKind : uint8_t {
     // Near Jcc (0x0F 0x80..0x8F) in 64-bit long mode with no prefix bytes
     // and a 32-bit signed relative displacement.
     DECODED_INLINE_JCC_NEAR_LONGMODE,
+    // Specialized 64-bit long-mode micro-ops executed directly inside the
+    // executor dispatch loop with zero indirect function call or prefix copy.
+    DECODED_INLINE_ALU64_RR,         // u_op: 0=ADD,1=OR,4=AND,5=SUB,6=XOR,7=CMP
+    DECODED_INLINE_ALU64_RI,         // u_op: same, imm in inline_jcc_disp32 (sign-ext)
+    DECODED_INLINE_ALU32_RR,         // 32-bit ALU reg, reg (zero-extends to 64-bit)
+    DECODED_INLINE_ALU32_RI,         // 32-bit ALU reg, imm32 (zero-extends to 64-bit)
+    DECODED_INLINE_TEST64_RR,        // TEST r64, r64
+    DECODED_INLINE_TEST32_RR,        // TEST r32, r32
+    DECODED_INLINE_MOV64_RR,         // regs[u_dst] = regs[u_src]
+    DECODED_INLINE_MOV32_RR,         // regs[u_dst] = (uint32_t)regs[u_src]
+    DECODED_INLINE_MOV32_RI,         // regs[u_dst] = (uint32_t)imm32
+    DECODED_INLINE_MOV64_RI32,       // regs[u_dst] = (int64_t)imm32 (sign-ext C7 /0)
+    DECODED_INLINE_MOVSXD_RR,        // regs[u_dst] = (int64_t)(int32_t)regs[u_src]
+    DECODED_INLINE_LEA64_DISP,       // regs[u_dst] = regs[u_src] + (index<<scale) + disp32
+    DECODED_INLINE_MOV64_LOAD_DISP,  // regs[u_dst] = *(uint64_t*)(base + index<<scale + disp32)
+    DECODED_INLINE_MOV64_STORE_DISP, // *(uint64_t*)(base + index<<scale + disp32) = regs[u_src]
+    DECODED_INLINE_MOV32_LOAD_DISP,  // regs[u_dst] = *(uint32_t*)(base + disp32) (zero-ext)
+    DECODED_INLINE_MOV32_STORE_DISP, // *(uint32_t*)(base + disp32) = (uint32_t)regs[u_src]
+    DECODED_INLINE_ALU64_LOAD_DISP,  // regs[u_dst] op= *(uint64_t*)(regs[u_src] + disp32)
+    DECODED_INLINE_PUSH_R64,         // push regs[u_src]
+    DECODED_INLINE_POP_R64,          // pop regs[u_dst]
+    DECODED_INLINE_CALL_REL32,       // push next_rip; rip = next_rip + disp32
+    DECODED_INLINE_JMP_REL32,        // rip = next_rip + disp32 (covers rel8 & rel32)
+    DECODED_INLINE_INC64_R,          // inc r64 (preserves CF)
+    DECODED_INLINE_DEC64_R,          // dec r64 (preserves CF)
+    DECODED_INLINE_INC32_R,          // inc r32 (preserves CF, zero-ext)
+    DECODED_INLINE_DEC32_R,          // dec r32 (preserves CF, zero-ext)
+    DECODED_INLINE_SHIFT64_RI,       // u_op: 0=SHL,1=SHR,2=SAR; u_src = count (1..63)
+    DECODED_INLINE_SHIFT32_RI,       // u_op: 0=SHL,1=SHR,2=SAR; u_src = count (1..31)
+    DECODED_INLINE_LEA64_RIP,        // regs[u_dst] = next_rip + disp32
+    DECODED_INLINE_MOV64_LOAD_RIP,   // regs[u_dst] = *(uint64_t*)(next_rip + disp32)
+    DECODED_INLINE_MOV64_STORE_RIP,  // *(uint64_t*)(next_rip + disp32) = regs[u_src]
+    DECODED_INLINE_MOV32_LOAD_RIP,   // regs[u_dst] = *(uint32_t*)(next_rip + disp32)
+    DECODED_INLINE_MOV32_STORE_RIP,  // *(uint32_t*)(next_rip + disp32) = (uint32_t)regs[u_src]
+    DECODED_INLINE_JMP_R64,          // rip = regs[u_src]
+    DECODED_INLINE_CALL_R64,         // push next_rip; rip = regs[u_src]
+    DECODED_INLINE_MOVZX8_RR,        // regs[u_dst] = (uint8_t)regs[u_src]
+    DECODED_INLINE_MOVZX16_RR,       // regs[u_dst] = (uint16_t)regs[u_src]
+    DECODED_INLINE_MOVZX8_LOAD,      // regs[u_dst] = *(uint8_t*)(base + idx<<scale + disp32)
+    DECODED_INLINE_MOVZX16_LOAD,     // regs[u_dst] = *(uint16_t*)(base + idx<<scale + disp32)
+    DECODED_INLINE_NOT64_R,          // regs[u_dst] = ~regs[u_dst]
+    DECODED_INLINE_NOT32_R,          // regs[u_dst] = (uint32_t)~regs[u_dst]
+    DECODED_INLINE_CMOVCC64_RR,      // if (cond) regs[u_dst] = regs[u_src]
+    DECODED_INLINE_CMOVCC32_RR,      // regs[u_dst] = cond ? (uint32_t)src : (uint32_t)dst
+    DECODED_INLINE_IMUL64_RR,        // imul r64, r64
+    DECODED_INLINE_IMUL32_RR,        // imul r32, r32
+};
+
+enum DecodedAluOp : uint8_t {
+    DECODED_ALU_ADD = 0,
+    DECODED_ALU_OR  = 1,
+    DECODED_ALU_AND = 4,
+    DECODED_ALU_SUB = 5,
+    DECODED_ALU_XOR = 6,
+    DECODED_ALU_CMP = 7,
 };
 
 struct DecodedInst {
     DecodedExecuteFn handler;     // Legacy handler invoked for this instruction.
     DecodedFastFn    fast_handler; // Optional execute_*_fast(ctx, dec) handler.
+    DecodedInstruction cached;    // Compact 32-byte payload for execute_*_fast handlers.
+    int32_t  inline_jcc_disp32;   // Near Jcc rel32 / JMP rel / CALL rel / disp32 / imm32.
     uint16_t flags;               // Bitset of DecodedFlags above.
+    uint16_t inline_imm16;        // RET imm16 / similar small immediates.
     uint8_t  length;              // Encoded instruction length in bytes.
     uint8_t  inline_kind;         // DecodedInlineKind for inline executor paths.
-    uint8_t  bytes[DECODED_INST_MAX_BYTES]; // Cached instruction bytes.
     uint8_t  byte_count;          // Number of valid bytes in `bytes` (<= 15).
-    uint16_t inline_imm16;        // RET imm16 / similar small immediates.
     uint8_t  near_ret_prefix_len; // Prefix length consumed by RET inline path.
     uint8_t  near_ret_op_size;    // Operand size for RET inline path (16/32/64).
     int8_t   segment_override;    // Cached fs:/gs:/cs:/... override (-1 = none).
     int8_t   inline_jcc_disp;     // Short Jcc rel8 displacement (signed).
     uint8_t  inline_jcc_cond;     // Short / near Jcc condition (low 4 bits of opcode).
-    int32_t  inline_jcc_disp32;   // Near Jcc rel32 displacement (signed).
-
-    // Cached payload for execute_*_fast handlers. `cached` mirrors the result
-    // of running the legacy decode_* function once; `prefix` mirrors the
-    // CPU_CONTEXT prefix bits the same decoder writes as a side effect. The
-    // executor stamps `prefix` back into ctx before dispatching to the fast
-    // handler so the executor body sees the exact same state it would after a
-    // fresh decode.
-    DecodedInstruction  cached;
-    DecodedPrefixState  prefix;
+    uint8_t  u_op;                // DecodedAluOp for inline ALU micro-ops.
+    uint8_t  u_dst;               // Destination/base GPR index (0..15).
+    uint8_t  u_src;               // Source/base GPR index (0..15).
+    uint8_t  u_sib_index;         // SIB index GPR (0..15) or 0xFF if none.
+    uint8_t  u_sib_scale;         // SIB scale shift (0..3).
+    uint8_t  escape_insn_id;      // CPUEAXH_ESCAPE_INSN_* (0 = not an escape instruction).
+    uint8_t  escape_length;       // Exact encoded byte length for escape instructions.
+    DecodedPrefixState prefix;    // Packed 1-byte prefix bitmask.
+    uint8_t  bytes[DECODED_INST_MAX_BYTES]; // Cached instruction bytes.
 };
 
 inline void decoded_inst_clear(DecodedInst* dec) {
@@ -214,11 +273,12 @@ inline void decoder_restore_ctx_scratch(CPU_CONTEXT* ctx, const DecoderCtxScratc
 }
 
 inline void decoded_inst_capture_prefix_from_ctx(DecodedInst* dec, const CPU_CONTEXT* ctx) {
-    dec->prefix.rex_present              = ctx->rex_present              ? 1 : 0;
-    dec->prefix.rex_w                    = ctx->rex_w                    ? 1 : 0;
-    dec->prefix.rex_r                    = ctx->rex_r                    ? 1 : 0;
-    dec->prefix.rex_x                    = ctx->rex_x                    ? 1 : 0;
-    dec->prefix.rex_b                    = ctx->rex_b                    ? 1 : 0;
-    dec->prefix.operand_size_override    = ctx->operand_size_override    ? 1 : 0;
-    dec->prefix.address_size_override    = ctx->address_size_override    ? 1 : 0;
+    dec->prefix.rex_present              = ctx->rex_present              ? 1u : 0u;
+    dec->prefix.rex_w                    = ctx->rex_w                    ? 1u : 0u;
+    dec->prefix.rex_r                    = ctx->rex_r                    ? 1u : 0u;
+    dec->prefix.rex_x                    = ctx->rex_x                    ? 1u : 0u;
+    dec->prefix.rex_b                    = ctx->rex_b                    ? 1u : 0u;
+    dec->prefix.operand_size_override    = ctx->operand_size_override    ? 1u : 0u;
+    dec->prefix.address_size_override    = ctx->address_size_override    ? 1u : 0u;
+    dec->prefix.reserved                 = 0u;
 }

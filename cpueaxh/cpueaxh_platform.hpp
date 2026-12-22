@@ -33,12 +33,20 @@ inline void* cpueaxh_platform_alloc_zeroed(size_t size) {
     if (size == 0) {
         return nullptr;
     }
+#if defined(CPUEAXH_KERNEL_PAGED_POOL)
+#if defined(POOL_FLAG_PAGED)
+    void* block = ExAllocatePool2(POOL_FLAG_PAGED, size, 'haxE');
+#else
+    void* block = ExAllocatePoolWithTag(PagedPool, size, 'haxE');
+#endif
+#else
 #if defined(POOL_FLAG_NON_PAGED)
     void* block = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, 'haxE');
 #elif defined(NonPagedPoolNx)
     void* block = ExAllocatePoolWithTag(NonPagedPoolNx, size, 'haxE');
 #else
     void* block = ExAllocatePoolWithTag(NonPagedPool, size, 'haxE');
+#endif
 #endif
     if (!block) {
         return nullptr;
@@ -82,6 +90,17 @@ inline uint64_t cpueaxh_udiv128(uint64_t high, uint64_t low, uint64_t divisor, u
 #else
     return cpueaxh_udiv128_fallback(high, low, divisor, remainder);
 #endif
+}
+
+inline uint64_t cpueaxh_platform_now_us() {
+    LARGE_INTEGER freq = {};
+    LARGE_INTEGER counter = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0) {
+        return 0;
+    }
+    const uint64_t c = (uint64_t)counter.QuadPart;
+    const uint64_t f = (uint64_t)freq.QuadPart;
+    return (c / f) * 1000000ULL + ((c % f) * 1000000ULL) / f;
 }
 
 #else
@@ -133,5 +152,13 @@ inline uint64_t cpueaxh_udiv128(uint64_t high, uint64_t low, uint64_t divisor, u
     return quotient;
 #endif
 }
+
+#if defined(_WIN32)
+uint64_t cpueaxh_platform_now_us();
+#else
+inline uint64_t cpueaxh_platform_now_us() {
+    return 0;
+}
+#endif
 
 #endif

@@ -152,10 +152,44 @@ inline MM_ACCESS_STATUS cpu_resolve_memory_access(CPU_CONTEXT* ctx, uint64_t add
     return MM_ACCESS_PROT;
 }
 
+inline uint8_t* cpu_try_fast_page_ptr(CPU_CONTEXT* ctx, uint64_t address, size_t size, uint32_t access, bool* out_is_exec = NULL) {
+    MEMORY_MANAGER* const mgr = ctx->mem_mgr;
+    if (!mgr) {
+        return NULL;
+    }
+    const uint64_t page_offset = address & (CPUEAXH_PAGE_SIZE - 1);
+    if (page_offset > CPUEAXH_PAGE_SIZE - size) {
+        return NULL;
+    }
+    if (mm_page_may_have_patch(mgr, address)) {
+        return NULL;
+    }
+    if (cpu_uses_canonical_addresses(ctx) && !cpu_is_canonical_address(address)) {
+        return NULL;
+    }
+    const uint64_t page_base = address & CPUEAXH_PAGE_MASK;
+    const MM_PAGE_CACHE_ENTRY* const entry = &mgr->page_cache[mm_cache_slot(address)];
+    if (!entry->valid || entry->page_base != page_base || (entry->perms & access) == 0) {
+        return NULL;
+    }
+    if (ctx->cpl == 3 && (entry->cpu_attrs & MM_CPU_ATTR_USER) == 0) {
+        return NULL;
+    }
+    if (out_is_exec) {
+        *out_is_exec = (entry->perms & MM_PROT_EXEC) != 0;
+    }
+    return entry->host_page + (size_t)page_offset;
+}
+
 inline uint8_t read_memory_byte(CPU_CONTEXT* ctx, uint64_t address) {
-    uint8_t* ptr = NULL;
-    if (cpu_resolve_memory_access(ctx, address, MM_PROT_READ, &ptr, address, 1, 0) != MM_ACCESS_OK) {
+    if (cpu_has_exception(ctx)) {
         return 0;
+    }
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 1, MM_PROT_READ);
+    if (!ptr) {
+        if (cpu_resolve_memory_access(ctx, address, MM_PROT_READ, &ptr, address, 1, 0) != MM_ACCESS_OK) {
+            return 0;
+        }
     }
     uint8_t value = *ptr;
     if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_READ)) {
@@ -165,14 +199,23 @@ inline uint8_t read_memory_byte(CPU_CONTEXT* ctx, uint64_t address) {
 }
 
 inline void write_memory_byte(CPU_CONTEXT* ctx, uint64_t address, uint8_t value) {
-    uint8_t* ptr = NULL;
-    if (cpu_resolve_memory_access(ctx, address, MM_PROT_WRITE, &ptr, address, 1, value) != MM_ACCESS_OK) {
+    if (cpu_has_exception(ctx)) {
         return;
+    }
+    bool is_exec = true;
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 1, MM_PROT_WRITE, &is_exec);
+    if (!ptr) {
+        if (cpu_resolve_memory_access(ctx, address, MM_PROT_WRITE, &ptr, address, 1, value) != MM_ACCESS_OK) {
+            return;
+        }
     }
     if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
         cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 1, value);
     }
     *ptr = value;
+    if (is_exec) {
+        mm_notify_guest_write(ctx->mem_mgr, address, 1);
+    }
 }
 
 inline uint8_t* cpu_get_contiguous_ptr_impl(CPU_CONTEXT* ctx, uint64_t address, size_t size, uint32_t access, uint64_t value, bool fault_on_split) {
@@ -180,7 +223,8 @@ inline uint8_t* cpu_get_contiguous_ptr_impl(CPU_CONTEXT* ctx, uint64_t address, 
         return NULL;
     }
 
-    if (cpu_can_use_page_fast_path(ctx)) {
+    if (cpu_can_use_page_fast_path(ctx) ||
+        (ctx->mem_mgr && cpu_page_bytes_remaining(address) >= size && !mm_page_may_have_patch(ctx->mem_mgr, address))) {
         // Single-page short-circuit: when the entire access lies inside one
         // 4K page (the dominant case for naturally aligned scalar/SIMD
         // memory accesses), one cpu_resolve_memory_access call hands back
@@ -277,10 +321,13 @@ inline uint16_t read_memory_word(CPU_CONTEXT* ctx, uint64_t address) {
         return 0;
     }
 
-    uint8_t* ptr = cpu_try_get_contiguous_ptr(ctx, address, 2, MM_PROT_READ);
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 2, MM_PROT_READ);
+    if (!ptr) {
+        ptr = cpu_try_get_contiguous_ptr(ctx, address, 2, MM_PROT_READ);
+    }
     uint16_t value = 0;
     if (ptr) {
-        value = (uint16_t)ptr[0] | ((uint16_t)ptr[1] << 8);
+        CPUEAXH_MEMCPY(&value, ptr, sizeof(value));
     }
     else {
         for (size_t offset = 0; offset < 2; ++offset) {
@@ -302,13 +349,19 @@ inline void write_memory_word(CPU_CONTEXT* ctx, uint64_t address, uint16_t value
         return;
     }
 
-    uint8_t* ptr = cpu_try_get_contiguous_ptr(ctx, address, 2, MM_PROT_WRITE, value);
+    bool is_exec = true;
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 2, MM_PROT_WRITE, &is_exec);
+    if (!ptr) {
+        ptr = cpu_try_get_contiguous_ptr(ctx, address, 2, MM_PROT_WRITE, value);
+    }
     if (ptr) {
         if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
             cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 2, value);
         }
-        ptr[0] = (uint8_t)(value & 0xFF);
-        ptr[1] = (uint8_t)((value >> 8) & 0xFF);
+        CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
+        if (is_exec) {
+            mm_notify_guest_write(ctx->mem_mgr, address, 2);
+        }
         return;
     }
 
@@ -323,6 +376,7 @@ inline void write_memory_word(CPU_CONTEXT* ctx, uint64_t address, uint16_t value
     }
     byte_ptrs[0][0] = (uint8_t)(value & 0xFF);
     byte_ptrs[1][0] = (uint8_t)((value >> 8) & 0xFF);
+    mm_notify_guest_write(ctx->mem_mgr, address, 2);
 }
 
 inline uint32_t read_memory_dword(CPU_CONTEXT* ctx, uint64_t address) {
@@ -330,13 +384,13 @@ inline uint32_t read_memory_dword(CPU_CONTEXT* ctx, uint64_t address) {
         return 0;
     }
 
-    uint8_t* ptr = cpu_try_get_contiguous_ptr(ctx, address, 4, MM_PROT_READ);
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 4, MM_PROT_READ);
+    if (!ptr) {
+        ptr = cpu_try_get_contiguous_ptr(ctx, address, 4, MM_PROT_READ);
+    }
     uint32_t value = 0;
     if (ptr) {
-        value = (uint32_t)ptr[0] |
-            ((uint32_t)ptr[1] << 8) |
-            ((uint32_t)ptr[2] << 16) |
-            ((uint32_t)ptr[3] << 24);
+        CPUEAXH_MEMCPY(&value, ptr, sizeof(value));
     }
     else {
         for (size_t offset = 0; offset < 4; ++offset) {
@@ -358,15 +412,19 @@ inline void write_memory_dword(CPU_CONTEXT* ctx, uint64_t address, uint32_t valu
         return;
     }
 
-    uint8_t* ptr = cpu_try_get_contiguous_ptr(ctx, address, 4, MM_PROT_WRITE, value);
+    bool is_exec = true;
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 4, MM_PROT_WRITE, &is_exec);
+    if (!ptr) {
+        ptr = cpu_try_get_contiguous_ptr(ctx, address, 4, MM_PROT_WRITE, value);
+    }
     if (ptr) {
         if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
             cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 4, value);
         }
-        ptr[0] = (uint8_t)(value & 0xFF);
-        ptr[1] = (uint8_t)((value >> 8) & 0xFF);
-        ptr[2] = (uint8_t)((value >> 16) & 0xFF);
-        ptr[3] = (uint8_t)((value >> 24) & 0xFF);
+        CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
+        if (is_exec) {
+            mm_notify_guest_write(ctx->mem_mgr, address, 4);
+        }
         return;
     }
 
@@ -383,6 +441,7 @@ inline void write_memory_dword(CPU_CONTEXT* ctx, uint64_t address, uint32_t valu
     byte_ptrs[1][0] = (uint8_t)((value >> 8) & 0xFF);
     byte_ptrs[2][0] = (uint8_t)((value >> 16) & 0xFF);
     byte_ptrs[3][0] = (uint8_t)((value >> 24) & 0xFF);
+    mm_notify_guest_write(ctx->mem_mgr, address, 4);
 }
 
 inline uint64_t read_memory_qword(CPU_CONTEXT* ctx, uint64_t address) {
@@ -390,17 +449,13 @@ inline uint64_t read_memory_qword(CPU_CONTEXT* ctx, uint64_t address) {
         return 0;
     }
 
-    uint8_t* ptr = cpu_try_get_contiguous_ptr(ctx, address, 8, MM_PROT_READ);
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 8, MM_PROT_READ);
+    if (!ptr) {
+        ptr = cpu_try_get_contiguous_ptr(ctx, address, 8, MM_PROT_READ);
+    }
     uint64_t value = 0;
     if (ptr) {
-        value = (uint64_t)ptr[0] |
-            ((uint64_t)ptr[1] << 8) |
-            ((uint64_t)ptr[2] << 16) |
-            ((uint64_t)ptr[3] << 24) |
-            ((uint64_t)ptr[4] << 32) |
-            ((uint64_t)ptr[5] << 40) |
-            ((uint64_t)ptr[6] << 48) |
-            ((uint64_t)ptr[7] << 56);
+        CPUEAXH_MEMCPY(&value, ptr, sizeof(value));
     }
     else {
         for (size_t offset = 0; offset < 8; ++offset) {
@@ -422,19 +477,19 @@ inline void write_memory_qword(CPU_CONTEXT* ctx, uint64_t address, uint64_t valu
         return;
     }
 
-    uint8_t* ptr = cpu_try_get_contiguous_ptr(ctx, address, 8, MM_PROT_WRITE, value);
+    bool is_exec = true;
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 8, MM_PROT_WRITE, &is_exec);
+    if (!ptr) {
+        ptr = cpu_try_get_contiguous_ptr(ctx, address, 8, MM_PROT_WRITE, value);
+    }
     if (ptr) {
         if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
             cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 8, value);
         }
-        ptr[0] = (uint8_t)(value & 0xFF);
-        ptr[1] = (uint8_t)((value >> 8) & 0xFF);
-        ptr[2] = (uint8_t)((value >> 16) & 0xFF);
-        ptr[3] = (uint8_t)((value >> 24) & 0xFF);
-        ptr[4] = (uint8_t)((value >> 32) & 0xFF);
-        ptr[5] = (uint8_t)((value >> 40) & 0xFF);
-        ptr[6] = (uint8_t)((value >> 48) & 0xFF);
-        ptr[7] = (uint8_t)((value >> 56) & 0xFF);
+        CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
+        if (is_exec) {
+            mm_notify_guest_write(ctx->mem_mgr, address, 8);
+        }
         return;
     }
 
@@ -455,6 +510,7 @@ inline void write_memory_qword(CPU_CONTEXT* ctx, uint64_t address, uint64_t valu
     byte_ptrs[5][0] = (uint8_t)((value >> 40) & 0xFF);
     byte_ptrs[6][0] = (uint8_t)((value >> 48) & 0xFF);
     byte_ptrs[7][0] = (uint8_t)((value >> 56) & 0xFF);
+    mm_notify_guest_write(ctx->mem_mgr, address, 8);
 }
 
 inline uint64_t cpu_memory_operand_mask(CPU_CONTEXT* ctx, int operand_size) {
@@ -490,35 +546,69 @@ inline void write_memory_operand(CPU_CONTEXT* ctx, uint64_t address, int operand
 inline bool cpu_atomic_compare_exchange_memory(CPU_CONTEXT* ctx, uint64_t address, int operand_size,
                                                uint64_t expected_value, uint64_t desired_value,
                                                uint64_t* previous_value) {
-    uint8_t* ptr = get_memory_write_ptr(ctx, address, (size_t)(operand_size / 8));
-    if (!ptr) {
-        return false;
-    }
-
-    uint64_t old_value = 0;
-    switch (operand_size) {
-    case 8:
-        old_value = (uint8_t)_InterlockedCompareExchange8((volatile char*)ptr, (char)desired_value, (char)expected_value);
-        break;
-    case 16:
-        old_value = (uint16_t)_InterlockedCompareExchange16((volatile short*)ptr, (short)desired_value, (short)expected_value);
-        break;
-    case 32:
-        old_value = (uint32_t)_InterlockedCompareExchange((volatile long*)ptr, (long)desired_value, (long)expected_value);
-        break;
-    case 64:
-        old_value = (uint64_t)_InterlockedCompareExchange64((volatile long long*)ptr, (long long)desired_value, (long long)expected_value);
-        break;
-    default:
+    if (operand_size != 8 && operand_size != 16 && operand_size != 32 && operand_size != 64) {
         raise_ud_ctx(ctx);
         return false;
     }
 
-    old_value &= cpu_memory_operand_mask(ctx, operand_size);
+    const size_t byte_size = (size_t)(operand_size / 8);
+    const uint64_t mask = cpu_memory_operand_mask(ctx, operand_size);
+    uint8_t* ptr = cpu_try_get_contiguous_ptr(ctx, address, byte_size, MM_PROT_WRITE, desired_value & mask);
+    if (cpu_has_exception(ctx)) {
+        return false;
+    }
+
+    uint64_t old_value = 0;
+    bool exchanged = false;
+    if (ptr) {
+        switch (operand_size) {
+        case 8:
+            old_value = (uint8_t)_InterlockedCompareExchange8((volatile char*)ptr, (char)desired_value, (char)expected_value);
+            break;
+        case 16:
+            old_value = (uint16_t)_InterlockedCompareExchange16((volatile short*)ptr, (short)desired_value, (short)expected_value);
+            break;
+        case 32:
+            old_value = (uint32_t)_InterlockedCompareExchange((volatile long*)ptr, (long)desired_value, (long)expected_value);
+            break;
+        case 64:
+            old_value = (uint64_t)_InterlockedCompareExchange64((volatile long long*)ptr, (long long)desired_value, (long long)expected_value);
+            break;
+        }
+        old_value &= mask;
+        exchanged = (old_value == (expected_value & mask));
+    }
+    else {
+        // Split-boundary fallback (e.g., access spans two separately mapped
+        // regions or crosses a byte-patch overlay boundary). Resolve every
+        // byte for write permission first so a mid-access fault leaves memory
+        // untouched, then perform compare-and-swap byte-by-byte.
+        uint8_t* byte_ptrs[8] = {};
+        for (size_t offset = 0; offset < byte_size; ++offset) {
+            if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, byte_size, desired_value & mask) != MM_ACCESS_OK) {
+                return false;
+            }
+            old_value |= (uint64_t)(*byte_ptrs[offset]) << (offset * 8);
+        }
+        old_value &= mask;
+        exchanged = (old_value == (expected_value & mask));
+        if (exchanged) {
+            for (size_t offset = 0; offset < byte_size; ++offset) {
+                *byte_ptrs[offset] = (uint8_t)((desired_value >> (offset * 8)) & 0xFFu);
+            }
+        }
+    }
+
     if (previous_value) {
         *previous_value = old_value;
     }
-    return old_value == (expected_value & cpu_memory_operand_mask(ctx, operand_size));
+    if (exchanged) {
+        mm_notify_guest_write(ctx->mem_mgr, address, byte_size);
+        if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+            cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, byte_size, desired_value & mask);
+        }
+    }
+    return exchanged;
 }
 
 typedef uint64_t(*cpu_atomic_rmw_callback)(uint64_t current_value, void* user_data);

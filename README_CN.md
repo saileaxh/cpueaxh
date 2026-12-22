@@ -95,23 +95,37 @@ Guest 模式内存管理支持：
 
 内存访问 Hook 现在按 Unicorn 风格拆分语义。成功访问使用 `cpueaxh_cb_hookmem_t`，可观察指令抓取、内存读取、内存写入的地址、大小和值；未映射/权限 Hook 使用 `cpueaxh_cb_hookmem_invalid_t`，回调中可以修复映射或权限，并返回非 `0` 让引擎重试该访问，返回 `0` 则保持原来的失败路径。非法读取与抓取的 `value` 为 `0`，非法写入的 `value` 为尝试写入的值。
 
-escape 的用途，是把模拟器中的特定指令转交给真实主机侧执行路径处理。
-escape 回调会收到已解码的指令字节以及一个可修改的 `cpueaxh_x86_context`，用户既可以在 `C/C++` 中手动模拟该指令，也可以通过 `cpueaxh_host_call()` 转入原生桥接代码。
+escape 的用途，是把模拟器中的特定指令转交给主机侧执行或自定义模拟路径处理。
+零拷贝 escape 回调（`cpueaxh_cb_escape_t`）接收 `(cpueaxh_engine* engine, const cpueaxh_escape_info* info, void* user_data)`（包含 `address`、`instruction_id`、`length`、`bytes`），并返回 `cpueaxh_escape_action`：
+- `CPUEAXH_ESCAPE_ACTION_HANDLED`：指令已处理，自动推进 `RIP`（若回调内主动改写了 `RIP` 则以改写值为准）
+- `CPUEAXH_ESCAPE_ACTION_PASSTHROUGH`：透传给下一个匹配的 escape 处理器，或回落至模拟器内置指令语义
+- `CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION`：向执行器交付回调中抛出的架构级异常
+- `CPUEAXH_ESCAPE_ACTION_STOP`：立即停止模拟且不推进 `RIP`
+
+回调既可以通过 `cpueaxh_reg_read()` / `cpueaxh_reg_write()` 在 `C/C++` 中直接模拟指令，也可以通过 `cpueaxh_host_call(engine, bridge)` 转入原生桥接代码。
 当使用 `cpueaxh_host_call()` 时，库会先把模拟上下文中的寄存器、标志位和 SIMD 状态应用到真实 CPU 上下文，再跳入用户提供的原生桥接例程，最后把执行结果机器状态回写到模拟器上下文。
 在原生桥接例程中，guest 栈顶会被预先布置一个恢复目标地址，因此桥接例程完成后可以通过 `[rsp]` 中保存的地址跳回模拟流程。
-因此 escape 回调既适合手写 `asm` 桥，也适合更高层的软模拟逻辑。
 当前示例项目同时展示了这两种方式：`syscall`、`cpuid`、`xgetbv` 使用原生 `asm` 桥；`rdtsc`、`rdtscp`、`rdrand` 等则直接在 `C/C++` 中模拟。
 
 当前 escape 机制可分发的指令类别包括：
 - `syscall`, `sysenter`
 - `int`, `int3`, `hlt`
-- `cpuid`, `xgetbv`, `rdtsc`, `rdtscp`, `rdrand`
+- `cpuid`, `xgetbv`, `xsetbv`, `rdtsc`, `rdtscp`, `rdrand`, `rdseed`
 - `rdsspd`, `rdsspq`
-- 端口 I/O 指令 `in` 与 `out`
+- `rdmsr`, `wrmsr`, `readcrx`, `writecrx`, `readdrx`, `writedrx`
+- 端口 I/O 指令 `in`、`out`、`ins`、`outs`
+- 通配类别 `CPUEAXH_ESCAPE_INSN_ANY`
 
-escape 回调按“指令类别”注册，可限制生效地址范围；当前实现中，每种指令类别只允许注册一个 escape。
+同一指令类别支持按不同地址区间注册多个 escape 回调，按注册顺序链式分发（支持 `PASSTHROUGH` 透传以及在回调中动态增删）。
 
-### 8. 完整公开的 x86 上下文结构
+### 8. 纯解释器 BasicBlock 缓存、DFE 与内存优化
+- **零 JIT / 兼容 HVCI 与内核态**：不申请任何可执行内存或 shellcode，用户态（`cpueaxh`）与 Windows 内核态（`kcpueaxh`）共享同一套实现。
+- **BasicBlock 缓存 + 死标志消除（DFE）**：将热点直链 x86-64 指令编译为紧凑微指令并存入共享 Arena 池，配合块内 DFE、基本块直接链接与寄存器驻留 L0 Micro-TLB。
+- **按 4KB 页延迟分配（Demand-Zero）**：`cpueaxh_mem_map()` 仅在首次写入时按页提交物理内存，`cpueaxh_mem_protect()` / `cpueaxh_mem_unmap()` 拆分区域时直接转移页指针所有权、零 `MEMCPY`。
+- **缓存懒分配与档位控制**：`cpueaxh_open()` 空闲占用仅 ~35 KB，首次执行时按需初始化；支持 `CPUEAXH_CACHE_PROFILE_TINY`（~133 KB）/ `DEFAULT`（~427 KB）/ `PERF`（~819 KB）/ `NONE`，可通过 `cpueaxh_cache_trim()` 主动回收缓存、通过 `cpueaxh_mem_stats()` 查询实时内存占用。
+- **内核可选 `PagedPool`**：默认使用 `NonPagedPoolNx`，`PASSIVE_LEVEL` 内核场景可定义 `CPUEAXH_KERNEL_PAGED_POOL` 切换至分页池。
+
+### 9. 完整公开的 x86 上下文结构
 公共 `cpueaxh_x86_context` 包含：
 - GPR
 - `RIP`
@@ -306,6 +320,9 @@ escape 回调按“指令类别”注册，可限制生效地址范围；当前�
 - `cpueaxh_escape_add()`
 - `cpueaxh_escape_del()`
 - `cpueaxh_host_call()`
+- `cpueaxh_set_cache_profile()`
+- `cpueaxh_cache_trim()`
+- `cpueaxh_mem_stats()`
 
 ### 异常查询
 - `cpueaxh_code_exception()`
@@ -369,6 +386,17 @@ if (cpueaxh_mem_regions(engine, &regions, &count) == CPUEAXH_ERR_OK) {
 - 如果需要构建 [kexample](kexample)，还需要安装 WDK / KMDF
 
 打开 [cpueaxh.sln](cpueaxh.sln) 并构建解决方案。
+
+## 验证与测试
+
+[test](test) 项目内置多套件对抗验证框架，结合真机 x86-64 三路差分测试（真机 Silicon vs 单步解释器 vs BasicBlock+DFE）与 58,752 条基线差分语料：
+- `isa_boundaries`：符号/进位/溢出/NaN/移位/32位零扩展等架构边界
+- `decoder_limits`：15 字节上限、冗余前缀、`LOCK` `#UD` 规则、跨页取指
+- `fault_atomicity`：`#PF`/`#DE`/`#GP`/`#UD` 异常回滚原子性与跨页原子指令
+- `bb_dfe_adversarial`：真机 vs 单步 vs BB+DFE 三路差分 Fuzzer（支持 `--fuzz-iters=N`）
+- `engine_runtime`：自修改代码（SMC）、Hook 状态机、Host+Patch 覆盖、Escape 链式分发、按需提交与缓存裁剪
+
+直接运行 `test.exe`（也支持 `--suite=<name> --skip-legacy --fuzz-iters=5000` 按需筛选）。
 
 ## 开源协议
 

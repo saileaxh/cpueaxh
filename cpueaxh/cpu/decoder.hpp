@@ -55,73 +55,88 @@ inline bool cpu_decoder_classify_no_fault(
         if (mod == 3) return true;
     }
 
-    // 0x00..0x05 add, 0x08..0x0D or, ... 0x38..0x3D cmp. The reg-reg form
-    // matches column .0/.1 (with mod==3) and the .4/.5 variants are
-    // imm-on-AL/EAX which cannot fault.
-    const uint8_t raw_opc = (uint8_t)(opc & 0xFF);
-    if (raw_opc <= 0x3F && (raw_opc & 0x06) <= 0x05) {
-        const uint8_t lo = (uint8_t)(raw_opc & 0x07);
-        if (lo == 0x04 || lo == 0x05) return true;
-        if ((lo == 0x00 || lo == 0x01 || lo == 0x02 || lo == 0x03)) {
+    // Single-byte opcode checks (0x00xx only). Guard against 2-byte 0x0Fxx
+    // opcodes so instructions like 0x0F8D (JGE) or 0x0FC7 (CMPXCHG8B/16B)
+    // are never misclassified as 1-byte NO_FAULT opcodes.
+    if ((opc & 0xFF00u) == 0) {
+        // 0x00..0x05 add, 0x08..0x0D or, ... 0x38..0x3D cmp. The reg-reg form
+        // matches column .0/.1 (with mod==3) and the .4/.5 variants are
+        // imm-on-AL/EAX which cannot fault.
+        const uint8_t raw_opc = (uint8_t)(opc & 0xFF);
+        if (raw_opc <= 0x3F && (raw_opc & 0x06) <= 0x05) {
+            const uint8_t lo = (uint8_t)(raw_opc & 0x07);
+            if (lo == 0x04 || lo == 0x05) return true;
+            if ((lo == 0x00 || lo == 0x01 || lo == 0x02 || lo == 0x03)) {
+                const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
+                if (mod == 3) return true;
+            }
+        }
+
+        // MOV r/m, r and MOV r, r/m when ModRM is register form.
+        if (raw_opc == 0x88 || raw_opc == 0x89 || raw_opc == 0x8A || raw_opc == 0x8B) {
             const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
             if (mod == 3) return true;
         }
-    }
 
-    // MOV r/m, r and MOV r, r/m when ModRM is register form.
-    if (raw_opc == 0x88 || raw_opc == 0x89 || raw_opc == 0x8A || raw_opc == 0x8B) {
-        const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
-        if (mod == 3) return true;
-    }
+        // LEA never accesses memory when ModRM is memory form (mod != 3).
+        // mod == 3 raises #UD, so keep it snapshot-protected.
+        if (raw_opc == 0x8D) {
+            const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
+            if (mod != 3 && mod != 0xFF) return true;
+        }
 
-    // LEA never accesses memory: only the address computation, written into
-    // the destination GPR.
-    if (raw_opc == 0x8D) return true;
-
-    // TEST/XCHG reg, reg.
-    if ((raw_opc == 0x84 || raw_opc == 0x85 || raw_opc == 0x86 || raw_opc == 0x87)) {
-        const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
-        if (mod == 3) return true;
-    }
-
-    // MOV r/m, imm (group C6/C7 /0) reg form.
-    if ((raw_opc == 0xC6 || raw_opc == 0xC7) && group_reg == 0) {
-        const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
-        if (mod == 3) return true;
-    }
-
-    // Shift / rotate group on register operand, including count-by-1 and
-    // count-by-CL forms; these never fault.
-    if ((raw_opc == 0xC0 || raw_opc == 0xC1 || raw_opc == 0xD0 || raw_opc == 0xD1 ||
-         raw_opc == 0xD2 || raw_opc == 0xD3) && group2_reg != 0xFF) {
-        const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
-        if (mod == 3) return true;
-    }
-
-    // F6/F7 /0..3 (TEST/NOT/NEG) reg form. /4..5 (MUL/IMUL) cannot fault.
-    // /6..7 (DIV/IDIV) can raise #DE so they remain off the safe list.
-    if ((raw_opc == 0xF6 || raw_opc == 0xF7) && group3_reg != 0xFF) {
-        if (group3_reg <= 5) {
+        // TEST/XCHG reg, reg.
+        if ((raw_opc == 0x84 || raw_opc == 0x85 || raw_opc == 0x86 || raw_opc == 0x87)) {
             const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
             if (mod == 3) return true;
         }
+
+        // MOV r/m, imm (group C6/C7 /0) reg form.
+        if ((raw_opc == 0xC6 || raw_opc == 0xC7) && group_reg == 0) {
+            const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
+            if (mod == 3) return true;
+        }
+
+        // Shift / rotate group on register operand, including count-by-1 and
+        // count-by-CL forms; these never fault.
+        if ((raw_opc == 0xC0 || raw_opc == 0xC1 || raw_opc == 0xD0 || raw_opc == 0xD1 ||
+             raw_opc == 0xD2 || raw_opc == 0xD3) && group2_reg != 0xFF) {
+            const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
+            if (mod == 3) return true;
+        }
+
+        // F6/F7 /0..3 (TEST/NOT/NEG) reg form. /4..5 (MUL/IMUL) cannot fault.
+        // /6..7 (DIV/IDIV) can raise #DE so they remain off the safe list.
+        if ((raw_opc == 0xF6 || raw_opc == 0xF7) && group3_reg != 0xFF) {
+            if (group3_reg <= 5) {
+                const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
+                if (mod == 3) return true;
+            }
+        }
+
+        // FE /0..1 INC/DEC r/m8 reg form.
+        if (raw_opc == 0xFE && fe_reg <= 1) {
+            const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
+            if (mod == 3) return true;
+        }
+
+        // FF /0,/1 INC/DEC on register. Control-transfer variants can fault on
+        // target validation, and CALL also touches the stack, so they stay
+        // snapshot-protected.
+        if (raw_opc == 0xFF && (ff_reg == 0 || ff_reg == 1)) {
+            const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
+            if (mod == 3) return true;
+        }
+
+        // Single-byte status-flag manipulators and NOP / PAUSE.
+        if (raw_opc == 0x90 || raw_opc == 0xF5 || raw_opc == 0xF8 || raw_opc == 0xF9 ||
+            raw_opc == 0xFC || raw_opc == 0xFD) {
+            return true;
+        }
+        return false;
     }
 
-    // FE /0..1 INC/DEC r/m8 reg form.
-    if (raw_opc == 0xFE && fe_reg <= 1) {
-        const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
-        if (mod == 3) return true;
-    }
-
-    // FF /0,/1 INC/DEC on register. Control-transfer variants can fault on
-    // target validation, and CALL also touches the stack, so they stay
-    // snapshot-protected.
-    if (raw_opc == 0xFF && (ff_reg == 0 || ff_reg == 1)) {
-        const uint8_t mod = peek_modrm_mod_field(buf, fetched, prefix_len, 1);
-        if (mod == 3) return true;
-    }
-
-    // Two-byte 0F 1E / 0F 1F (NOP-like / endbr) — pure NOP at runtime.
+    // Two-byte 0F 1E / 0F 1F (NOP-like / endbr) - pure NOP at runtime.
     if (opc == 0x0F1E || opc == 0x0F1F) return true;
 
     // CMOVcc reg form.
@@ -148,14 +163,8 @@ inline bool cpu_decoder_classify_no_fault(
         if (mod == 3) return true;
     }
 
-    // BSWAP r32/r64 — no operand byte beyond the opcode.
+    // BSWAP r32/r64 - no operand byte beyond the opcode.
     if (opc >= 0x0FC8 && opc <= 0x0FCF) return true;
-
-    // Single-byte status-flag manipulators and NOP / PAUSE.
-    if (opc == 0x0090 || opc == 0x00F5 || opc == 0x00F8 || opc == 0x00F9 ||
-        opc == 0x00FC || opc == 0x00FD) {
-        return true;
-    }
 
     return false;
 }
@@ -171,41 +180,123 @@ inline void cpu_decoder_set_inline_ret(DecodedInst* dec, uint8_t prefix_len, int
     dec->flags |= DECODED_FLAG_BRANCH | DECODED_FLAG_INLINE_RET;
 }
 
-// Returns true if `opc` corresponds to one of the escape-owned instructions
-// that should default to #UD when no escape callback is registered (matches
-// the existing cpu_step_with_prefetch behaviour for INT/IN/OUT/SYSCALL/etc).
+// Returns true if `opc` corresponds to a privileged / system instruction that
+// has no built-in emulator implementation and should default to #UD when no
+// escape callback intercepts it.
 inline bool cpu_decoder_is_escape_owned_ud(uint16_t opc) {
     return opc == 0x00CD ||
+        opc == 0x006C || opc == 0x006D || opc == 0x006E || opc == 0x006F ||
         opc == 0x00E4 || opc == 0x00E5 || opc == 0x00E6 || opc == 0x00E7 ||
         opc == 0x00EC || opc == 0x00ED || opc == 0x00EE || opc == 0x00EF ||
         opc == 0x0F05 || opc == 0x0F34 ||
-        opc == 0x00F4 ||           // HLT
-        opc == 0x0FA2 ||           // CPUID
-        opc == 0x0F20 || opc == 0x0F22; // MOV CRx
+        opc == 0x0F20 || opc == 0x0F21 || opc == 0x0F22 || opc == 0x0F23 ||
+        opc == 0x0F30 || opc == 0x0F32;
 }
 
-// Returns true if `opc` could possibly be an escape instruction (intercept
-// candidate for cpueaxh_escape_add). The opposite "definitely not an escape"
-// is what the hook/escape dispatch loop in cpueaxh_emu_start uses to skip
-// the fetch + classifier on cache hits. Mirrors the opcode coverage of
-// cpueaxh_classify_escape_instruction, with the conservative addendum that
-// 0x0F01 (XGETBV/RDTSCP/SGDT/SIDT/...) and 0x0FC7 (RDRAND/CMPXCHG8B/...) and
-// 0x0F1E (RDSSP/NOP-ish CET) are escape-candidates as a whole because their
-// sub-encodings determine the actual escape ID.
-inline bool cpu_decoder_is_escape_candidate_opc(uint16_t opc) {
-    if (opc == 0x00CC || opc == 0x00CD || opc == 0x00F4) return true; // INT3 / INT / HLT
-    if (opc == 0x00E4 || opc == 0x00E5 || opc == 0x00E6 || opc == 0x00E7 ||
-        opc == 0x00EC || opc == 0x00ED || opc == 0x00EE || opc == 0x00EF ||
-        opc == 0x006C || opc == 0x006D) {
-        return true; // IN / OUT / INS
+// Single source of truth for classifying escape-eligible instructions and
+// their exact encoded byte length. Results are cached inside DecodedInst so
+// the outer escape dispatcher never re-parses prefixes or opcodes on hits.
+//
+// `out_illegal_lock` is set when an escape opcode carries an illegal 0xF0 LOCK
+// prefix (which must raise architectural #UD instead of firing an escape or
+// raising #BP / HALT). `out_truncated` is set when an escape opcode starts
+// near the end of a page and `fetched` lacks the required immediate/ModRM byte.
+inline uint8_t cpu_decoder_classify_escape(
+    const CPU_CONTEXT* ctx,
+    const uint8_t* buf, int fetched, int prefix_len, uint16_t opc,
+    uint8_t* out_length, bool* out_illegal_lock, bool* out_truncated)
+{
+    *out_length = 0;
+    *out_illegal_lock = false;
+    *out_truncated = false;
+    if (!buf || fetched <= prefix_len) {
+        return CPUEAXH_ESCAPE_INSN_NONE;
     }
-    if (opc == 0x0F05 || opc == 0x0F34) return true; // SYSCALL / SYSENTER
-    if (opc == 0x0FA2 || opc == 0x0F31) return true; // CPUID / RDTSC
-    if (opc == 0x0F01) return true;                  // XGETBV / RDTSCP / ...
-    if (opc == 0x0FC7) return true;                  // RDRAND (sub-encoded)
-    if (opc == 0x0F20 || opc == 0x0F22) return true; // MOV CRx
-    if (opc == 0x0F1E) return true;                  // RDSSP / CET NOP
-    return false;
+
+    bool has_lock = false;
+    bool has_f3 = false;
+    bool rex_w = false;
+    const bool allow_rex = cpu_allows_rex_prefix(ctx);
+    for (int i = 0; i < prefix_len; ++i) {
+        const uint8_t p = buf[i];
+        if (p == 0xF0) has_lock = true;
+        else if (p == 0xF3) has_f3 = true;
+        else if (allow_rex && p >= 0x40 && p <= 0x4F) rex_w = ((p & 0x08) != 0);
+    }
+
+    auto finish = [&](uint8_t id, int req_len) -> uint8_t {
+        if (fetched < req_len) {
+            *out_truncated = true;
+            return CPUEAXH_ESCAPE_INSN_NONE;
+        }
+        if (has_lock) {
+            *out_illegal_lock = true;
+            *out_length = (uint8_t)req_len;
+            return CPUEAXH_ESCAPE_INSN_NONE;
+        }
+        *out_length = (uint8_t)req_len;
+        return id;
+    };
+
+    switch (opc) {
+    case 0x00CC: return finish(CPUEAXH_ESCAPE_INSN_INT3, prefix_len + 1);
+    case 0x00CD: return finish(CPUEAXH_ESCAPE_INSN_INT,  prefix_len + 2);
+    case 0x00F4: return finish(CPUEAXH_ESCAPE_INSN_HLT,  prefix_len + 1);
+    case 0x00E4:
+    case 0x00E5: return finish(CPUEAXH_ESCAPE_INSN_IN,   prefix_len + 2);
+    case 0x00EC:
+    case 0x00ED: return finish(CPUEAXH_ESCAPE_INSN_IN,   prefix_len + 1);
+    case 0x006C:
+    case 0x006D: return finish(CPUEAXH_ESCAPE_INSN_INS,  prefix_len + 1);
+    case 0x00E6:
+    case 0x00E7: return finish(CPUEAXH_ESCAPE_INSN_OUT,  prefix_len + 2);
+    case 0x00EE:
+    case 0x00EF: return finish(CPUEAXH_ESCAPE_INSN_OUT,  prefix_len + 1);
+    case 0x006E:
+    case 0x006F: return finish(CPUEAXH_ESCAPE_INSN_OUTS, prefix_len + 1);
+    case 0x0F05: return finish(CPUEAXH_ESCAPE_INSN_SYSCALL,  prefix_len + 2);
+    case 0x0F34: return finish(CPUEAXH_ESCAPE_INSN_SYSENTER, prefix_len + 2);
+    case 0x0FA2: return finish(CPUEAXH_ESCAPE_INSN_CPUID,    prefix_len + 2);
+    case 0x0F31: return finish(CPUEAXH_ESCAPE_INSN_RDTSC,    prefix_len + 2);
+    case 0x0F32: return finish(CPUEAXH_ESCAPE_INSN_RDMSR,    prefix_len + 2);
+    case 0x0F30: return finish(CPUEAXH_ESCAPE_INSN_WRMSR,    prefix_len + 2);
+    case 0x0F20: return finish(CPUEAXH_ESCAPE_INSN_READCRX,  prefix_len + 3);
+    case 0x0F22: return finish(CPUEAXH_ESCAPE_INSN_WRITECRX, prefix_len + 3);
+    case 0x0F21: return finish(CPUEAXH_ESCAPE_INSN_READDRX,  prefix_len + 3);
+    case 0x0F23: return finish(CPUEAXH_ESCAPE_INSN_WRITEDRX, prefix_len + 3);
+    case 0x0F01:
+        if (fetched >= prefix_len + 3) {
+            const uint8_t ext = buf[prefix_len + 2];
+            if (ext == 0xD0) return finish(CPUEAXH_ESCAPE_INSN_XGETBV, prefix_len + 3);
+            if (ext == 0xD1) return finish(CPUEAXH_ESCAPE_INSN_XSETBV, prefix_len + 3);
+            if (ext == 0xF9) return finish(CPUEAXH_ESCAPE_INSN_RDTSCP, prefix_len + 3);
+        }
+        return CPUEAXH_ESCAPE_INSN_NONE;
+    case 0x0FC7:
+        if (fetched >= prefix_len + 3) {
+            const uint8_t modrm = buf[prefix_len + 2];
+            if (((modrm >> 6) & 0x03) == 3) {
+                const uint8_t reg = (uint8_t)((modrm >> 3) & 0x07);
+                if (reg == 6) return finish(CPUEAXH_ESCAPE_INSN_RDRAND, prefix_len + 3);
+                if (reg == 7) return finish(CPUEAXH_ESCAPE_INSN_RDSEED, prefix_len + 3);
+            }
+        }
+        return CPUEAXH_ESCAPE_INSN_NONE;
+    case 0x0F1E:
+        if (has_f3) {
+            if (fetched < prefix_len + 3) {
+                *out_truncated = true;
+                return CPUEAXH_ESCAPE_INSN_NONE;
+            }
+            const uint8_t modrm = buf[prefix_len + 2];
+            if (((modrm >> 6) & 0x03) == 3 && ((modrm >> 3) & 0x07) == 1) {
+                return finish(rex_w ? CPUEAXH_ESCAPE_INSN_RDSSPQ : CPUEAXH_ESCAPE_INSN_RDSSPD, prefix_len + 3);
+            }
+        }
+        return CPUEAXH_ESCAPE_INSN_NONE;
+    default:
+        return CPUEAXH_ESCAPE_INSN_NONE;
+    }
 }
 
 // Predicate version that checks the special is_xgetbv / is_rdtscp encodings.
@@ -256,18 +347,18 @@ inline DecodedExecuteFn cpu_decoder_resolve_two_byte_misc(
     if (opc == 0x0FBC || opc == 0x0FBD) return execute_bsf;
     if (opc == 0x0FB8) return execute_popcnt;
     if (opc >= 0x0FC8 && opc <= 0x0FCF) return execute_bswap;
-    if (opc == 0x0F31) { *out_ud = true; return NULL; }
+    if (opc == 0x0FA2) return execute_cpuid;
+    if (opc == 0x0F31) return execute_rdtsc;
     if (opc == 0x0FC0 || opc == 0x0FC1) return execute_xadd;
     if (opc == 0x0FB0 || opc == 0x0FB1) return execute_cmpxchg;
     if (opc == 0x0FC7 && is_rdpid_instruction(buf, fetched, prefix_len)) return execute_rdpid;
     if (opc == 0x0FC7 && (prefix_len + 2) < (int)fetched) {
         const uint8_t modrm = buf[prefix_len + 2];
         if ((((modrm >> 3) & 0x07) == 7) && (((modrm >> 6) & 0x03) == 3)) { *out_ud = true; return NULL; }
-        if (is_rdrand_instruction(buf, fetched)) { *out_ud = true; return NULL; }
+        if ((((modrm >> 3) & 0x07) == 6) && (((modrm >> 6) & 0x03) == 3)) return execute_rdrand;
         return execute_cmpxchg8b16b;
     }
     if (opc == 0x0FC7) {
-        if (is_rdrand_instruction(buf, fetched)) { *out_ud = true; return NULL; }
         return execute_cmpxchg8b16b;
     }
     return NULL;
@@ -389,6 +480,11 @@ inline bool cpu_decoder_dec_inst_safe_to_replay_recompute_addr(const DecodedInst
 // Mid-file forward declaration for the per-family attach routine. The actual
 // function lives below (after cpu_decode_instruction) so it can reference the
 // execute_*_fast wrappers without polluting the dispatch ladder.
+inline void cpu_decoder_try_attach_inline_uop(CPU_CONTEXT* ctx,
+                                              const uint8_t* buf,
+                                              int prefix_len,
+                                              DecodedInst* dec);
+
 inline void cpu_decoder_try_attach_fast_handler(CPU_CONTEXT* ctx,
                                                 const uint8_t* buf,
                                                 int fetched,
@@ -484,18 +580,38 @@ inline void cpu_decode_instruction(
         dec->flags |= DECODED_FLAG_BRANCH;
     }
 
-    // Stamp KNOWN_NOT_ESCAPE before any early-return below so the hook/escape
-    // dispatch loop can short-circuit on the very first cache hit, even for
-    // UD/BP-classified instructions (those raise their own exception path
-    // and are not in the escape-candidate set anyway).
-    if (!cpu_decoder_is_escape_candidate_opc(opc)) {
+    // Single-source escape classification: compute escape_insn_id + exact
+    // length once at decode time and cache in DecodedInst. Any non-escape
+    // instruction gets DECODED_FLAG_KNOWN_NOT_ESCAPE for zero-overhead BB runs.
+    bool escape_illegal_lock = false;
+    bool escape_truncated = false;
+    dec->escape_insn_id = cpu_decoder_classify_escape(
+        ctx, buf, fetched, prefix_len, opc, &dec->escape_length, &escape_illegal_lock, &escape_truncated);
+    if (escape_truncated) {
+        dec->byte_count = 0;
+        return;
+    }
+    if (escape_illegal_lock) {
+        dec->flags |= DECODED_FLAG_KNOWN_NOT_ESCAPE | DECODED_FLAG_UD;
+        return;
+    }
+    if (dec->escape_insn_id == CPUEAXH_ESCAPE_INSN_NONE) {
         dec->flags |= DECODED_FLAG_KNOWN_NOT_ESCAPE;
     }
 
-    if (opc == 0x00F4) { dec->flags |= DECODED_FLAG_UD; return; }
-    if (opc == 0x00CC) { dec->flags |= DECODED_FLAG_BP; return; }
+    if (opc == 0x00F4) {
+        dec->flags |= DECODED_FLAG_HALT;
+        dec->length = dec->escape_length;
+        return;
+    }
+    if (opc == 0x00CC) {
+        dec->flags |= DECODED_FLAG_BP;
+        dec->length = dec->escape_length;
+        return;
+    }
     if (cpu_decoder_is_escape_owned_ud(opc)) {
         dec->flags |= DECODED_FLAG_UD;
+        dec->length = dec->escape_length;
         return;
     }
 
@@ -759,11 +875,14 @@ inline void cpu_decode_instruction(
             }
         }
         else if (is_xgetbv) {
-            dec->flags |= DECODED_FLAG_UD;
-            return;
+            handler = execute_xgetbv;
         }
         else if (is_rdtscp) {
+            handler = execute_rdtscp;
+        }
+        else if (dec->escape_insn_id == CPUEAXH_ESCAPE_INSN_XSETBV) {
             dec->flags |= DECODED_FLAG_UD;
+            dec->length = dec->escape_length;
             return;
         }
         else if (is_endbr_instruction(buf, (size_t)fetched)) {
@@ -1035,6 +1154,7 @@ inline void cpu_decode_instruction(
     //       declared in its instruction header.
     cpu_decoder_try_attach_fast_handler(ctx, buf, fetched, prefix_len,
                                         opc, raw_opc, dec);
+    cpu_decoder_try_attach_inline_uop(ctx, buf, prefix_len, dec);
 }
 
 inline void cpu_decoder_try_attach_fast_handler(CPU_CONTEXT* ctx,
@@ -1065,7 +1185,7 @@ inline void cpu_decoder_try_attach_fast_handler(CPU_CONTEXT* ctx,
         return;
     }
 
-    // MOV family — covers 88..8E reg-reg, A0..A3 mov AL/AX/RAX moffs, B0..BF
+    // MOV family - covers 88..8E reg-reg, A0..A3 mov AL/AX/RAX moffs, B0..BF
     // mov reg,imm, C6/C7 mov reg,imm. The shared executor body is invoked
     // through execute_mov_fast after stamping the cached prefix bits back
     // into ctx, so we re-use the entire legacy switch ladder unchanged.
@@ -1114,6 +1234,7 @@ inline void cpu_decoder_try_attach_fast_handler(CPU_CONTEXT* ctx,
     };
 
     if (dec->handler == execute_mov) { attach_one_recompute_addr(decode_mov_instruction, execute_mov_fast); return; }
+    if (dec->handler == execute_lea) { attach_one_recompute_addr(decode_lea_instruction, execute_lea_fast); return; }
     if (dec->handler == execute_add) { attach_one_recompute_addr(decode_add_instruction, execute_add_fast); return; }
     if (dec->handler == execute_sub) { attach_one_recompute_addr(decode_sub_instruction, execute_sub_fast); return; }
     if (dec->handler == execute_cmp) { attach_one_recompute_addr(decode_cmp_instruction, execute_cmp_fast); return; }
@@ -1207,4 +1328,466 @@ inline void cpu_decoder_try_attach_fast_handler(CPU_CONTEXT* ctx,
     if (dec->handler == execute_sse_mov_misc)  { attach_one(decode_sse_mov_misc_instruction,execute_sse_mov_misc_fast);return; }
 
     (void)raw_opc;
+}
+
+// Upgrade the hottest 64-bit long-mode instructions that already have a
+// verified fast_handler payload into specialized inline micro-ops. These run
+// directly inside the executor's dispatch switch with zero indirect call,
+// zero prefix-state copy, and single-write RFLAGS synthesis.
+inline void cpu_decoder_try_attach_inline_uop(CPU_CONTEXT* ctx,
+                                              const uint8_t* buf,
+                                              int prefix_len,
+                                              DecodedInst* dec)
+{
+    if (!ctx || !ctx->cs.descriptor.long_mode || !dec || !dec->fast_handler) {
+        return;
+    }
+    if (dec->inline_kind != DECODED_INLINE_NONE || dec->segment_override >= 0 || dec->length == 0) {
+        return;
+    }
+    for (int i = 0; i < prefix_len; ++i) {
+        if (buf[i] == 0xF0) {
+            return;
+        }
+    }
+
+    const DecodedInstruction& inst = dec->cached;
+    const DecodedPrefixState& p = dec->prefix;
+
+    auto extract_mem64 = [&](uint8_t* out_base, uint8_t* out_index, uint8_t* out_scale, int32_t* out_disp) -> bool {
+        if (inst.address_size != 64) {
+            return false;
+        }
+        const uint8_t mod = (inst.modrm >> 6) & 0x03;
+        const uint8_t raw_rm = inst.modrm & 0x07;
+        if (mod == 3) {
+            return false;
+        }
+        if (raw_rm != 4) {
+            if (mod == 0 && raw_rm == 5) {
+                return false; // RIP-relative
+            }
+            *out_base  = (uint8_t)(raw_rm | (p.rex_b ? 8 : 0));
+            *out_index = 0xFF;
+            *out_scale = 0;
+            *out_disp  = (mod == 0) ? 0 : inst.displacement;
+            return true;
+        }
+        if (!inst.has_sib) {
+            return false;
+        }
+        const uint8_t raw_base  = inst.sib & 0x07;
+        const uint8_t raw_index = (inst.sib >> 3) & 0x07;
+        const uint8_t scale     = (inst.sib >> 6) & 0x03;
+        if (mod == 0 && raw_base == 5) {
+            return false; // no-base [index*scale + disp32]
+        }
+        *out_base  = (uint8_t)(raw_base | (p.rex_b ? 8 : 0));
+        *out_index = (raw_index == 4 && !p.rex_x) ? 0xFF : (uint8_t)(raw_index | (p.rex_x ? 8 : 0));
+        *out_scale = scale;
+        *out_disp  = (mod == 0) ? 0 : inst.displacement;
+        return true;
+    };
+
+    // LEA r64, [base + index*scale + disp] and RIP-relative LEA r64, [rip + disp32].
+    if (dec->handler == execute_lea && p.rex_w) {
+        if (inst.address_size == 64 && ((inst.modrm >> 6) & 0x03) == 0 && (inst.modrm & 0x07) == 5) {
+            dec->inline_kind = DECODED_INLINE_LEA64_RIP;
+            dec->u_dst = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+            dec->inline_jcc_disp32 = inst.displacement;
+            return;
+        }
+        uint8_t base = 0, idx = 0xFF, scale = 0;
+        int32_t disp = 0;
+        if (extract_mem64(&base, &idx, &scale, &disp)) {
+            dec->inline_kind = DECODED_INLINE_LEA64_DISP;
+            dec->u_dst = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+            dec->u_src = base;
+            dec->u_sib_index = idx;
+            dec->u_sib_scale = scale;
+            dec->inline_jcc_disp32 = disp;
+            return;
+        }
+        return;
+    }
+
+    // MOVSXD r64, r32 (reg-reg form).
+    if (dec->handler == execute_movsxd && p.rex_w && ((inst.modrm >> 6) & 0x03) == 3) {
+        dec->inline_kind = DECODED_INLINE_MOVSXD_RR;
+        dec->u_dst = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+        dec->u_src = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+        return;
+    }
+
+    // TEST r64, r64 / TEST r32, r32 (0x85, reg-reg form).
+    if (dec->handler == execute_test && inst.opcode == 0x85 && ((inst.modrm >> 6) & 0x03) == 3) {
+        const uint8_t reg = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+        const uint8_t rm  = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+        if (p.rex_w) {
+            dec->inline_kind = DECODED_INLINE_TEST64_RR;
+            dec->u_dst = rm;
+            dec->u_src = reg;
+            return;
+        }
+        if (!p.operand_size_override) {
+            dec->inline_kind = DECODED_INLINE_TEST32_RR;
+            dec->u_dst = rm;
+            dec->u_src = reg;
+            return;
+        }
+        return;
+    }
+
+    // MOV r64/r32, r64/r32, MOV r32/r64, imm32, and [base + index*scale + disp] load/store.
+    if (dec->handler == execute_mov) {
+        if (inst.opcode >= 0xB8 && inst.opcode <= 0xBF && !p.rex_w && !p.operand_size_override) {
+            dec->inline_kind = DECODED_INLINE_MOV32_RI;
+            dec->u_dst = (uint8_t)((inst.opcode - 0xB8) | (p.rex_b ? 8 : 0));
+            dec->inline_jcc_disp32 = (int32_t)(uint32_t)inst.immediate;
+            return;
+        }
+        if (inst.opcode == 0xC7 && ((inst.modrm >> 6) & 0x03) == 3) {
+            const uint8_t rm = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+            if (p.rex_w) {
+                dec->inline_kind = DECODED_INLINE_MOV64_RI32;
+                dec->u_dst = rm;
+                dec->inline_jcc_disp32 = (int32_t)(uint32_t)inst.immediate;
+                return;
+            }
+            if (!p.operand_size_override) {
+                dec->inline_kind = DECODED_INLINE_MOV32_RI;
+                dec->u_dst = rm;
+                dec->inline_jcc_disp32 = (int32_t)(uint32_t)inst.immediate;
+                return;
+            }
+        }
+        if (inst.opcode == 0x89 || inst.opcode == 0x8B) {
+            const uint8_t mod = (inst.modrm >> 6) & 0x03;
+            const uint8_t raw_rm = inst.modrm & 0x07;
+            const uint8_t reg = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+            const uint8_t rm  = (uint8_t)(raw_rm | (p.rex_b ? 8 : 0));
+            if (mod == 3) {
+                if (p.rex_w) {
+                    dec->inline_kind = DECODED_INLINE_MOV64_RR;
+                    dec->u_dst = (inst.opcode == 0x89) ? rm : reg;
+                    dec->u_src = (inst.opcode == 0x89) ? reg : rm;
+                    return;
+                }
+                if (!p.operand_size_override) {
+                    dec->inline_kind = DECODED_INLINE_MOV32_RR;
+                    dec->u_dst = (inst.opcode == 0x89) ? rm : reg;
+                    dec->u_src = (inst.opcode == 0x89) ? reg : rm;
+                    return;
+                }
+            }
+            else {
+                if (inst.address_size == 64 && mod == 0 && raw_rm == 5) {
+                    if (p.rex_w) {
+                        dec->inline_jcc_disp32 = inst.displacement;
+                        if (inst.opcode == 0x8B) {
+                            dec->inline_kind = DECODED_INLINE_MOV64_LOAD_RIP;
+                            dec->u_dst = reg;
+                        }
+                        else {
+                            dec->inline_kind = DECODED_INLINE_MOV64_STORE_RIP;
+                            dec->u_src = reg;
+                        }
+                        return;
+                    }
+                    if (!p.operand_size_override) {
+                        dec->inline_jcc_disp32 = inst.displacement;
+                        if (inst.opcode == 0x8B) {
+                            dec->inline_kind = DECODED_INLINE_MOV32_LOAD_RIP;
+                            dec->u_dst = reg;
+                        }
+                        else {
+                            dec->inline_kind = DECODED_INLINE_MOV32_STORE_RIP;
+                            dec->u_src = reg;
+                        }
+                        return;
+                    }
+                }
+                uint8_t base = 0, idx = 0xFF, scale = 0;
+                int32_t disp = 0;
+                if (extract_mem64(&base, &idx, &scale, &disp)) {
+                    if (p.rex_w) {
+                        dec->inline_jcc_disp32 = disp;
+                        dec->u_sib_index = idx;
+                        dec->u_sib_scale = scale;
+                        if (inst.opcode == 0x8B) {
+                            dec->inline_kind = DECODED_INLINE_MOV64_LOAD_DISP;
+                            dec->u_dst = reg;
+                            dec->u_src = base;
+                        }
+                        else {
+                            dec->inline_kind = DECODED_INLINE_MOV64_STORE_DISP;
+                            dec->u_dst = base;
+                            dec->u_src = reg;
+                        }
+                        return;
+                    }
+                    if (!p.operand_size_override && idx == 0xFF) {
+                        dec->inline_jcc_disp32 = disp;
+                        dec->u_sib_index = 0xFF;
+                        dec->u_sib_scale = 0;
+                        if (inst.opcode == 0x8B) {
+                            dec->inline_kind = DECODED_INLINE_MOV32_LOAD_DISP;
+                            dec->u_dst = reg;
+                            dec->u_src = base;
+                        }
+                        else {
+                            dec->inline_kind = DECODED_INLINE_MOV32_STORE_DISP;
+                            dec->u_dst = base;
+                            dec->u_src = reg;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // 64-bit & 32-bit ALU: ADD / OR / AND / SUB / XOR / CMP.
+    uint8_t alu_op = 0xFF;
+    if (dec->handler == execute_add) alu_op = DECODED_ALU_ADD;
+    else if (dec->handler == execute_or)  alu_op = DECODED_ALU_OR;
+    else if (dec->handler == execute_and) alu_op = DECODED_ALU_AND;
+    else if (dec->handler == execute_sub) alu_op = DECODED_ALU_SUB;
+    else if (dec->handler == execute_xor) alu_op = DECODED_ALU_XOR;
+    else if (dec->handler == execute_cmp) alu_op = DECODED_ALU_CMP;
+
+    if (alu_op != 0xFF && (p.rex_w || !p.operand_size_override)) {
+        const bool is64 = p.rex_w != 0;
+        const uint8_t opc = inst.opcode;
+        if (opc == 0x83 || opc == 0x81) {
+            const uint8_t mod = (inst.modrm >> 6) & 0x03;
+            if (mod == 3) {
+                dec->inline_kind = is64 ? DECODED_INLINE_ALU64_RI : DECODED_INLINE_ALU32_RI;
+                dec->u_op = alu_op;
+                dec->u_dst = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+                dec->inline_jcc_disp32 = (opc == 0x83)
+                    ? (int32_t)(int8_t)(inst.immediate & 0xFFu)
+                    : (int32_t)(uint32_t)inst.immediate;
+                return;
+            }
+        }
+        else if (opc == 0x05 || opc == 0x0D || opc == 0x25 || opc == 0x2D || opc == 0x35 || opc == 0x3D) {
+            dec->inline_kind = is64 ? DECODED_INLINE_ALU64_RI : DECODED_INLINE_ALU32_RI;
+            dec->u_op = alu_op;
+            dec->u_dst = REG_RAX;
+            dec->inline_jcc_disp32 = (int32_t)(uint32_t)inst.immediate;
+            return;
+        }
+        else if ((opc & 0x07) == 0x01 || (opc & 0x07) == 0x03) {
+            const uint8_t mod = (inst.modrm >> 6) & 0x03;
+            const uint8_t raw_rm = inst.modrm & 0x07;
+            const uint8_t reg = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+            const uint8_t rm  = (uint8_t)(raw_rm | (p.rex_b ? 8 : 0));
+            const bool reg_is_dst = ((opc & 0x07) == 0x03);
+            if (mod == 3) {
+                dec->inline_kind = is64 ? DECODED_INLINE_ALU64_RR : DECODED_INLINE_ALU32_RR;
+                dec->u_op = alu_op;
+                dec->u_dst = reg_is_dst ? reg : rm;
+                dec->u_src = reg_is_dst ? rm : reg;
+                return;
+            }
+            if (is64 && reg_is_dst && inst.address_size == 64 && raw_rm != 4 && !(mod == 0 && raw_rm == 5)) {
+                dec->inline_kind = DECODED_INLINE_ALU64_LOAD_DISP;
+                dec->u_op = alu_op;
+                dec->u_dst = reg;
+                dec->u_src = rm;
+                dec->u_sib_index = 0xFF;
+                dec->u_sib_scale = 0;
+                dec->inline_jcc_disp32 = (mod == 0) ? 0 : inst.displacement;
+                return;
+            }
+        }
+        return;
+    }
+
+    // PUSH r64 (50..57) / POP r64 (58..5F) without 0x66 override.
+    if (dec->handler == execute_push && inst.opcode >= 0x50 && inst.opcode <= 0x57 && !p.operand_size_override) {
+        dec->inline_kind = DECODED_INLINE_PUSH_R64;
+        dec->u_src = (uint8_t)((inst.opcode - 0x50) | (p.rex_b ? 8 : 0));
+        return;
+    }
+    if (dec->handler == execute_pop && inst.opcode >= 0x58 && inst.opcode <= 0x5F && !p.operand_size_override) {
+        dec->inline_kind = DECODED_INLINE_POP_R64;
+        dec->u_dst = (uint8_t)((inst.opcode - 0x58) | (p.rex_b ? 8 : 0));
+        return;
+    }
+
+    // INC / DEC r64/r32 (FF /0, FF /1, mod == 3).
+    if ((dec->handler == execute_inc || dec->handler == execute_dec) &&
+        inst.opcode == 0xFF && ((inst.modrm >> 6) & 0x03) == 3) {
+        const bool is_inc = (dec->handler == execute_inc);
+        const uint8_t rm = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+        if (p.rex_w) {
+            dec->inline_kind = is_inc ? DECODED_INLINE_INC64_R : DECODED_INLINE_DEC64_R;
+            dec->u_dst = rm;
+            return;
+        }
+        if (!p.operand_size_override) {
+            dec->inline_kind = is_inc ? DECODED_INLINE_INC32_R : DECODED_INLINE_DEC32_R;
+            dec->u_dst = rm;
+            return;
+        }
+        return;
+    }
+
+    // Constant SHL / SHR / SAR r64/r32, imm8/1 (C1 / D1, mod == 3, masked count != 0).
+    if ((dec->handler == execute_shl || dec->handler == execute_shr || dec->handler == execute_sar) &&
+        (inst.opcode == 0xC1 || inst.opcode == 0xD1) && ((inst.modrm >> 6) & 0x03) == 3) {
+        const uint8_t shift_op = (dec->handler == execute_shl) ? 0u : (dec->handler == execute_shr) ? 1u : 2u;
+        const uint8_t raw_cnt = (inst.opcode == 0xD1) ? 1u : (uint8_t)(inst.immediate & 0xFFu);
+        const uint8_t rm = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+        if (p.rex_w) {
+            const uint8_t cnt = (uint8_t)(raw_cnt & 0x3Fu);
+            if (cnt != 0) {
+                dec->inline_kind = DECODED_INLINE_SHIFT64_RI;
+                dec->u_op = shift_op;
+                dec->u_dst = rm;
+                dec->u_src = cnt;
+                return;
+            }
+        }
+        else if (!p.operand_size_override) {
+            const uint8_t cnt = (uint8_t)(raw_cnt & 0x1Fu);
+            if (cnt != 0) {
+                dec->inline_kind = DECODED_INLINE_SHIFT32_RI;
+                dec->u_op = shift_op;
+                dec->u_dst = rm;
+                dec->u_src = cnt;
+                return;
+            }
+        }
+        return;
+    }
+
+    // CALL rel32 (E8) and CALL r64 (FF /2, mod == 3) in 64-bit mode.
+    if (dec->handler == execute_call && !p.operand_size_override && inst.operand_size == 64) {
+        if (inst.opcode == 0xE8) {
+            dec->inline_kind = DECODED_INLINE_CALL_REL32;
+            dec->inline_jcc_disp32 = (int32_t)(uint32_t)inst.immediate;
+            return;
+        }
+        if (inst.opcode == 0xFF && ((inst.modrm >> 6) & 0x03) == 3 && ((inst.modrm >> 3) & 0x07) == 2) {
+            dec->inline_kind = DECODED_INLINE_CALL_R64;
+            dec->u_src = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+            return;
+        }
+    }
+
+    // JMP rel8 (EB) / JMP rel32 (E9) / JMP r64 (FF /4, mod == 3) in 64-bit mode.
+    if (dec->handler == execute_jmp && !p.operand_size_override && inst.operand_size == 64) {
+        if (inst.opcode == 0xEB) {
+            dec->inline_kind = DECODED_INLINE_JMP_REL32;
+            dec->inline_jcc_disp32 = (int32_t)(int8_t)(inst.immediate & 0xFFu);
+            return;
+        }
+        if (inst.opcode == 0xE9) {
+            dec->inline_kind = DECODED_INLINE_JMP_REL32;
+            dec->inline_jcc_disp32 = (int32_t)(uint32_t)inst.immediate;
+            return;
+        }
+        if (inst.opcode == 0xFF && ((inst.modrm >> 6) & 0x03) == 3 && ((inst.modrm >> 3) & 0x07) == 4) {
+            dec->inline_kind = DECODED_INLINE_JMP_R64;
+            dec->u_src = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+            return;
+        }
+    }
+
+    // MOVZX r32/r64, r/m8 (0F B6) and r/m16 (0F B7) without 0x66 override.
+    if (dec->handler == execute_movzx && (inst.opcode == 0xB6 || inst.opcode == 0xB7) &&
+        (p.rex_w || !p.operand_size_override)) {
+        const uint8_t mod = (inst.modrm >> 6) & 0x03;
+        const uint8_t raw_rm = inst.modrm & 0x07;
+        const uint8_t reg = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+        if (mod == 3) {
+            if (inst.opcode == 0xB6 && (raw_rm < 4 || p.rex_present)) {
+                dec->inline_kind = DECODED_INLINE_MOVZX8_RR;
+                dec->u_dst = reg;
+                dec->u_src = (uint8_t)(raw_rm | (p.rex_b ? 8 : 0));
+                return;
+            }
+            if (inst.opcode == 0xB7) {
+                dec->inline_kind = DECODED_INLINE_MOVZX16_RR;
+                dec->u_dst = reg;
+                dec->u_src = (uint8_t)(raw_rm | (p.rex_b ? 8 : 0));
+                return;
+            }
+        }
+        else {
+            uint8_t base = 0, idx = 0xFF, scale = 0;
+            int32_t disp = 0;
+            if (extract_mem64(&base, &idx, &scale, &disp)) {
+                dec->inline_kind = (inst.opcode == 0xB6) ? DECODED_INLINE_MOVZX8_LOAD : DECODED_INLINE_MOVZX16_LOAD;
+                dec->u_dst = reg;
+                dec->u_src = base;
+                dec->u_sib_index = idx;
+                dec->u_sib_scale = scale;
+                dec->inline_jcc_disp32 = disp;
+                return;
+            }
+        }
+        return;
+    }
+
+    // NOT r64/r32 (F7 /2, mod == 3).
+    if (dec->handler == execute_not && inst.opcode == 0xF7 && ((inst.modrm >> 6) & 0x03) == 3) {
+        const uint8_t rm = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+        if (p.rex_w) {
+            dec->inline_kind = DECODED_INLINE_NOT64_R;
+            dec->u_dst = rm;
+            return;
+        }
+        if (!p.operand_size_override) {
+            dec->inline_kind = DECODED_INLINE_NOT32_R;
+            dec->u_dst = rm;
+            return;
+        }
+        return;
+    }
+
+    // CMOVcc r64/r32, r64/r32 (0F 40..4F, mod == 3).
+    if (dec->handler == execute_cmovcc && ((inst.modrm >> 6) & 0x03) == 3 &&
+        inst.opcode >= 0x40 && inst.opcode <= 0x4F) {
+        const uint8_t reg = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+        const uint8_t rm  = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+        if (p.rex_w) {
+            dec->inline_kind = DECODED_INLINE_CMOVCC64_RR;
+            dec->u_op  = (uint8_t)(inst.opcode & 0x0F);
+            dec->u_dst = reg;
+            dec->u_src = rm;
+            return;
+        }
+        if (!p.operand_size_override) {
+            dec->inline_kind = DECODED_INLINE_CMOVCC32_RR;
+            dec->u_op  = (uint8_t)(inst.opcode & 0x0F);
+            dec->u_dst = reg;
+            dec->u_src = rm;
+            return;
+        }
+        return;
+    }
+
+    // Two-operand IMUL r64/r32, r64/r32 (0F AF, mod == 3).
+    if (dec->handler == execute_imul && inst.opcode == 0xAF && ((inst.modrm >> 6) & 0x03) == 3) {
+        const uint8_t reg = (uint8_t)(((inst.modrm >> 3) & 0x07) | (p.rex_r ? 8 : 0));
+        const uint8_t rm  = (uint8_t)((inst.modrm & 0x07) | (p.rex_b ? 8 : 0));
+        if (p.rex_w) {
+            dec->inline_kind = DECODED_INLINE_IMUL64_RR;
+            dec->u_dst = reg;
+            dec->u_src = rm;
+            return;
+        }
+        if (!p.operand_size_override) {
+            dec->inline_kind = DECODED_INLINE_IMUL32_RR;
+            dec->u_dst = reg;
+            dec->u_src = rm;
+            return;
+        }
+        return;
+    }
 }

@@ -76,6 +76,7 @@ struct TestBridgeBlock {
     std::uint64_t saved_stack2;
     std::uint64_t guest_rax;
     std::uint64_t guest_r10;
+    std::uint64_t has_avx;
 };
 
 // Keep the native runner's hard-coded MASM offsets in sync with the public context layout.
@@ -5770,22 +5771,22 @@ inline cpueaxh_err write_manual_ins_value(cpueaxh_engine* engine, std::uint64_t 
     return cpueaxh_mem_write(engine, address, buffer, static_cast<std::size_t>(operand_bytes));
 }
 
-inline cpueaxh_err manual_ins_escape_callback(
+inline cpueaxh_escape_action manual_ins_escape_callback(
     cpueaxh_engine* engine,
-    cpueaxh_x86_context* context,
-    const std::uint8_t* instruction,
+    const cpueaxh_escape_info* info,
     void* user_data) {
     ManualInsEscapeState* state = reinterpret_cast<ManualInsEscapeState*>(user_data);
-    if (!engine || !context || !instruction || !state) {
-        return CPUEAXH_ERR_ARG;
+    if (!engine || !info || !info->instruction || !state) {
+        return CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION;
     }
 
+    const std::uint8_t* instruction = info->instruction;
     std::size_t offset = 0;
     bool operand_size_override = false;
     bool address_size_override = false;
     bool has_lock_prefix = false;
     std::uint8_t rep_prefix = 0;
-    while (true) {
+    while (offset < info->instruction_size) {
         const std::uint8_t prefix = instruction[offset];
         if (prefix == 0x66) {
             operand_size_override = true;
@@ -5815,50 +5816,57 @@ inline cpueaxh_err manual_ins_escape_callback(
 
     const std::uint8_t opcode = instruction[offset];
     if (opcode != 0x6C && opcode != 0x6D) {
-        return CPUEAXH_ERR_ARG;
+        return CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION;
     }
     if (has_lock_prefix) {
-        context->code_exception = CPUEAXH_EXCEPTION_UD;
-        context->error_code_exception = 0;
-        return CPUEAXH_ERR_OK;
+        cpueaxh_exception_raise(engine, CPUEAXH_EXCEPTION_UD, 0);
+        return CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION;
     }
+
+    std::uint64_t rdx = 0, rcx = 0, rdi = 0, rflags = 0;
+    cpueaxh_reg_read(engine, CPUEAXH_X86_REG_RDX, &rdx);
+    cpueaxh_reg_read(engine, CPUEAXH_X86_REG_RCX, &rcx);
+    cpueaxh_reg_read(engine, CPUEAXH_X86_REG_RDI, &rdi);
+    cpueaxh_reg_read(engine, CPUEAXH_X86_REG_EFLAGS, &rflags);
 
     const int operand_bytes = (opcode == 0x6C) ? 1 : (operand_size_override ? 2 : 4);
     const int address_size = address_size_override ? 32 : 64;
-    const std::uint16_t port = static_cast<std::uint16_t>(context->regs[CPUEAXH_X86_REG_RDX] & 0xFFFFu);
+    const std::uint16_t port = static_cast<std::uint16_t>(rdx & 0xFFFFu);
     if (port != state->expected_port) {
-        return CPUEAXH_ERR_ARG;
+        return CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION;
     }
 
     std::uint64_t count = 1;
     if (rep_prefix == 0xF2 || rep_prefix == 0xF3) {
         count = (address_size == 32)
-            ? static_cast<std::uint32_t>(context->regs[CPUEAXH_X86_REG_RCX] & 0xFFFFFFFFu)
-            : context->regs[CPUEAXH_X86_REG_RCX];
+            ? static_cast<std::uint32_t>(rcx & 0xFFFFFFFFu)
+            : rcx;
     }
 
     std::uint64_t index = (address_size == 32)
-        ? static_cast<std::uint32_t>(context->regs[CPUEAXH_X86_REG_RDI] & 0xFFFFFFFFu)
-        : context->regs[CPUEAXH_X86_REG_RDI];
+        ? static_cast<std::uint32_t>(rdi & 0xFFFFFFFFu)
+        : rdi;
     const std::uint64_t step = static_cast<std::uint64_t>(operand_bytes);
-    const bool decrement = (context->rflags & RFLAGS_DF) != 0;
+    const bool decrement = (rflags & RFLAGS_DF) != 0;
 
     for (std::uint64_t iteration = 0; iteration < count; ++iteration) {
         if (iteration >= state->values.size()) {
-            return CPUEAXH_ERR_ARG;
+            return CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION;
         }
         const cpueaxh_err err = write_manual_ins_value(engine, index, operand_bytes, state->values[static_cast<std::size_t>(iteration)]);
         if (err != CPUEAXH_ERR_OK) {
-            return err;
+            return CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION;
         }
         index = decrement ? (index - step) : (index + step);
     }
 
-    write_manual_ins_index(context, address_size, index);
+    const std::uint64_t new_rdi = (address_size == 32) ? static_cast<std::uint32_t>(index) : index;
+    cpueaxh_reg_write(engine, CPUEAXH_X86_REG_RDI, &new_rdi);
     if (rep_prefix == 0xF2 || rep_prefix == 0xF3) {
-        write_manual_ins_count(context, address_size, 0);
+        const std::uint64_t zero = 0;
+        cpueaxh_reg_write(engine, CPUEAXH_X86_REG_RCX, &zero);
     }
-    return CPUEAXH_ERR_OK;
+    return CPUEAXH_ESCAPE_ACTION_HANDLED;
 }
 
 inline bool run_public_ins_escape_case(
@@ -5907,7 +5915,7 @@ inline bool run_public_ins_escape_case(
             engine,
             &handle,
             CPUEAXH_ESCAPE_INSN_INS,
-            reinterpret_cast<void*>(manual_ins_escape_callback),
+            &manual_ins_escape_callback,
             &state,
             kGuestCodeBase,
             kGuestCodeBase + static_cast<std::uint64_t>(code.size()) - 1);

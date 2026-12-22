@@ -23,12 +23,7 @@ DecodedInstruction decode_xgetbv_instruction(CPU_CONTEXT* ctx, uint8_t* code, si
             ctx->address_size_override = true;
             offset++;
         }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
-            ctx->rex_present = true;
-            ctx->rex_w = (prefix >> 3) & 1;
-            ctx->rex_r = (prefix >> 2) & 1;
-            ctx->rex_x = (prefix >> 1) & 1;
-            ctx->rex_b = prefix & 1;
+        else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
@@ -71,7 +66,7 @@ return inst;
 inline void execute_xgetbv_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction* /*inst_ptr*/) {
     int cpuid_leaf1[4] = {};
     cpu_query_cpuid(cpuid_leaf1, 1, 0);
-    if ((cpuid_leaf1[2] & (1 << 26)) == 0) {
+    if ((cpuid_leaf1[2] & ((1 << 26) | (1 << 27))) != ((1 << 26) | (1 << 27))) {
         raise_ud_ctx(ctx);
         return;
     }

@@ -113,27 +113,31 @@ void rol_rm(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_t
     (void)disp;
 
     uint64_t mask = get_rol_operand_mask(ctx, operand_size);
-    unsigned int count = raw_count & get_rol_count_mask(operand_size);
-    if (operand_size != 0) {
-        count %= (unsigned int)operand_size;
-    }
+    const unsigned int masked_count = raw_count & get_rol_count_mask(operand_size);
+    const unsigned int rot_count = (operand_size != 0) ? (masked_count % (unsigned int)operand_size) : 0u;
 
     uint64_t result = read_rol_rm_operand(ctx, modrm, mem_addr, operand_size) & mask;
     if (cpu_has_exception(ctx)) {
         return;
     }
-    if (count == 0) {
+    if (masked_count == 0) {
+        if (((modrm >> 6) & 0x03) == 3 && operand_size == 32) {
+            write_rol_rm_operand(ctx, modrm, mem_addr, 32, result);
+        }
         return;
     }
 
-    bool carry_out = false;
-    for (unsigned int i = 0; i < count; i++) {
-        carry_out = (result & get_rol_sign_mask(ctx, operand_size)) != 0;
-        result = ((result << 1) | (carry_out ? 1ULL : 0ULL)) & mask;
+    for (unsigned int i = 0; i < rot_count; i++) {
+        bool msb = (result & get_rol_sign_mask(ctx, operand_size)) != 0;
+        result = ((result << 1) | (msb ? 1ULL : 0ULL)) & mask;
     }
 
+    const bool carry_out = (result & 0x1ULL) != 0;
     write_rol_rm_operand(ctx, modrm, mem_addr, operand_size, result);
-    update_flags_rol(ctx, result, operand_size, count, carry_out);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    update_flags_rol(ctx, result, operand_size, masked_count, carry_out);
 }
 
 void decode_modrm_rol(CPU_CONTEXT* ctx, DecodedInstruction* inst, uint8_t* code, size_t code_size, size_t* offset, bool has_lock_prefix) {
@@ -193,7 +197,7 @@ return;
         inst->mem_address = get_effective_address(ctx, inst->modrm, &inst->sib, &inst->displacement, inst->address_size);
     }
 
-    if (has_lock_prefix && mod == 3) {
+    if (has_lock_prefix) {
         raise_ud_ctx(ctx);
     }
 }
@@ -202,46 +206,8 @@ DecodedInstruction decode_rol_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
     DecodedInstruction inst = {};
     size_t offset = 0;
 
-    ctx->rex_present = false;
-    ctx->rex_w = false;
-    ctx->rex_r = false;
-    ctx->rex_x = false;
-    ctx->rex_b = false;
-    ctx->operand_size_override = false;
-    ctx->address_size_override = false;
-
     bool has_lock_prefix = false;
-
-    while (offset < code_size) {
-        uint8_t prefix = code[offset];
-        if (prefix == 0x66) {
-            ctx->operand_size_override = true;
-            offset++;
-        }
-        else if (prefix == 0x67) {
-            ctx->address_size_override = true;
-            offset++;
-        }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
-            ctx->rex_present = true;
-            ctx->rex_w = (prefix >> 3) & 1;
-            ctx->rex_r = (prefix >> 2) & 1;
-            ctx->rex_x = (prefix >> 1) & 1;
-            ctx->rex_b = prefix & 1;
-            offset++;
-        }
-        else if (prefix == 0xF0) {
-            has_lock_prefix = true;
-            offset++;
-        }
-        else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
-                 prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
-        }
-        else {
-            break;
-        }
-    }
+    cpu_decode_legacy_prefixes(ctx, code, code_size, &offset, &has_lock_prefix);
 
     if (offset >= code_size) {
         raise_gp_ctx(ctx, 0);

@@ -148,12 +148,7 @@ inline DecodedInstruction decode_roundss_instruction(CPU_CONTEXT* ctx, uint8_t* 
             ctx->address_size_override = true;
             offset++;
         }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
-            ctx->rex_present = true;
-            ctx->rex_w = ((prefix >> 3) & 1) != 0;
-            ctx->rex_r = ((prefix >> 2) & 1) != 0;
-            ctx->rex_x = ((prefix >> 1) & 1) != 0;
-            ctx->rex_b = (prefix & 1) != 0;
+        else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {

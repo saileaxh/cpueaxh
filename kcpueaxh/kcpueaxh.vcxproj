@@ -82,12 +82,14 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\cpueaxh\cpueaxh.cpp" />
+    <ClCompile Include="..\cpueaxh\cpueaxh_core.cpp" />
   </ItemGroup>
   <ItemGroup Condition="'$(Platform)'=='x64'">
     <MASM Include="..\cpueaxh\host_bridge.asm" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\cpueaxh\cpueaxh.hpp" />
+    <ClInclude Include="..\cpueaxh\cpueaxh_core.hpp" />
     <ClInclude Include="..\cpueaxh\cpueaxh_internal.hpp" />
     <ClInclude Include="..\cpueaxh\cpueaxh_platform.hpp" />
   </ItemGroup>

@@ -115,12 +115,14 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="cpueaxh.cpp" />
+    <ClCompile Include="cpueaxh_core.cpp" />
   </ItemGroup>
   <ItemGroup Condition="'$(Platform)'=='x64'">
     <MASM Include="host_bridge.asm" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="cpueaxh.hpp" />
+    <ClInclude Include="cpueaxh_core.hpp" />
     <ClInclude Include="cpueaxh_internal.hpp" />
     <ClInclude Include="cpueaxh_platform.hpp" />
     <ClInclude Include="cpu\calc.hpp" />
@@ -131,7 +133,9 @@
     <ClInclude Include="cpu\executor.hpp" />
     <ClInclude Include="cpu\helper.hpp" />
     <ClInclude Include="cpu\init.hpp" />
+    <ClInclude Include="cpu\bb_cache.hpp" />
     <ClInclude Include="cpu\inst_cache.hpp" />
+    <ClInclude Include="cpu\unified_decode.hpp" />
     <ClInclude Include="cpu\memory.hpp" />
     <ClInclude Include="instructions\adc.hpp" />
     <ClInclude Include="instructions\add.hpp" />

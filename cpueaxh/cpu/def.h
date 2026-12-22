@@ -8,6 +8,15 @@ struct MEMORY_MANAGER;
 struct CPU_CONTEXT;
 struct cpueaxh_engine;
 struct InstCache;
+struct BasicBlockCache;
+
+#define CPU_ACTIVE_ESCAPE_BIT (1u << 16)
+#define CPU_CODE_FETCH_HOOKS_MASK \
+    ((1u << CPUEAXH_HOOK_CODE_PRE) | (1u << CPUEAXH_HOOK_CODE_POST) | (1u << CPUEAXH_HOOK_MEM_FETCH))
+#define CPU_MEM_CALLBACK_HOOKS_MASK \
+    ((1u << CPUEAXH_HOOK_MEM_READ) | (1u << CPUEAXH_HOOK_MEM_WRITE) | \
+     (1u << CPUEAXH_HOOK_MEM_READ_UNMAPPED) | (1u << CPUEAXH_HOOK_MEM_WRITE_UNMAPPED) | \
+     (1u << CPUEAXH_HOOK_MEM_READ_PROT) | (1u << CPUEAXH_HOOK_MEM_WRITE_PROT))
 
 #ifndef CPUEAXH_HOOK_CODE_PRE
 #define CPUEAXH_HOOK_CODE_PRE 1u
@@ -132,23 +141,40 @@ struct ZMMRegister {
 };
 
 struct CPU_CONTEXT {
+    // --- Hot cache lines (0..2): accessed on every instruction / basic block ---
     uint64_t regs[16];
-    uint64_t control_regs[16];
-    uint32_t processor_id;
+    uint64_t rip;
+    uint64_t rflags;
+
+    MEMORY_MANAGER* mem_mgr;
+    InstCache* inst_cache;
+    BasicBlockCache* bb_cache;
+    cpueaxh_engine* owner_engine;
+
+    CPU_EXCEPTION_STATE exception;
+    // Bitmask of active hooks (1u << CPUEAXH_HOOK_*) and escapes (CPU_ACTIVE_ESCAPE_BIT)
+    // mirrored directly in CPU_CONTEXT for zero-call inline checks on the hot path.
+    uint32_t active_hook_mask;
+    int last_inst_size;
+    int segment_override;
+
+    uint8_t cpl;
+    // Cached InstCacheModeKey bits + valid flag. Recomputed lazily by
+    // cpu_inst_cache_mode_key() when cached_mode_key_valid==0.
+    uint8_t cached_mode_key_bits;
+    uint8_t cached_mode_key_valid;
     bool long_mode_active;
-    XMMRegister xmm[16];
-    XMMRegister ymm_upper[16];
-    ZMMUpperRegister zmm_upper[16];
-    uint64_t opmask[8];
-    uint64_t mm[8];
-    uint32_t mxcsr;
-    uint16_t x87_control_word;
-    uint16_t x87_status_word;
-    uint16_t x87_tag_word;
-    uint16_t x87_last_opcode;
-    uint64_t x87_instruction_pointer;
-    uint64_t x87_data_pointer;
-    bool x87_pending_exception;
+
+    bool rex_present;
+    bool rex_w;
+    bool rex_r;
+    bool rex_x;
+    bool rex_b;
+    bool operand_size_override;
+    bool address_size_override;
+    uint8_t reserved_hot0;
+
+    // --- Warm / Cold state: segments, control regs, x87, SIMD/AVX-512 ---
     SegmentRegister es;
     SegmentRegister cs;
     SegmentRegister ss;
@@ -156,53 +182,27 @@ struct CPU_CONTEXT {
     SegmentRegister fs;
     SegmentRegister gs;
 
-    uint64_t rip;
-    uint64_t rflags;
-
-    uint8_t cpl;
+    uint64_t control_regs[16];
+    uint32_t processor_id;
+    uint32_t mxcsr;
 
     uint64_t gdtr_base;
     uint16_t gdtr_limit;
+    uint16_t x87_control_word;
+    uint16_t x87_status_word;
+    uint16_t x87_tag_word;
     uint64_t ldtr_base;
     uint16_t ldtr_limit;
+    uint16_t x87_last_opcode;
+    bool x87_pending_exception;
+    uint64_t x87_instruction_pointer;
+    uint64_t x87_data_pointer;
 
-    MEMORY_MANAGER* mem_mgr;
-    cpueaxh_engine* owner_engine;
-    // Per-engine decoded-instruction cache. Owned by the engine, attached
-    // here so that the executor's hot path can reach it without going through
-    // owner_engine, which simplifies inlining and keeps the cache reachable
-    // from inside cpu_step_with_prefetch when the engine pointer is NULL
-    // (escape callbacks on transient contexts).
-    InstCache* inst_cache;
-
-    bool rex_present;
-    bool rex_w;
-    bool rex_r;
-    bool rex_x;
-    bool rex_b;
-
-    bool operand_size_override;
-    bool address_size_override;
-    int segment_override;
-
-    // Set by every decoder to the byte-length of the decoded instruction.
-    // cpu_step uses this to advance RIP for non-branch instructions.
-    int last_inst_size;
-
-    CPU_EXCEPTION_STATE exception;
-
-    // Cached InstCacheModeKey bits + valid flag. Recomputed lazily by
-    // cpu_inst_cache_mode_key() when cached_mode_key_valid==0. Invalidated
-    // (cached_mode_key_valid=0) on the very few code sites that mutate
-    // long_mode_active or cs.descriptor.{long_mode,db}: engine init,
-    // scalar-snapshot restore, far jmp/call/ret, and the host-bridge
-    // helper. Hot-path read-only accessors (mov/add/etc.) never touch this.
-    //
-    // The cache is purely an optimisation: cpu_inst_cache_mode_key() will
-    // produce the correct value either way; the cache only saves the few
-    // dozen cycles of branch + bit-or work per instruction step.
-    uint8_t cached_mode_key_bits;
-    uint8_t cached_mode_key_valid;
+    uint64_t opmask[8];
+    uint64_t mm[8];
+    XMMRegister xmm[16];
+    XMMRegister ymm_upper[16];
+    ZMMUpperRegister zmm_upper[16];
 };
 
 inline uint16_t cpu_x87_default_control_word() {
@@ -410,7 +410,14 @@ inline void cpu_restore_vector_snapshot(CPU_CONTEXT* ctx, const CPU_VECTOR_SNAPS
 
 void cpu_notify_memory_hook(CPU_CONTEXT* ctx, uint32_t type, uint64_t address, size_t size, uint64_t value);
 bool cpu_notify_invalid_memory_hook(CPU_CONTEXT* ctx, uint32_t type, uint64_t address, size_t size, uint64_t value);
-bool cpu_has_hook_type(const CPU_CONTEXT* ctx, uint32_t type);
+
+inline bool cpu_has_hook_type(const CPU_CONTEXT* ctx, uint32_t type) {
+    return ctx && ((ctx->active_hook_mask & (1u << type)) != 0);
+}
+
+inline bool cpu_has_any_escape(const CPU_CONTEXT* ctx) {
+    return ctx && ((ctx->active_hook_mask & CPU_ACTIVE_ESCAPE_BIT) != 0);
+}
 
 inline bool cpu_has_exception(const CPU_CONTEXT* ctx) {
     return ctx && ctx->exception.code != CPU_EXCEPTION_NONE;
@@ -625,19 +632,19 @@ inline bool cpu_validate_linear_address(CPU_CONTEXT* ctx, uint64_t address, int 
 }
 
 struct DecodedInstruction {
+    uint64_t immediate;
+    uint64_t mem_address;
+    int32_t displacement;
+    int operand_size;
+    int address_size;
+    int disp_size;
+    int imm_size;
+    int inst_size;  // total instruction size in bytes (used by CALL/JMP for return address calculation)
     uint8_t opcode;
     uint8_t mandatory_prefix;
     uint8_t modrm;
     uint8_t sib;
-    int32_t displacement;
-    uint64_t immediate;
-    uint64_t mem_address;
-    int operand_size;
-    int address_size;
     bool has_modrm;
     bool has_sib;
     bool has_lock_prefix;
-    int disp_size;
-    int imm_size;
-    int inst_size;  // total instruction size in bytes (used by CALL/JMP for return address calculation)
 };

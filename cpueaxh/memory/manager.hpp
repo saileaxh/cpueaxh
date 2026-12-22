@@ -6,7 +6,7 @@
 
 #define CPUEAXH_PAGE_SIZE 0x1000ULL
 #define CPUEAXH_PAGE_MASK (~(CPUEAXH_PAGE_SIZE - 1))
-#define MM_PAGE_CACHE_SIZE 256u
+#define MM_PAGE_CACHE_SIZE 1024u
 
 #define MM_PROT_READ  0x1u
 #define MM_PROT_WRITE 0x2u
@@ -23,7 +23,13 @@ enum MM_ACCESS_STATUS : uint32_t {
 struct MEMORY_REGION {
     uint64_t base;
     uint64_t size;
+    // External (mm_map_host) regions store a contiguous host buffer in `data`
+    // with `pages == NULL`. Internal (mm_map_internal) regions use demand-zero
+    // 4KB page pointers in `pages[size >> 12]` (NULL entry = shared zero page)
+    // so large sparse mappings only consume physical memory for written pages,
+    // and protect/unmap splits transfer page ownership with zero memcpy.
     uint8_t* data;
+    uint8_t** pages;
     uint32_t perms;
     uint32_t cpu_attrs;
     bool external;
@@ -32,9 +38,10 @@ struct MEMORY_REGION {
 struct MM_PAGE_CACHE_ENTRY {
     uint64_t page_base;
     uint8_t* host_page;
-    uint32_t perms;
-    uint32_t cpu_attrs;
-    bool valid;
+    uint8_t  perms;
+    uint8_t  cpu_attrs;
+    uint8_t  valid;
+    uint8_t  reserved[5];
 };
 
 struct MM_PATCH_ENTRY {
@@ -66,10 +73,23 @@ struct MEMORY_MANAGER {
     bool host_write_passthrough;
     bool host_exec_passthrough;
     MM_PAGE_CACHE_ENTRY page_cache[MM_PAGE_CACHE_SIZE];
-    // Monotonic counter bumped whenever the executable view of guest memory
-    // changes (mappings, protections, host passthrough toggles, code patches).
-    // The instruction cache uses it to invalidate stale decoded entries.
+    // 2048-bit hashed bloom filter recording which pages have had instructions
+    // fetched into InstCache/BasicBlockCache since their last invalidation.
+    uint64_t exec_page_bloom[32];
+    uint8_t  has_exec_pages;
+    // 2048-bit hashed bloom filter recording which 4KB pages contain active
+    // byte-granularity Host Mode patch overlays, so unpatched pages keep full
+    // L0/L1 page-cache speed even when patches exist elsewhere.
+    uint64_t patch_page_bloom[32];
+    // Per-page code version buckets (indexed by mm_exec_bloom_index) so SMC
+    // writes only invalidate cached decodes/BBs on the modified page instead
+    // of flushing the entire InstCache / BasicBlockCache.
+    uint16_t page_code_version[2048];
+    // Global monotonic epoch (upper 48 bits of composite page version) bumped
+    // on structural memory changes (map/unmap/protect/patch/passthrough).
     uint64_t code_version;
+    // Number of 4KB internal guest pages currently committed (allocated).
+    size_t committed_page_count;
 };
 
 struct MM_ACCESS_INFO {
@@ -79,12 +99,44 @@ struct MM_ACCESS_INFO {
     bool mapped;
 };
 
+inline const uint8_t* mm_shared_zero_page() {
+    static const uint8_t k_zero_page[CPUEAXH_PAGE_SIZE] = { 0 };
+    return k_zero_page;
+}
+
 inline bool mm_patch_range_overlaps(uint64_t left_address, uint64_t left_size, uint64_t right_address, uint64_t right_size);
 inline const MM_PATCH_ENTRY* mm_find_patch_const(const MEMORY_MANAGER* mgr, uint64_t address);
-inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info);
+inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info, bool for_write = false);
 
 inline bool mm_patch_bounds_may_contain(const MEMORY_MANAGER* mgr, uint64_t address) {
     return mgr && mgr->patch_count != 0 && address >= mgr->patch_min_address && address <= mgr->patch_max_address;
+}
+
+inline uint32_t mm_exec_bloom_index(uint64_t address);
+
+inline void mm_mark_patch_pages(MEMORY_MANAGER* mgr, uint64_t address, uint64_t size) {
+    if (!mgr || size == 0) {
+        return;
+    }
+    const uint64_t first_page = address & CPUEAXH_PAGE_MASK;
+    const uint64_t last_page  = (address + size - 1) & CPUEAXH_PAGE_MASK;
+    const uint64_t page_span  = ((last_page - first_page) >> 12) + 1;
+    if (page_span >= 2048u) {
+        CPUEAXH_MEMSET(mgr->patch_page_bloom, 0xFF, sizeof(mgr->patch_page_bloom));
+        return;
+    }
+    for (uint64_t i = 0; i < page_span; ++i) {
+        const uint32_t idx = mm_exec_bloom_index(first_page + (i << 12));
+        mgr->patch_page_bloom[idx >> 6] |= (1ULL << (idx & 63u));
+    }
+}
+
+inline bool mm_page_may_have_patch(const MEMORY_MANAGER* mgr, uint64_t address) {
+    if (!mgr || mgr->patch_count == 0) {
+        return false;
+    }
+    const uint32_t idx = mm_exec_bloom_index(address);
+    return (mgr->patch_page_bloom[idx >> 6] & (1ULL << (idx & 63u))) != 0;
 }
 
 inline void mm_rebuild_patch_bounds(MEMORY_MANAGER* mgr) {
@@ -92,10 +144,12 @@ inline void mm_rebuild_patch_bounds(MEMORY_MANAGER* mgr) {
         if (mgr) {
             mgr->patch_min_address = 0;
             mgr->patch_max_address = 0;
+            CPUEAXH_MEMSET(mgr->patch_page_bloom, 0, sizeof(mgr->patch_page_bloom));
         }
         return;
     }
 
+    CPUEAXH_MEMSET(mgr->patch_page_bloom, 0, sizeof(mgr->patch_page_bloom));
     uint64_t min_address = (uint64_t)-1;
     uint64_t max_address = 0;
     for (size_t index = 0; index < mgr->patch_count; ++index) {
@@ -112,6 +166,7 @@ inline void mm_rebuild_patch_bounds(MEMORY_MANAGER* mgr) {
         if (patch_end > max_address) {
             max_address = patch_end;
         }
+        mm_mark_patch_pages(mgr, patch->address, patch->size);
     }
 
     mgr->patch_min_address = min_address == (uint64_t)-1 ? 0 : min_address;
@@ -148,13 +203,100 @@ inline void mm_init(MEMORY_MANAGER* mgr) {
     mgr->code_version = 1;
 }
 
+inline uint32_t mm_exec_bloom_index(uint64_t address) {
+    const uint64_t page = address >> 12;
+    return (uint32_t)((page ^ (page >> 11) ^ (page >> 22)) & 2047u);
+}
+
+inline uint64_t mm_get_page_code_version(const MEMORY_MANAGER* mgr, uint64_t address) {
+    const uint32_t idx = mm_exec_bloom_index(address);
+    return (mgr->code_version << 16) | (uint64_t)mgr->page_code_version[idx];
+}
+
 inline void mm_bump_code_version(MEMORY_MANAGER* mgr) {
     if (!mgr) {
         return;
     }
     mgr->code_version++;
-    if (mgr->code_version == 0) {
+    if ((mgr->code_version & 0xFFFFFFFFFFFFULL) == 0) {
         mgr->code_version = 1;
+    }
+    if (mgr->has_exec_pages) {
+        CPUEAXH_MEMSET(mgr->exec_page_bloom, 0, sizeof(mgr->exec_page_bloom));
+        mgr->has_exec_pages = 0;
+    }
+}
+
+inline void mm_bump_page_code_version(MEMORY_MANAGER* mgr, uint64_t address) {
+    if (!mgr) {
+        return;
+    }
+    const uint32_t idx = mm_exec_bloom_index(address);
+    mgr->page_code_version[idx]++;
+    if (mgr->page_code_version[idx] == 0) {
+        mm_bump_code_version(mgr);
+        return;
+    }
+    mgr->exec_page_bloom[idx >> 6] &= ~(1ULL << (idx & 63u));
+}
+
+inline void mm_mark_page_executed(MEMORY_MANAGER* mgr, uint64_t address) {
+    if (!mgr) {
+        return;
+    }
+    const uint32_t idx = mm_exec_bloom_index(address);
+    mgr->exec_page_bloom[idx >> 6] |= (1ULL << (idx & 63u));
+    mgr->has_exec_pages = 1;
+}
+
+inline bool mm_is_page_executed(const MEMORY_MANAGER* mgr, uint64_t address) {
+    if (!mgr->has_exec_pages) {
+        return false;
+    }
+    const uint32_t idx = mm_exec_bloom_index(address);
+    return (mgr->exec_page_bloom[idx >> 6] & (1ULL << (idx & 63u))) != 0;
+}
+
+inline void mm_notify_guest_write(MEMORY_MANAGER* mgr, uint64_t address, size_t size) {
+    if (!mgr || !mgr->has_exec_pages || size == 0) {
+        return;
+    }
+    if (mm_is_page_executed(mgr, address)) {
+        mm_bump_page_code_version(mgr, address);
+        // If write lands in the first 15 bytes of a page, a cross-page
+        // instruction starting near the end of the previous page may span here.
+        if ((address & (CPUEAXH_PAGE_SIZE - 1)) < 15u && address >= CPUEAXH_PAGE_SIZE) {
+            if (mm_is_page_executed(mgr, address - CPUEAXH_PAGE_SIZE)) {
+                mm_bump_page_code_version(mgr, address - CPUEAXH_PAGE_SIZE);
+            }
+        }
+    }
+    const uint64_t last_address = address + (uint64_t)(size - 1);
+    if ((address ^ last_address) >= CPUEAXH_PAGE_SIZE && mm_is_page_executed(mgr, last_address)) {
+        mm_bump_page_code_version(mgr, last_address);
+        if ((last_address & (CPUEAXH_PAGE_SIZE - 1)) < 15u && last_address >= CPUEAXH_PAGE_SIZE) {
+            if (mm_is_page_executed(mgr, last_address - CPUEAXH_PAGE_SIZE)) {
+                mm_bump_page_code_version(mgr, last_address - CPUEAXH_PAGE_SIZE);
+            }
+        }
+    }
+}
+
+inline void mm_notify_external_write(MEMORY_MANAGER* mgr, uint64_t address, size_t size) {
+    if (!mgr || size == 0) {
+        return;
+    }
+    if (size > CPUEAXH_PAGE_SIZE) {
+        mm_bump_code_version(mgr);
+        return;
+    }
+    mm_bump_page_code_version(mgr, address);
+    if ((address & (CPUEAXH_PAGE_SIZE - 1)) < 15u && address >= CPUEAXH_PAGE_SIZE) {
+        mm_bump_page_code_version(mgr, address - CPUEAXH_PAGE_SIZE);
+    }
+    const uint64_t last_address = address + (uint64_t)(size - 1);
+    if ((address ^ last_address) >= CPUEAXH_PAGE_SIZE) {
+        mm_bump_page_code_version(mgr, last_address);
     }
 }
 
@@ -207,12 +349,38 @@ inline void mm_set_host_passthrough(MEMORY_MANAGER* mgr, uint32_t perms, bool en
     mm_invalidate_cache(mgr);
 }
 
-inline void mm_release_region(MEMORY_REGION* region) {
+inline void mm_release_region(MEMORY_MANAGER* mgr, MEMORY_REGION* region) {
     if (!region) {
         return;
     }
-    if (!region->external && region->data) {
-        CPUEAXH_FREE(region->data);
+    if (!region->external) {
+        if (region->pages) {
+            const size_t page_count = (size_t)(region->size >> 12);
+            for (size_t i = 0; i < page_count; ++i) {
+                if (region->pages[i]) {
+                    CPUEAXH_FREE(region->pages[i]);
+                    if (mgr && mgr->committed_page_count > 0) {
+                        mgr->committed_page_count--;
+                    }
+                }
+            }
+            CPUEAXH_FREE(region->pages);
+        }
+        else if (region->data) {
+            CPUEAXH_FREE(region->data);
+        }
+    }
+    CPUEAXH_MEMSET(region, 0, sizeof(*region));
+}
+
+// Release only the page-pointer table of an uncommitted split segment whose
+// underlying 4KB pages are still owned by the original region.
+inline void mm_abort_region_segment(MEMORY_REGION* region) {
+    if (!region) {
+        return;
+    }
+    if (!region->external && region->pages) {
+        CPUEAXH_FREE(region->pages);
     }
     CPUEAXH_MEMSET(region, 0, sizeof(*region));
 }
@@ -346,8 +514,9 @@ inline MM_PATCH_STATUS mm_add_patch(MEMORY_MANAGER* mgr, uint64_t* out_handle, u
     if (mgr->patch_count == 1 || patch_end > mgr->patch_max_address) {
         mgr->patch_max_address = patch_end;
     }
+    mm_mark_patch_pages(mgr, address, size);
     *out_handle = patch->handle;
-    mm_bump_code_version(mgr);
+    mm_invalidate_cache(mgr);
     return MM_PATCH_OK;
 }
 
@@ -378,7 +547,7 @@ inline MM_PATCH_STATUS mm_del_patch(MEMORY_MANAGER* mgr, uint64_t handle) {
             CPUEAXH_MEMSET(&mgr->patches[mgr->patch_count], 0, sizeof(MM_PATCH_ENTRY));
         }
         mm_rebuild_patch_bounds(mgr);
-        mm_bump_code_version(mgr);
+        mm_invalidate_cache(mgr);
         return MM_PATCH_OK;
     }
 
@@ -407,11 +576,11 @@ inline size_t mm_find_region_index(const MEMORY_MANAGER* mgr, uint64_t address) 
     while (left < right) {
         size_t mid = left + ((right - left) / 2);
         const MEMORY_REGION* region = &mgr->regions[mid];
-        const uint64_t region_end = region->base + region->size;
+        const uint64_t region_last = region->base + (region->size - 1);
         if (address < region->base) {
             right = mid;
         }
-        else if (address >= region_end) {
+        else if (address > region_last) {
             left = mid + 1;
         }
         else {
@@ -437,19 +606,20 @@ inline bool mm_has_overlap(MEMORY_MANAGER* mgr, uint64_t base, uint64_t size) {
         return true;
     }
 
-    const uint64_t end = base + size;
+    const uint64_t last = base + (size - 1);
     size_t index = mm_find_insertion_index(mgr, base);
 
     if (index > 0) {
         const MEMORY_REGION* previous = &mgr->regions[index - 1];
-        if ((previous->base + previous->size) > base) {
+        const uint64_t prev_last = previous->base + (previous->size - 1);
+        if (prev_last >= base) {
             return true;
         }
     }
 
     if (index < mgr->region_count) {
         const MEMORY_REGION* current = &mgr->regions[index];
-        if (current->base < end) {
+        if (current->base <= last) {
             return true;
         }
     }
@@ -487,6 +657,18 @@ inline bool mm_replace_region(MEMORY_MANAGER* mgr, size_t index, const MEMORY_RE
     MEMORY_REGION original = mgr->regions[index];
     const size_t tail_count = mgr->region_count - index - 1;
 
+    // Transfer ownership of surviving 4KB page pointers from `original` to
+    // `replacements` before releasing `original`. Any pages not covered by a
+    // replacement (e.g. unmapped range) remain non-NULL in `original.pages`
+    // and are freed by mm_release_region below.
+    if (!original.external && original.pages) {
+        for (size_t i = 0; i < replacement_count; ++i) {
+            const uint64_t seg_first_page = (replacements[i].base - original.base) >> 12;
+            const size_t seg_page_count = (size_t)(replacements[i].size >> 12);
+            CPUEAXH_MEMSET(&original.pages[seg_first_page], 0, seg_page_count * sizeof(uint8_t*));
+        }
+    }
+
     if (replacement_count > 1) {
         CPUEAXH_MEMMOVE(
             &mgr->regions[index + replacement_count],
@@ -505,7 +687,7 @@ inline bool mm_replace_region(MEMORY_MANAGER* mgr, size_t index, const MEMORY_RE
     }
 
     mgr->region_count = new_count;
-    mm_release_region(&original);
+    mm_release_region(mgr, &original);
     mm_invalidate_cache(mgr);
     return true;
 }
@@ -518,25 +700,26 @@ inline bool mm_check_range_mapped(const MEMORY_MANAGER* mgr, uint64_t address, u
         return false;
     }
 
-    const uint64_t end = address + size;
+    const uint64_t last = address + (size - 1);
     uint64_t current = address;
 
-    while (current < end) {
+    for (;;) {
         size_t index = mm_find_region_index(mgr, current);
         if (index == (size_t)-1) {
             return false;
         }
 
         const MEMORY_REGION* region = &mgr->regions[index];
-        const uint64_t region_end = region->base + region->size;
-        if (region_end <= current) {
+        const uint64_t region_last = region->base + (region->size - 1);
+        if (region_last >= last) {
+            return true;
+        }
+        if (region_last < current) {
             return false;
         }
 
-        current = region_end < end ? region_end : end;
+        current = region_last + 1;
     }
-
-    return true;
 }
 
 inline bool mm_build_region_segment(
@@ -563,12 +746,17 @@ inline bool mm_build_region_segment(
         return true;
     }
 
-    out_region->data = reinterpret_cast<uint8_t*>(CPUEAXH_ALLOC_ZEROED((size_t)segment_size));
-    if (!out_region->data) {
+    const size_t seg_page_count = (size_t)(segment_size >> 12);
+    const size_t first_page = (size_t)(offset >> 12);
+    out_region->pages = reinterpret_cast<uint8_t**>(
+        CPUEAXH_ALLOC_ZEROED(seg_page_count * sizeof(uint8_t*)));
+    if (!out_region->pages) {
         return false;
     }
 
-    CPUEAXH_MEMCPY(out_region->data, source->data + offset, (size_t)segment_size);
+    if (source->pages) {
+        CPUEAXH_MEMCPY(out_region->pages, &source->pages[first_page], seg_page_count * sizeof(uint8_t*));
+    }
     return true;
 }
 
@@ -580,20 +768,26 @@ inline bool mm_map_internal(MEMORY_MANAGER* mgr, uint64_t address, uint64_t size
         return false;
     }
 
+    const uint64_t page_count64 = size >> 12;
+    if (page_count64 == 0 || page_count64 > ((size_t)-1) / sizeof(uint8_t*)) {
+        return false;
+    }
+
     MEMORY_REGION region = {};
     region.base = address;
     region.size = size;
     region.perms = perms;
     region.cpu_attrs = MM_CPU_ATTR_USER;
     region.external = false;
-    region.data = reinterpret_cast<uint8_t*>(CPUEAXH_ALLOC_ZEROED((size_t)size));
-    if (!region.data) {
+    region.pages = reinterpret_cast<uint8_t**>(
+        CPUEAXH_ALLOC_ZEROED((size_t)page_count64 * sizeof(uint8_t*)));
+    if (!region.pages) {
         return false;
     }
 
     bool inserted = mm_insert_region(mgr, mm_find_insertion_index(mgr, address), &region);
     if (!inserted) {
-        mm_release_region(&region);
+        mm_release_region(mgr, &region);
         return false;
     }
 
@@ -641,18 +835,18 @@ inline bool mm_unmap(MEMORY_MANAGER* mgr, uint64_t address, uint64_t size) {
         return false;
     }
 
-    const uint64_t end = address + size;
+    const uint64_t last = address + (size - 1);
     uint64_t current = address;
 
-    while (current < end) {
+    for (;;) {
         size_t index = mm_find_region_index(mgr, current);
         if (index == (size_t)-1) {
             return false;
         }
 
         const MEMORY_REGION original = mgr->regions[index];
-        const uint64_t original_end = original.base + original.size;
-        const uint64_t chunk_end = original_end < end ? original_end : end;
+        const uint64_t original_last = original.base + (original.size - 1);
+        const uint64_t chunk_last = original_last < last ? original_last : last;
 
         MEMORY_REGION replacements[2] = {};
         size_t replacement_count = 0;
@@ -660,16 +854,18 @@ inline bool mm_unmap(MEMORY_MANAGER* mgr, uint64_t address, uint64_t size) {
         if (original.base < current) {
             if (!mm_build_region_segment(&original, original.base, current - original.base, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
                 for (size_t i = 0; i < replacement_count; i++) {
-                    mm_release_region(&replacements[i]);
+                    mm_abort_region_segment(&replacements[i]);
                 }
                 return false;
             }
         }
 
-        if (chunk_end < original_end) {
-            if (!mm_build_region_segment(&original, chunk_end, original_end - chunk_end, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
+        if (chunk_last < original_last) {
+            const uint64_t tail_base = chunk_last + 1;
+            const uint64_t tail_size = (original_last - chunk_last);
+            if (!mm_build_region_segment(&original, tail_base, tail_size, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
                 for (size_t i = 0; i < replacement_count; i++) {
-                    mm_release_region(&replacements[i]);
+                    mm_abort_region_segment(&replacements[i]);
                 }
                 return false;
             }
@@ -677,12 +873,15 @@ inline bool mm_unmap(MEMORY_MANAGER* mgr, uint64_t address, uint64_t size) {
 
         if (!mm_replace_region(mgr, index, replacements, replacement_count)) {
             for (size_t i = 0; i < replacement_count; i++) {
-                mm_release_region(&replacements[i]);
+                mm_abort_region_segment(&replacements[i]);
             }
             return false;
         }
 
-        current = chunk_end;
+        if (chunk_last == last) {
+            break;
+        }
+        current = chunk_last + 1;
     }
 
     return true;
@@ -699,18 +898,30 @@ inline bool mm_protect(MEMORY_MANAGER* mgr, uint64_t address, uint64_t size, uin
         return false;
     }
 
-    const uint64_t end = address + size;
+    const uint64_t last = address + (size - 1);
     uint64_t current = address;
 
-    while (current < end) {
+    for (;;) {
         size_t index = mm_find_region_index(mgr, current);
         if (index == (size_t)-1) {
             return false;
         }
 
         const MEMORY_REGION original = mgr->regions[index];
-        const uint64_t original_end = original.base + original.size;
-        const uint64_t chunk_end = original_end < end ? original_end : end;
+        const uint64_t original_last = original.base + (original.size - 1);
+        const uint64_t chunk_last = original_last < last ? original_last : last;
+
+        // Fast path: whole region covered with no split - update perms in place
+        // instead of allocating and copying the entire backing buffer.
+        if (original.base == current && chunk_last == original_last) {
+            mgr->regions[index].perms = perms;
+            mm_invalidate_cache(mgr);
+            if (chunk_last == last) {
+                break;
+            }
+            current = chunk_last + 1;
+            continue;
+        }
 
         MEMORY_REGION replacements[3] = {};
         size_t replacement_count = 0;
@@ -718,23 +929,26 @@ inline bool mm_protect(MEMORY_MANAGER* mgr, uint64_t address, uint64_t size, uin
         if (original.base < current) {
             if (!mm_build_region_segment(&original, original.base, current - original.base, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
                 for (size_t i = 0; i < replacement_count; i++) {
-                    mm_release_region(&replacements[i]);
+                    mm_abort_region_segment(&replacements[i]);
                 }
                 return false;
             }
         }
 
-        if (!mm_build_region_segment(&original, current, chunk_end - current, perms, original.cpu_attrs, &replacements[replacement_count++])) {
+        const uint64_t mid_size = (chunk_last - current) + 1;
+        if (!mm_build_region_segment(&original, current, mid_size, perms, original.cpu_attrs, &replacements[replacement_count++])) {
             for (size_t i = 0; i < replacement_count; i++) {
-                mm_release_region(&replacements[i]);
+                mm_abort_region_segment(&replacements[i]);
             }
             return false;
         }
 
-        if (chunk_end < original_end) {
-            if (!mm_build_region_segment(&original, chunk_end, original_end - chunk_end, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
+        if (chunk_last < original_last) {
+            const uint64_t tail_base = chunk_last + 1;
+            const uint64_t tail_size = (original_last - chunk_last);
+            if (!mm_build_region_segment(&original, tail_base, tail_size, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
                 for (size_t i = 0; i < replacement_count; i++) {
-                    mm_release_region(&replacements[i]);
+                    mm_abort_region_segment(&replacements[i]);
                 }
                 return false;
             }
@@ -742,12 +956,15 @@ inline bool mm_protect(MEMORY_MANAGER* mgr, uint64_t address, uint64_t size, uin
 
         if (!mm_replace_region(mgr, index, replacements, replacement_count)) {
             for (size_t i = 0; i < replacement_count; i++) {
-                mm_release_region(&replacements[i]);
+                mm_abort_region_segment(&replacements[i]);
             }
             return false;
         }
 
-        current = chunk_end;
+        if (chunk_last == last) {
+            break;
+        }
+        current = chunk_last + 1;
     }
 
     return true;
@@ -764,18 +981,28 @@ inline bool mm_set_cpu_attrs(MEMORY_MANAGER* mgr, uint64_t address, uint64_t siz
         return false;
     }
 
-    const uint64_t end = address + size;
+    const uint64_t last = address + (size - 1);
     uint64_t current = address;
 
-    while (current < end) {
+    for (;;) {
         size_t index = mm_find_region_index(mgr, current);
         if (index == (size_t)-1) {
             return false;
         }
 
         const MEMORY_REGION original = mgr->regions[index];
-        const uint64_t original_end = original.base + original.size;
-        const uint64_t chunk_end = original_end < end ? original_end : end;
+        const uint64_t original_last = original.base + (original.size - 1);
+        const uint64_t chunk_last = original_last < last ? original_last : last;
+
+        if (original.base == current && chunk_last == original_last) {
+            mgr->regions[index].cpu_attrs = cpu_attrs;
+            mm_invalidate_cache(mgr);
+            if (chunk_last == last) {
+                break;
+            }
+            current = chunk_last + 1;
+            continue;
+        }
 
         MEMORY_REGION replacements[3] = {};
         size_t replacement_count = 0;
@@ -783,23 +1010,26 @@ inline bool mm_set_cpu_attrs(MEMORY_MANAGER* mgr, uint64_t address, uint64_t siz
         if (original.base < current) {
             if (!mm_build_region_segment(&original, original.base, current - original.base, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
                 for (size_t i = 0; i < replacement_count; i++) {
-                    mm_release_region(&replacements[i]);
+                    mm_abort_region_segment(&replacements[i]);
                 }
                 return false;
             }
         }
 
-        if (!mm_build_region_segment(&original, current, chunk_end - current, original.perms, cpu_attrs, &replacements[replacement_count++])) {
+        const uint64_t mid_size = (chunk_last - current) + 1;
+        if (!mm_build_region_segment(&original, current, mid_size, original.perms, cpu_attrs, &replacements[replacement_count++])) {
             for (size_t i = 0; i < replacement_count; i++) {
-                mm_release_region(&replacements[i]);
+                mm_abort_region_segment(&replacements[i]);
             }
             return false;
         }
 
-        if (chunk_end < original_end) {
-            if (!mm_build_region_segment(&original, chunk_end, original_end - chunk_end, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
+        if (chunk_last < original_last) {
+            const uint64_t tail_base = chunk_last + 1;
+            const uint64_t tail_size = (original_last - chunk_last);
+            if (!mm_build_region_segment(&original, tail_base, tail_size, original.perms, original.cpu_attrs, &replacements[replacement_count++])) {
                 for (size_t i = 0; i < replacement_count; i++) {
-                    mm_release_region(&replacements[i]);
+                    mm_abort_region_segment(&replacements[i]);
                 }
                 return false;
             }
@@ -807,22 +1037,26 @@ inline bool mm_set_cpu_attrs(MEMORY_MANAGER* mgr, uint64_t address, uint64_t siz
 
         if (!mm_replace_region(mgr, index, replacements, replacement_count)) {
             for (size_t i = 0; i < replacement_count; i++) {
-                mm_release_region(&replacements[i]);
+                mm_abort_region_segment(&replacements[i]);
             }
             return false;
         }
 
-        current = chunk_end;
+        if (chunk_last == last) {
+            break;
+        }
+        current = chunk_last + 1;
     }
 
     return true;
 }
 
 inline size_t mm_cache_slot(uint64_t address) {
-    return (size_t)((address >> 12) & (MM_PAGE_CACHE_SIZE - 1));
+    const uint64_t page = address >> 12;
+    return (size_t)((page ^ (page >> 10)) & (MM_PAGE_CACHE_SIZE - 1));
 }
 
-inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info) {
+inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info, bool for_write) {
     if (!mgr || !out_info) {
         return false;
     }
@@ -830,7 +1064,8 @@ inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_
     const uint64_t page_base = align_down_page(address);
     const size_t slot = mm_cache_slot(address);
     MM_PAGE_CACHE_ENTRY* cache_entry = &mgr->page_cache[slot];
-    if (cache_entry->valid && cache_entry->page_base == page_base) {
+    if (cache_entry->valid && cache_entry->page_base == page_base &&
+        (!for_write || (cache_entry->perms & MM_PROT_WRITE) != 0)) {
         out_info->ptr = cache_entry->host_page + (size_t)(address - page_base);
         out_info->perms = cache_entry->perms;
         out_info->cpu_attrs = cache_entry->cpu_attrs;
@@ -841,26 +1076,57 @@ inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_
     size_t index = mm_find_region_index(mgr, address);
     if (index != (size_t)-1) {
         MEMORY_REGION* region = &mgr->regions[index];
-        cache_entry->valid = true;
-        cache_entry->page_base = page_base;
-        cache_entry->host_page = region->data + (page_base - region->base);
-        cache_entry->perms = region->perms;
-        cache_entry->cpu_attrs = region->cpu_attrs;
+        uint8_t* host_page = NULL;
+        uint32_t cached_perms = region->perms;
+        if (region->external) {
+            host_page = region->data + (page_base - region->base);
+        }
+        else {
+            const size_t page_idx = (size_t)((page_base - region->base) >> 12);
+            host_page = region->pages[page_idx];
+            if (!host_page) {
+                if (for_write && (region->perms & MM_PROT_WRITE) != 0) {
+                    host_page = reinterpret_cast<uint8_t*>(CPUEAXH_ALLOC_ZEROED(CPUEAXH_PAGE_SIZE));
+                    if (!host_page) {
+                        out_info->ptr = NULL;
+                        out_info->perms = 0;
+                        out_info->cpu_attrs = 0;
+                        out_info->mapped = false;
+                        return false;
+                    }
+                    region->pages[page_idx] = host_page;
+                    mgr->committed_page_count++;
+                }
+                else {
+                    // Demand-zero read/exec: return shared read-only zero page
+                    // and strip MM_PROT_WRITE from the page_cache entry so the
+                    // first write misses fast path and commits a private page.
+                    host_page = const_cast<uint8_t*>(mm_shared_zero_page());
+                    cached_perms = region->perms & ~MM_PROT_WRITE;
+                }
+            }
+        }
 
-        out_info->ptr = cache_entry->host_page + (size_t)(address - page_base);
-        out_info->perms = cache_entry->perms;
-        out_info->cpu_attrs = cache_entry->cpu_attrs;
+        cache_entry->valid = 1;
+        cache_entry->page_base = page_base;
+        cache_entry->host_page = host_page;
+        cache_entry->perms = (uint8_t)cached_perms;
+        cache_entry->cpu_attrs = (uint8_t)region->cpu_attrs;
+
+        out_info->ptr = host_page + (size_t)(address - page_base);
+        out_info->perms = cached_perms;
+        out_info->cpu_attrs = region->cpu_attrs;
         out_info->mapped = true;
         return true;
     }
 
     const uint32_t host_perms = mm_host_passthrough_perms(mgr);
     if (host_perms != 0) {
-        cache_entry->valid = true;
+        cache_entry->valid = 1;
         cache_entry->page_base = page_base;
         cache_entry->host_page = reinterpret_cast<uint8_t*>((uintptr_t)page_base);
-        cache_entry->perms = host_perms;
-        cache_entry->cpu_attrs = MM_CPU_ATTR_USER;
+        cache_entry->perms = (uint8_t)host_perms;
+        cache_entry->cpu_attrs = (uint8_t)MM_CPU_ATTR_USER;
 
         out_info->ptr = cache_entry->host_page + (size_t)(address - page_base);
         out_info->perms = cache_entry->perms;
@@ -882,7 +1148,8 @@ inline MM_ACCESS_STATUS mm_get_ptr_checked(MEMORY_MANAGER* mgr, uint64_t address
     }
 
     MM_ACCESS_INFO info = {};
-    if (!mm_query(mgr, address, &info) || !info.mapped) {
+    const bool for_write = (perm & MM_PROT_WRITE) != 0;
+    if (!mm_query(mgr, address, &info, for_write) || !info.mapped) {
         *out_ptr = NULL;
         if (out_cpu_attrs) {
             *out_cpu_attrs = 0;
@@ -944,14 +1211,18 @@ inline MM_ACCESS_STATUS mm_write_byte_checked(MEMORY_MANAGER* mgr, uint64_t addr
 
 inline uint8_t* mm_translate(MEMORY_MANAGER* mgr, uint64_t address) {
     MM_ACCESS_INFO info = {};
-    if (!mm_query(mgr, address, &info) || !info.mapped) {
+    if (!mm_query(mgr, address, &info, true) || !info.mapped) {
         return NULL;
     }
     return info.ptr;
 }
 
 inline const uint8_t* mm_translate_const(const MEMORY_MANAGER* mgr, uint64_t address) {
-    return mm_translate(const_cast<MEMORY_MANAGER*>(mgr), address);
+    MM_ACCESS_INFO info = {};
+    if (!mm_query(const_cast<MEMORY_MANAGER*>(mgr), address, &info, false) || !info.mapped) {
+        return NULL;
+    }
+    return info.ptr;
 }
 
 inline bool mm_read_byte_with_perm(MEMORY_MANAGER* mgr, uint64_t address, uint8_t* out, uint32_t perm) {
@@ -980,7 +1251,7 @@ inline void mm_destroy(MEMORY_MANAGER* mgr) {
         return;
     }
     for (size_t i = 0; i < mgr->region_count; i++) {
-        mm_release_region(&mgr->regions[i]);
+        mm_release_region(mgr, &mgr->regions[i]);
     }
     for (size_t i = 0; i < mgr->patch_count; i++) {
         if (mgr->patches[i].data) {

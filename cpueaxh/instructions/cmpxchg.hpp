@@ -146,12 +146,23 @@ void cmpxchg_rm_reg(CPU_CONTEXT* ctx, uint8_t modrm, uint64_t mem_addr, int oper
         return;
     }
 
-    cmpxchg_update_flags(ctx, operand_size, accumulator_value, dst_value);
-
     if (accumulator_value == dst_value) {
         write_cmpxchg_rm_operand(ctx, modrm, mem_addr, operand_size, src_value);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        cmpxchg_update_flags(ctx, operand_size, accumulator_value, dst_value);
     }
     else {
+        // Intel SDM: CMPXCHG always performs a write cycle to the destination
+        // operand (DEST := TEMP on mismatch), raising #PF(W=1) on read-only pages.
+        if (((modrm >> 6) & 0x03) != 3) {
+            write_cmpxchg_rm_operand(ctx, modrm, mem_addr, operand_size, dst_value);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+        }
+        cmpxchg_update_flags(ctx, operand_size, accumulator_value, dst_value);
         write_cmpxchg_accumulator(ctx, operand_size, dst_value);
     }
 }
@@ -238,12 +249,7 @@ DecodedInstruction decode_cmpxchg_instruction(CPU_CONTEXT* ctx, uint8_t* code, s
             ctx->address_size_override = true;
             offset++;
         }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
-            ctx->rex_present = true;
-            ctx->rex_w = (prefix >> 3) & 1;
-            ctx->rex_r = (prefix >> 2) & 1;
-            ctx->rex_x = (prefix >> 1) & 1;
-            ctx->rex_b = prefix & 1;
+        else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {

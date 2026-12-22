@@ -109,12 +109,7 @@ DecodedInstruction decode_sse2_arith_pd_instruction(CPU_CONTEXT* ctx, uint8_t* c
             ctx->address_size_override = true;
             offset++;
         }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
-            ctx->rex_present = true;
-            ctx->rex_w = (prefix >> 3) & 1;
-            ctx->rex_r = (prefix >> 2) & 1;
-            ctx->rex_x = (prefix >> 1) & 1;
-            ctx->rex_b = prefix & 1;
+        else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
@@ -193,11 +188,16 @@ uint64_t sse2_arith_pd_double_to_bits(double value) {
 }
 
 double apply_sse2_arith_pd_scalar(CPU_CONTEXT* ctx, uint8_t opcode, double lhs, double rhs) {
+    // Use SSE2 scalar intrinsics directly so the host compiler never swaps
+    // commutative operands under /O2, preserving exact x86 SNaN/QNaN payload
+    // propagation order (src1 vs src2).
+    const __m128d a = _mm_set_sd(lhs);
+    const __m128d b = _mm_set_sd(rhs);
     switch (opcode) {
-    case 0x58: return lhs + rhs;
-    case 0x59: return lhs * rhs;
-    case 0x5C: return lhs - rhs;
-    case 0x5E: return lhs / rhs;
+    case 0x58: return _mm_cvtsd_f64(_mm_add_sd(a, b));
+    case 0x59: return _mm_cvtsd_f64(_mm_mul_sd(a, b));
+    case 0x5C: return _mm_cvtsd_f64(_mm_sub_sd(a, b));
+    case 0x5E: return _mm_cvtsd_f64(_mm_div_sd(a, b));
     default: raise_ud_ctx(ctx); return 0.0;
     }
 }

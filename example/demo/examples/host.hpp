@@ -1,4 +1,4 @@
-bool add_host_escape(cpueaxh_engine* engine, cpueaxh_escape_insn_id instruction_id, void* callback, const char* name) {
+bool add_host_escape(cpueaxh_engine* engine, cpueaxh_escape_insn_id instruction_id, cpueaxh_cb_escape_t callback, const char* name) {
     cpueaxh_escape_handle escape_handle = 0;
     cpueaxh_err err = cpueaxh_escape_add(engine, &escape_handle, instruction_id, callback, 0, 0, 0);
     if (err != CPUEAXH_ERR_OK) {
@@ -10,18 +10,18 @@ bool add_host_escape(cpueaxh_engine* engine, cpueaxh_escape_insn_id instruction_
 }
 
 bool register_default_host_escapes(cpueaxh_engine* engine) {
-    return add_host_escape(engine, CPUEAXH_ESCAPE_INSN_SYSCALL, (void*)syscall_escape_callback, "syscall")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_SYSENTER, (void*)sysenter_escape_callback, "sysenter")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_INT, (void*)int_escape_callback, "int")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_INT3, (void*)int3_escape_callback, "int3")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_CPUID, (void*)cpuid_escape_callback, "cpuid")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_XGETBV, (void*)xgetbv_escape_callback, "xgetbv")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_RDTSC, (void*)rdtsc_escape_callback, "rdtsc")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_RDTSCP, (void*)rdtscp_escape_callback, "rdtscp")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_RDRAND, (void*)rdrand_escape_callback, "rdrand")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_HLT, (void*)hlt_escape_callback, "hlt")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_IN, (void*)in_escape_callback, "in")
-        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_OUT, (void*)out_escape_callback, "out");
+    return add_host_escape(engine, CPUEAXH_ESCAPE_INSN_SYSCALL, syscall_escape_callback, "syscall")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_SYSENTER, sysenter_escape_callback, "sysenter")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_INT, int_escape_callback, "int")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_INT3, int3_escape_callback, "int3")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_CPUID, cpuid_escape_callback, "cpuid")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_XGETBV, xgetbv_escape_callback, "xgetbv")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_RDTSC, rdtsc_escape_callback, "rdtsc")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_RDTSCP, rdtscp_escape_callback, "rdtscp")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_RDRAND, rdrand_escape_callback, "rdrand")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_HLT, hlt_escape_callback, "hlt")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_IN, in_escape_callback, "in")
+        && add_host_escape(engine, CPUEAXH_ESCAPE_INSN_OUT, out_escape_callback, "out");
 }
 
 bool setup_host_message_box_engine(cpueaxh_engine** out_engine, void** out_stack_base, const char* text, const char* caption) {

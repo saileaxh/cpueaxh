@@ -83,13 +83,8 @@ static inline DecodedInstruction decode_palignr_instruction(CPU_CONTEXT* ctx, ui
             ctx->address_size_override = true;
             ++offset;
         }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
-            ctx->rex_present = true;
-            ctx->rex_w = ((prefix >> 3) & 1) != 0;
-            ctx->rex_r = ((prefix >> 2) & 1) != 0;
-            ctx->rex_x = ((prefix >> 1) & 1) != 0;
-            ctx->rex_b = (prefix & 1) != 0;
-            ++offset;
+        else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
+            offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;

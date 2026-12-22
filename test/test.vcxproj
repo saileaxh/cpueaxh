@@ -146,11 +146,19 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="suites\suite_isa_boundaries.cpp" />
+    <ClCompile Include="suites\suite_decoder_limits.cpp" />
+    <ClCompile Include="suites\suite_fault_atomicity.cpp" />
+    <ClCompile Include="suites\suite_bb_dfe_adversarial.cpp" />
+    <ClCompile Include="suites\suite_engine_runtime.cpp" />
   </ItemGroup>
   <ItemGroup Condition="'$(Platform)'=='x64'">
-    <MASM Include="demo\native_runner.asm" />
+    <MASM Include="core\native_runner.asm" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="core\test_common.hpp" />
+    <ClInclude Include="core\boundary_values.hpp" />
+    <ClInclude Include="core\oracle.hpp" />
     <ClInclude Include="demo\framework.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

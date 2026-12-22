@@ -39,7 +39,13 @@
     <ClInclude Include="cpu\init.hpp">
       <Filter>cpu</Filter>
     </ClInclude>
+    <ClInclude Include="cpu\bb_cache.hpp">
+      <Filter>cpu</Filter>
+    </ClInclude>
     <ClInclude Include="cpu\inst_cache.hpp">
+      <Filter>cpu</Filter>
+    </ClInclude>
+    <ClInclude Include="cpu\unified_decode.hpp">
       <Filter>cpu</Filter>
     </ClInclude>
     <ClInclude Include="cpu\memory.hpp">
@@ -352,6 +358,7 @@
       <Filter>instructions</Filter>
     </ClInclude>
     <ClInclude Include="cpueaxh.hpp" />
+    <ClInclude Include="cpueaxh_core.hpp" />
     <ClInclude Include="cpueaxh_internal.hpp" />
     <ClInclude Include="memory\manager.hpp">
       <Filter>memory</Filter>
@@ -360,5 +367,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="cpueaxh.cpp" />
+    <ClCompile Include="cpueaxh_core.cpp" />
   </ItemGroup>
 </Project>

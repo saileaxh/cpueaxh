@@ -151,14 +151,8 @@ void execute_jcc(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             address_size_override = true;
             offset++;
         }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
-            // REX prefix: only REX.W is relevant for Jcc
-            rex_w = (prefix >> 3) & 1;
-            ctx->rex_present = true;
-            ctx->rex_w = rex_w;
-            ctx->rex_r = (prefix >> 2) & 1;
-            ctx->rex_x = (prefix >> 1) & 1;
-            ctx->rex_b = prefix & 1;
+        else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
+            rex_w = ctx->rex_w;
             offset++;
         }
         else if (prefix == 0xF0) {

@@ -95,23 +95,37 @@ The engine supports basic code hooks, Unicorn-like memory access hooks, and inst
 
 Memory-access hooks are range-filterable and follow Unicorn-style split semantics. Successful accesses use `cpueaxh_cb_hookmem_t` and report instruction fetches, memory reads, and memory writes together with address, access size, and value. Invalid accesses use `cpueaxh_cb_hookmem_invalid_t`; the callback may fix the mapping/protection state and return nonzero to retry the access, or return `0` to let emulation fail with the corresponding memory error. For invalid reads and fetches the reported value is `0`, while invalid writes report the attempted write value.
 
-An escape is intended for handing selected instructions off from the emulator to a real host-side execution path.
-The escape callback receives the decoded instruction bytes together with a mutable `cpueaxh_x86_context`, and may either emulate the instruction manually in `C/C++` or transfer execution through `cpueaxh_host_call()`.
+An escape is intended for handing selected instructions off from the emulator to a host-side execution or emulation path.
+The zero-copy escape callback (`cpueaxh_cb_escape_t`) receives `(cpueaxh_engine* engine, const cpueaxh_escape_info* info, void* user_data)` — containing `address`, `instruction_id`, `length`, and `bytes` — and returns a `cpueaxh_escape_action`:
+- `CPUEAXH_ESCAPE_ACTION_HANDLED`: instruction handled; advance `RIP` past the instruction (unless the callback modified `RIP` directly)
+- `CPUEAXH_ESCAPE_ACTION_PASSTHROUGH`: fall through to the next matching escape handler or the emulator's built-in instruction semantics
+- `CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION`: deliver the architectural exception raised inside the callback
+- `CPUEAXH_ESCAPE_ACTION_STOP`: stop emulation immediately without advancing `RIP`
+
+Callbacks may emulate the instruction directly via `cpueaxh_reg_read()` / `cpueaxh_reg_write()` or transfer execution into native code through `cpueaxh_host_call(engine, bridge)`.
 When `cpueaxh_host_call()` is used, the library applies the emulated register, flag, and SIMD state to the real CPU context, jumps into the user-provided native bridge routine, and then captures the resulting machine state back into the emulator context.
 In the native bridge routine, the top of the guest stack is prepared with a resume target, so the routine can jump back through the address stored at `[rsp]` when native handling is complete.
-This makes escape callbacks suitable both for handwritten `asm` bridges and for higher-level software emulation logic.
 The current example project demonstrates both styles: native `asm` bridges for `syscall`, `cpuid`, and `xgetbv`, and direct `C/C++` emulation for instructions such as `rdtsc`, `rdtscp`, and `rdrand`.
 
 The escape mechanism currently supports dispatch for these instruction classes:
 - `syscall`, `sysenter`
 - `int`, `int3`, `hlt`
-- `cpuid`, `xgetbv`, `rdtsc`, `rdtscp`, `rdrand`
+- `cpuid`, `xgetbv`, `xsetbv`, `rdtsc`, `rdtscp`, `rdrand`, `rdseed`
 - `rdsspd`, `rdsspq`
-- port I/O instructions `in` and `out`
+- `rdmsr`, `wrmsr`, `readcrx`, `writecrx`, `readdrx`, `writedrx`
+- port I/O instructions `in`, `out`, `ins`, `outs`
+- wildcard `CPUEAXH_ESCAPE_INSN_ANY`
 
-Escape callbacks are registered per instruction class, can be constrained to an address range, and the current implementation allows one registered escape per instruction class.
+Multiple escape callbacks may be registered per instruction class with independent address ranges and are dispatched in registration order (supporting chained `PASSTHROUGH` and dynamic add/delete inside callbacks).
 
-### 8. Full public x86 context structure
+### 8. Pure-interpreter BasicBlock cache, DFE & memory efficiency
+- **Zero-JIT / HVCI & kernel safe**: allocates no executable memory or shellcode; works identically in user mode (`cpueaxh`) and Windows kernel mode (`kcpueaxh`).
+- **BasicBlock cache + Dead-Flag Elimination (DFE)**: compiles straight-line hot x86-64 sequences into compact micro-ops packed in a shared Arena pool, with intra-block DFE, direct block chaining, and a register-resident L0 Micro-TLB.
+- **Demand-zero paged Guest memory**: `cpueaxh_mem_map()` allocates 4KB pages lazily on first write and transfers page ownership with zero memcpy on `cpueaxh_mem_protect()` / `cpueaxh_mem_unmap()` splits.
+- **Configurable cache profiles & lazy allocation**: `cpueaxh_open()` stays ~35 KB until first execution; callers can select `CPUEAXH_CACHE_PROFILE_TINY` (~133 KB), `DEFAULT` (~427 KB), `PERF` (~819 KB), or `NONE`, reclaim cache pools via `cpueaxh_cache_trim()`, and inspect live usage with `cpueaxh_mem_stats()`.
+- **Optional kernel PagedPool**: define `CPUEAXH_KERNEL_PAGED_POOL` for `PASSIVE_LEVEL` kernel callers (defaults to `NonPagedPoolNx`).
+
+### 9. Full public x86 context structure
 The public `cpueaxh_x86_context` includes:
 - GPRs
 - `RIP`
@@ -306,6 +320,9 @@ Major coverage includes:
 - `cpueaxh_escape_add()`
 - `cpueaxh_escape_del()`
 - `cpueaxh_host_call()`
+- `cpueaxh_set_cache_profile()`
+- `cpueaxh_cache_trim()`
+- `cpueaxh_mem_stats()`
 
 ### Exception query
 - `cpueaxh_code_exception()`
@@ -369,6 +386,17 @@ Recommended environment:
 - WDK / KMDF if you want to build [kexample](kexample)
 
 Open [cpueaxh.sln](cpueaxh.sln) and build the solution.
+
+## Verification & testing
+
+The [test](test) project implements a multi-suite adversarial verification framework combining real-silicon 3-way differential testing (native x86-64 CPU vs single-step interpreter vs BasicBlock+DFE) with 58,752 legacy ISA differential cases:
+- `isa_boundaries`: sign/carry/overflow/NaN/shift/zero-extension corner cases
+- `decoder_limits`: 15-byte boundary, redundant prefixes, `LOCK` `#UD` rules, cross-page fetch
+- `fault_atomicity`: `#PF`/`#DE`/`#GP`/`#UD` rollback atomicity and split-page atomics
+- `bb_dfe_adversarial`: 3-way Silicon vs Single-Step vs BB+DFE differential fuzzer (`--fuzz-iters=N`)
+- `engine_runtime`: SMC, hook state machine, Host+Patch overlay, Escape chaining, demand-zero & cache trim
+
+Run `test.exe` (or filter with `--suite=<name> --skip-legacy --fuzz-iters=5000`).
 
 ## License
 

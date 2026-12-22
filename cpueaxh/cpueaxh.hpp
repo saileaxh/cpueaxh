@@ -21,6 +21,7 @@ typedef uint64_t cpueaxh_hook;
 typedef uint64_t cpueaxh_mem_patch_handle;
 typedef uint64_t cpueaxh_escape_handle;
 typedef uint32_t cpueaxh_escape_insn_id;
+typedef uint32_t cpueaxh_escape_action;
 typedef cpueaxh_escape_insn_id cpueaxh_insn_id;
 typedef void (*cpueaxh_cb_hookcode_t)(cpueaxh_engine* engine, uint64_t address, void* user_data);
 typedef void (*cpueaxh_cb_hookmem_t)(cpueaxh_engine* engine, uint32_t type, uint64_t address, size_t size, uint64_t value, void* user_data);
@@ -99,7 +100,19 @@ typedef struct cpueaxh_mem_region {
 	uint32_t cpu_attrs;
 } cpueaxh_mem_region;
 
-typedef cpueaxh_err (*cpueaxh_cb_escape_t)(cpueaxh_engine* engine, cpueaxh_x86_context* context, const uint8_t* instruction, void* user_data);
+typedef struct cpueaxh_escape_info {
+	cpueaxh_escape_insn_id instruction_id;
+	uint32_t instruction_size;
+	uint64_t address;
+	const uint8_t* instruction;
+} cpueaxh_escape_info;
+
+typedef cpueaxh_escape_action (*cpueaxh_cb_escape_t)(cpueaxh_engine* engine, const cpueaxh_escape_info* info, void* user_data);
+
+#define CPUEAXH_ESCAPE_ACTION_HANDLED 0u
+#define CPUEAXH_ESCAPE_ACTION_PASSTHROUGH 1u
+#define CPUEAXH_ESCAPE_ACTION_RAISE_EXCEPTION 2u
+#define CPUEAXH_ESCAPE_ACTION_STOP 3u
 
 #define CPUEAXH_ERR_OK 0
 #define CPUEAXH_ERR_NOMEM 1
@@ -154,15 +167,23 @@ typedef cpueaxh_err (*cpueaxh_cb_escape_t)(cpueaxh_engine* engine, cpueaxh_x86_c
 #define CPUEAXH_ESCAPE_INSN_RDTSC 7u
 #define CPUEAXH_ESCAPE_INSN_RDTSCP 8u
 #define CPUEAXH_ESCAPE_INSN_RDRAND 9u
-#define CPUEAXH_ESCAPE_INSN_HLT 10u
-#define CPUEAXH_ESCAPE_INSN_IN 11u
-#define CPUEAXH_ESCAPE_INSN_OUT 12u
-#define CPUEAXH_ESCAPE_INSN_WRITECRX 13u
-#define CPUEAXH_ESCAPE_INSN_READCRX 14u
-#define CPUEAXH_ESCAPE_INSN_RDSSPD 15u
-#define CPUEAXH_ESCAPE_INSN_RDSSPQ 16u
-#define CPUEAXH_ESCAPE_INSN_INS 17u
-#define CPUEAXH_ESCAPE_INSN_MAX CPUEAXH_ESCAPE_INSN_INS
+#define CPUEAXH_ESCAPE_INSN_RDSEED 10u
+#define CPUEAXH_ESCAPE_INSN_HLT 11u
+#define CPUEAXH_ESCAPE_INSN_IN 12u
+#define CPUEAXH_ESCAPE_INSN_OUT 13u
+#define CPUEAXH_ESCAPE_INSN_INS 14u
+#define CPUEAXH_ESCAPE_INSN_OUTS 15u
+#define CPUEAXH_ESCAPE_INSN_READCRX 16u
+#define CPUEAXH_ESCAPE_INSN_WRITECRX 17u
+#define CPUEAXH_ESCAPE_INSN_READDRX 18u
+#define CPUEAXH_ESCAPE_INSN_WRITEDRX 19u
+#define CPUEAXH_ESCAPE_INSN_RDMSR 20u
+#define CPUEAXH_ESCAPE_INSN_WRMSR 21u
+#define CPUEAXH_ESCAPE_INSN_XSETBV 22u
+#define CPUEAXH_ESCAPE_INSN_RDSSPD 23u
+#define CPUEAXH_ESCAPE_INSN_RDSSPQ 24u
+#define CPUEAXH_ESCAPE_INSN_MAX CPUEAXH_ESCAPE_INSN_RDSSPQ
+#define CPUEAXH_ESCAPE_INSN_ANY 0xFFFFFFFFu
 
 #define CPUEAXH_EXCEPTION_NONE ((uint32_t)0u)
 #define CPUEAXH_EXCEPTION_DE ((uint32_t)0xE0000000u)
@@ -372,12 +393,32 @@ void cpueaxh_emu_stop(cpueaxh_engine* engine);
 cpueaxh_err cpueaxh_exception_raise(cpueaxh_engine* engine, uint32_t code, uint32_t error_code);
 cpueaxh_err cpueaxh_exception_clear(cpueaxh_engine* engine);
 
-cpueaxh_err cpueaxh_host_call(cpueaxh_x86_context* context, cpueaxh_cb_host_bridge_t bridge);
+cpueaxh_err cpueaxh_host_call(cpueaxh_engine* engine, cpueaxh_cb_host_bridge_t bridge);
 
 cpueaxh_err cpueaxh_hook_add(cpueaxh_engine* engine, cpueaxh_hook* out_hook, uint32_t type, void* callback, void* user_data, uint64_t begin, uint64_t end);
 cpueaxh_err cpueaxh_hook_add_address(cpueaxh_engine* engine, cpueaxh_hook* out_hook, uint32_t type, void* callback, void* user_data, uint64_t address);
+typedef enum cpueaxh_cache_profile {
+    CPUEAXH_CACHE_PROFILE_DEFAULT = 0, // ~360 KB (2K InstCache + 1K BB Arena)
+    CPUEAXH_CACHE_PROFILE_TINY    = 1, // ~90 KB  (512 InstCache + 256 BB Arena)
+    CPUEAXH_CACHE_PROFILE_PERF    = 2, // ~720 KB (4K InstCache + 2K BB Arena)
+    CPUEAXH_CACHE_PROFILE_NONE    = 3, // 0 KB    (uncached interpreter)
+} cpueaxh_cache_profile;
+
+typedef struct cpueaxh_mem_stats_info {
+    size_t engine_bytes;
+    size_t inst_cache_bytes;
+    size_t bb_cache_bytes;
+    size_t guest_committed_pages;
+    size_t guest_mapped_regions;
+    size_t patch_count;
+} cpueaxh_mem_stats_info;
+
+cpueaxh_err cpueaxh_set_cache_profile(cpueaxh_engine* engine, uint32_t profile);
+cpueaxh_err cpueaxh_cache_trim(cpueaxh_engine* engine);
+cpueaxh_err cpueaxh_mem_stats(const cpueaxh_engine* engine, cpueaxh_mem_stats_info* out_stats);
+
 cpueaxh_err cpueaxh_hook_del(cpueaxh_engine* engine, cpueaxh_hook hook);
-cpueaxh_err cpueaxh_escape_add(cpueaxh_engine* engine, cpueaxh_escape_handle* out_hook, cpueaxh_escape_insn_id instruction_id, void* callback, void* user_data, uint64_t begin, uint64_t end);
+cpueaxh_err cpueaxh_escape_add(cpueaxh_engine* engine, cpueaxh_escape_handle* out_hook, cpueaxh_escape_insn_id instruction_id, cpueaxh_cb_escape_t callback, void* user_data, uint64_t begin, uint64_t end);
 cpueaxh_err cpueaxh_escape_del(cpueaxh_engine* engine, cpueaxh_escape_handle hook);
 
 uint32_t cpueaxh_code_exception(const cpueaxh_engine* engine);

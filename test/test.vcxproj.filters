@@ -18,14 +18,38 @@
     <ClCompile Include="main.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="suites\suite_isa_boundaries.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="suites\suite_decoder_limits.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="suites\suite_fault_atomicity.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="suites\suite_bb_dfe_adversarial.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="suites\suite_engine_runtime.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="core\test_common.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="core\boundary_values.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="core\oracle.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
     <ClInclude Include="demo\framework.hpp">
       <Filter>头文件</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <MASM Include="demo\native_runner.asm">
+    <MASM Include="core\native_runner.asm">
       <Filter>源文件</Filter>
     </MASM>
   </ItemGroup>

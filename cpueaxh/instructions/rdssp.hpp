@@ -85,12 +85,7 @@ inline bool decode_rdssp_common(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
             ctx->address_size_override = true;
             offset++;
         }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
-            ctx->rex_present = true;
-            ctx->rex_w = ((prefix >> 3) & 1) != 0;
-            ctx->rex_r = ((prefix >> 2) & 1) != 0;
-            ctx->rex_x = ((prefix >> 1) & 1) != 0;
-            ctx->rex_b = (prefix & 1) != 0;
+        else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
@@ -136,7 +131,7 @@ inline bool decode_rdssp_common(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     return !cpu_has_exception(ctx);
 }
 
-inline bool is_rdssp_instruction(const uint8_t* code, size_t code_size, bool* is_64bit = NULL, uint32_t* instruction_size = NULL) {
+bool is_rdssp_instruction(const uint8_t* code, size_t code_size, bool* is_64bit = NULL, uint32_t* instruction_size = NULL) {
     return probe_rdssp_instruction(code, code_size, is_64bit, instruction_size);
 }
 

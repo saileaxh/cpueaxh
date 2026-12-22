@@ -14,10 +14,11 @@
 #include "def.h"
 #include "decoded.hpp"
 
-// Number of cache slots. Power of two so we can mask instead of modulo.
-// 32K * sizeof(InstCacheEntry) ~= 1.6 MB which is acceptable for non-paged
-// pool allocations on Windows kernels.
-#define CPU_INST_CACHE_BITS 15u
+// Default number of cache slots. Power of two so we can mask instead of modulo.
+// 2K * sizeof(InstCacheEntry) ~= 224 KB (since BasicBlockCache sits in front of
+// InstCache for hot loops, 2K slots keeps hit rates high while staying lean in
+// Windows kernel NonPagedPoolNx).
+#define CPU_INST_CACHE_BITS 11u
 #define CPU_INST_CACHE_SIZE (1u << CPU_INST_CACHE_BITS)
 #define CPU_INST_CACHE_MASK (CPU_INST_CACHE_SIZE - 1u)
 
@@ -95,11 +96,17 @@ struct InstCacheEntry {
     uint64_t        tag;       // Guest RIP. 0 means "empty slot".
     uint64_t        version;   // Snapshot of MEMORY_MANAGER::code_version at insert.
     InstCacheModeKey mode;     // CPU mode bits captured at decode time.
+    uint8_t         has_next;   // Non-zero when next_idx holds a linked fallthrough slot.
+    uint8_t         has_target; // Non-zero when target_idx holds a linked branch target slot.
+    uint16_t        next_idx;   // Direct-threaded fallthrough slot index.
+    uint16_t        target_idx; // Direct-threaded taken-branch target slot index.
     DecodedInst     decoded;   // Pre-decoded instruction.
 };
 
 struct InstCache {
-    InstCacheEntry* slots; // CPU_INST_CACHE_SIZE entries.
+    InstCacheEntry* slots; // slot_count entries (power of two).
+    uint32_t        slot_count;
+    uint32_t        slot_mask;
 #if defined(CPUEAXH_INST_CACHE_STATS)
     // Lightweight counters compiled in only when the host bench/instrumentation
     // requests them. Kept out of the default build so the hot lookup path stays
@@ -109,20 +116,34 @@ struct InstCache {
 #endif
 };
 
-inline uint32_t cpu_inst_cache_index(uint64_t rip) {
+inline uint32_t cpu_inst_cache_index(const InstCache* cache, uint64_t rip) {
     // Lightweight mixer: most call/jmp targets share low bits, so fold the
     // upper RIP bits into the index to spread aliased addresses.
     uint64_t mixed = rip ^ (rip >> 13) ^ (rip >> 27);
-    return (uint32_t)(mixed & CPU_INST_CACHE_MASK);
+    return (uint32_t)(mixed & cache->slot_mask);
 }
 
-inline bool cpu_inst_cache_init(InstCache* cache) {
+inline bool cpu_inst_cache_init(InstCache* cache, uint32_t slot_bits = CPU_INST_CACHE_BITS) {
     if (!cache) {
         return false;
     }
+    if (slot_bits < 6u) {
+        slot_bits = 6u;
+    }
+    else if (slot_bits > 15u) {
+        slot_bits = 15u;
+    }
+    const uint32_t count = 1u << slot_bits;
     cache->slots = reinterpret_cast<InstCacheEntry*>(
-        CPUEAXH_ALLOC_ZEROED(sizeof(InstCacheEntry) * CPU_INST_CACHE_SIZE));
-    return cache->slots != NULL;
+        CPUEAXH_ALLOC_ZEROED(sizeof(InstCacheEntry) * count));
+    if (!cache->slots) {
+        cache->slot_count = 0;
+        cache->slot_mask = 0;
+        return false;
+    }
+    cache->slot_count = count;
+    cache->slot_mask = count - 1u;
+    return true;
 }
 
 inline void cpu_inst_cache_destroy(InstCache* cache) {
@@ -133,13 +154,15 @@ inline void cpu_inst_cache_destroy(InstCache* cache) {
         CPUEAXH_FREE(cache->slots);
         cache->slots = NULL;
     }
+    cache->slot_count = 0;
+    cache->slot_mask = 0;
 }
 
 inline void cpu_inst_cache_flush(InstCache* cache) {
-    if (!cache || !cache->slots) {
+    if (!cache || !cache->slots || cache->slot_count == 0) {
         return;
     }
-    CPUEAXH_MEMSET(cache->slots, 0, sizeof(InstCacheEntry) * CPU_INST_CACHE_SIZE);
+    CPUEAXH_MEMSET(cache->slots, 0, sizeof(InstCacheEntry) * cache->slot_count);
 }
 
 // Look up an entry for the given RIP. Returns the slot pointer if it holds a
@@ -154,8 +177,8 @@ inline InstCacheEntry* cpu_inst_cache_lookup(
     if (!cache || !cache->slots || !mgr) {
         return NULL;
     }
-    InstCacheEntry* slot = &cache->slots[cpu_inst_cache_index(rip)];
-    if (slot->tag != rip || slot->version != mgr->code_version || slot->mode.bits != mode.bits) {
+    InstCacheEntry* slot = &cache->slots[cpu_inst_cache_index(cache, rip)];
+    if (slot->tag != rip || slot->version != mm_get_page_code_version(mgr, rip) || slot->mode.bits != mode.bits) {
 #if defined(CPUEAXH_INST_CACHE_STATS)
         cache->misses++;
 #endif
@@ -175,7 +198,7 @@ inline InstCacheEntry* cpu_inst_cache_reserve(InstCache* cache, uint64_t rip) {
     if (!cache || !cache->slots) {
         return NULL;
     }
-    return &cache->slots[cpu_inst_cache_index(rip)];
+    return &cache->slots[cpu_inst_cache_index(cache, rip)];
 }
 
 inline void cpu_inst_cache_commit(
@@ -188,6 +211,8 @@ inline void cpu_inst_cache_commit(
         return;
     }
     slot->tag = rip;
-    slot->version = mgr->code_version;
+    slot->version = mm_get_page_code_version(mgr, rip);
     slot->mode = mode;
+    slot->has_next = 0;
+    slot->has_target = 0;
 }
