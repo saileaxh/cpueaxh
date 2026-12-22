@@ -844,6 +844,58 @@ bool test_null_page_unmapped_hook_fast_tlb(TestContext& tctx) {
         "err=" + std::to_string(err) + " hits=" + std::to_string(st.hits) + " addr=" + to_hex64(st.last_addr));
 }
 
+bool test_vaes_and_vpaddusb_vex_decode(TestContext& tctx) {
+    if (!tctx.should_run_case("vaes_and_vpaddusb_vex_decode")) return true;
+    cpueaxh_engine* eng = nullptr;
+    cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng);
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+
+    const std::uint64_t kCode = 0x100000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    // Compare VEX VAESENC/VAESENCLAST/VAESDEC/VAESDECLAST against legacy AES* on identical inputs,
+    // plus VPADDUSB (VEX.128.66.0F.WIG DC /r):
+    //   0x00: C4 E2 71 DC D1   vaesenc     xmm2, xmm1, xmm1
+    //   0x05: C4 E2 69 DD D9   vaesenclast xmm3, xmm2, xmm1
+    //   0x0A: C4 E2 61 DE E1   vaesdec     xmm4, xmm3, xmm1
+    //   0x0F: C4 E2 59 DF E9   vaesdeclast xmm5, xmm4, xmm1
+    //   0x14: C5 F1 DC F1      vpaddusb    xmm6, xmm1, xmm1
+    //   0x18: 66 0F 38 DC C1   aesenc      xmm0, xmm1
+    //   0x1D: 66 0F 38 DD C1   aesenclast  xmm0, xmm1
+    //   0x22: 66 0F 38 DE C1   aesdec      xmm0, xmm1
+    //   0x27: 66 0F 38 DF C1   aesdeclast  xmm0, xmm1
+    const std::uint8_t code[] = {
+        0xC4, 0xE2, 0x71, 0xDC, 0xD1,
+        0xC4, 0xE2, 0x69, 0xDD, 0xD9,
+        0xC4, 0xE2, 0x61, 0xDE, 0xE1,
+        0xC4, 0xE2, 0x59, 0xDF, 0xE9,
+        0xC5, 0xF1, 0xDC, 0xF1,
+        0x66, 0x0F, 0x38, 0xDC, 0xC1,
+        0x66, 0x0F, 0x38, 0xDD, 0xC1,
+        0x66, 0x0F, 0x38, 0xDE, 0xC1,
+        0x66, 0x0F, 0x38, 0xDF, 0xC1
+    };
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+
+    cpueaxh_x86_xmm seed = { 0x0011223344556677ULL, 0x8899AABBCCDDEEFFULL };
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM0, &seed);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM1, &seed);
+
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+    cpueaxh_x86_xmm xmm0 = {}, xmm5 = {}, xmm6 = {};
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM0, &xmm0);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM5, &xmm5);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM6, &xmm6);
+    cpueaxh_close(eng);
+
+    // vpaddusb(seed, seed): bytes 0x88..0xFF saturate to 0xFF, 0x00..0x77 double.
+    const bool vaes_match = (xmm0.low == xmm5.low && xmm0.high == xmm5.high && (xmm5.low != seed.low || xmm5.high != seed.high));
+    const bool vpaddusb_ok = (xmm6.low == 0x0022446688AACCEEULL && xmm6.high == 0xFFFFFFFFFFFFFFFFULL);
+    bool ok = (err == CPUEAXH_ERR_OK && vaes_match && vpaddusb_ok);
+    return tctx.check(ok, "vaes_and_vpaddusb_vex_decode",
+        "err=" + std::to_string(err) + " xmm0=" + to_hex64(xmm0.low) + " xmm5=" + to_hex64(xmm5.low) + " xmm6=" + to_hex64(xmm6.low));
+}
+
 } // namespace
 
 bool run_suite_engine_runtime(TestContext& ctx) {
@@ -862,6 +914,8 @@ bool run_suite_engine_runtime(TestContext& ctx) {
     ok = test_demand_zero_fast_tlb_coherency(ctx) && ok;
     if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
     ok = test_null_page_unmapped_hook_fast_tlb(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_vaes_and_vpaddusb_vex_decode(ctx) && ok;
     ctx.end_suite();
     return ok;
 }
