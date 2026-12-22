@@ -119,6 +119,7 @@
   </ItemGroup>
   <ItemGroup Condition="'$(Platform)'=='x64'">
     <MASM Include="host_bridge.asm" />
+    <MASM Include="bb_dispatch.asm" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="cpueaxh.hpp" />

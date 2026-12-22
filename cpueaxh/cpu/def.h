@@ -141,6 +141,15 @@ struct ZMMRegister {
     XMMRegister xmm3;
 };
 
+#define CPU_FAST_TLB_BITS 6u
+#define CPU_FAST_TLB_SIZE (1u << CPU_FAST_TLB_BITS)
+#define CPU_FAST_TLB_MASK (CPU_FAST_TLB_SIZE - 1u)
+
+struct CpuFastTlbEntry {
+    uint64_t  page_tag; // guest virtual page base (low 12 bits == 0), or 1ULL when invalid
+    uintptr_t addend;   // (uintptr_t)host_page - (uintptr_t)page_tag
+};
+
 struct CPU_CONTEXT {
     // --- Hot cache lines (0..2): accessed on every instruction / basic block ---
     uint64_t regs[16];
@@ -222,6 +231,15 @@ struct CPU_CONTEXT {
     XMMRegister xmm[16];
     XMMRegister ymm_upper[16];
     ZMMUpperRegister zmm_upper[16];
+
+    // Direct-mapped 64-entry L1 Addend FastTLB (`host_ptr = guest_va + addend`).
+    // Invalidated lazily in O(1) via `fast_tlb_gen != mem_mgr->tlb_generation`.
+    uint64_t fast_tlb_gen;
+    uint64_t active_escape_mask;
+    uint8_t  fast_tlb_cpl;
+    uint8_t  fast_tlb_pad[7];
+    CpuFastTlbEntry fast_tlb_r[CPU_FAST_TLB_SIZE];
+    CpuFastTlbEntry fast_tlb_w[CPU_FAST_TLB_SIZE];
 };
 
 inline uint16_t cpu_x87_default_control_word() {

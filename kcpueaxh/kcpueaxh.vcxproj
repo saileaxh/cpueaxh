@@ -86,6 +86,7 @@
   </ItemGroup>
   <ItemGroup Condition="'$(Platform)'=='x64'">
     <MASM Include="..\cpueaxh\host_bridge.asm" />
+    <MASM Include="..\cpueaxh\bb_dispatch.asm" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\cpueaxh\cpueaxh.hpp" />

@@ -93,8 +93,9 @@ inline void cpu_invalidate_mode_key_cache(CPU_CONTEXT* ctx) {
 }
 
 struct InstCacheEntry {
-    uint64_t        tag;       // Guest RIP. 0 means "empty slot".
-    uint64_t        version;   // Snapshot of MEMORY_MANAGER::code_version at insert.
+    uint64_t        tag;       // Guest virtual RIP. 0 means "empty slot".
+    uint64_t        phys_tag;  // Physical code tag (== rip in flat mode; phys_rip in paging mode).
+    uint64_t        version;   // Snapshot of page code version at insert.
     InstCacheModeKey mode;     // CPU mode bits captured at decode time.
     uint8_t         has_next;   // Non-zero when next_idx holds a linked fallthrough slot.
     uint8_t         has_target; // Non-zero when target_idx holds a linked branch target slot.
@@ -165,20 +166,96 @@ inline void cpu_inst_cache_flush(InstCache* cache) {
     CPUEAXH_MEMSET(cache->slots, 0, sizeof(InstCacheEntry) * cache->slot_count);
 }
 
+// Resolve virtual `rip` to `(phys_code_tag, page_code_version)` while verifying
+// execute + U/S permissions in Paging mode. In Flat Guest/Host mode this compiles
+// down to `code_tag = rip; ver = mm_get_page_code_version(mgr, rip);` with zero
+// translation overhead. Returns false if `rip` is unmapped or non-executable in
+// the current CR3/CPL so the caller falls into the architectural #PF/#GP path.
+inline bool cpu_resolve_exec_code_tag(
+    MEMORY_MANAGER* mgr,
+    uint8_t cpl,
+    bool check_canonical,
+    uint64_t rip,
+    uint64_t* out_phys_tag,
+    uint64_t* out_version)
+{
+    if (!mgr->paging_enabled) {
+        *out_phys_tag = rip;
+        *out_version  = mm_get_page_code_version(mgr, rip);
+        return true;
+    }
+    if (check_canonical && ((uint64_t)((int64_t)(rip << 16) >> 16) != rip)) {
+        return false;
+    }
+    const uint64_t page_base = rip & CPUEAXH_PAGE_MASK;
+    MM_PAGE_CACHE_ENTRY* e = &mgr->page_cache[mm_cache_slot(rip)];
+    if (!(e->valid && e->page_base == page_base)) {
+        MM_ACCESS_INFO info = {};
+        if (!mm_query(mgr, rip, &info, false) || !info.mapped) {
+            return false;
+        }
+        e = &mgr->page_cache[mm_cache_slot(rip)];
+        if (!(e->valid && e->page_base == page_base)) {
+            return false;
+        }
+    }
+    if ((e->perms & MM_PROT_EXEC) == 0 ||
+        (cpl == 3u && (e->cpu_attrs & MM_CPU_ATTR_USER) == 0)) {
+        return false;
+    }
+    uint64_t phys_tag = e->phys_page_base | (rip & (CPUEAXH_PAGE_SIZE - 1));
+    const uint64_t ver = mm_get_page_code_version(mgr, phys_tag);
+
+    // If an instruction starts in the last 14 bytes of a 4KB page, it may span
+    // into the next virtual page: bind the next virtual page's physical mapping
+    // into phys_tag so cross-page instructions cannot alias across CR3s.
+    if ((rip & (CPUEAXH_PAGE_SIZE - 1)) > (CPUEAXH_PAGE_SIZE - 15ULL)) {
+        const uint64_t next_va = page_base + CPUEAXH_PAGE_SIZE;
+        if (check_canonical && ((uint64_t)((int64_t)(next_va << 16) >> 16) != next_va)) {
+            return false;
+        }
+        MM_PAGE_CACHE_ENTRY* ne = &mgr->page_cache[mm_cache_slot(next_va)];
+        if (!(ne->valid && ne->page_base == next_va)) {
+            MM_ACCESS_INFO ninfo = {};
+            if (!mm_query(mgr, next_va, &ninfo, false) || !ninfo.mapped) {
+                return false;
+            }
+            ne = &mgr->page_cache[mm_cache_slot(next_va)];
+            if (!(ne->valid && ne->page_base == next_va)) {
+                return false;
+            }
+        }
+        if ((ne->perms & MM_PROT_EXEC) == 0 ||
+            (cpl == 3u && (ne->cpu_attrs & MM_CPU_ATTR_USER) == 0)) {
+            return false;
+        }
+        phys_tag ^= ((ne->phys_page_base >> 12) << 44) | (1ULL << 63);
+    }
+
+    *out_phys_tag = phys_tag;
+    *out_version  = ver;
+    return true;
+}
+
 // Look up an entry for the given RIP. Returns the slot pointer if it holds a
-// valid hit (tag matches and the version snapshot matches the manager's
-// current code_version). Returns NULL on a miss.
+// valid hit (tag, phys_tag, and version snapshot match). Returns NULL on a miss.
 inline InstCacheEntry* cpu_inst_cache_lookup(
     InstCache* cache,
-    const MEMORY_MANAGER* mgr,
+    MEMORY_MANAGER* mgr,
+    uint8_t cpl,
+    bool check_canonical,
     uint64_t rip,
     InstCacheModeKey mode)
 {
     if (!cache || !cache->slots || !mgr) {
         return NULL;
     }
+    uint64_t phys_tag = 0, ver = 0;
+    if (!cpu_resolve_exec_code_tag(mgr, cpl, check_canonical, rip, &phys_tag, &ver)) {
+        return NULL;
+    }
     InstCacheEntry* slot = &cache->slots[cpu_inst_cache_index(cache, rip)];
-    if (slot->tag != rip || slot->version != mm_get_page_code_version(mgr, rip) || slot->mode.bits != mode.bits) {
+    if (slot->tag != rip || slot->phys_tag != phys_tag || slot->version != ver || slot->mode.bits != mode.bits) {
 #if defined(CPUEAXH_INST_CACHE_STATS)
         cache->misses++;
 #endif
@@ -203,15 +280,21 @@ inline InstCacheEntry* cpu_inst_cache_reserve(InstCache* cache, uint64_t rip) {
 
 inline void cpu_inst_cache_commit(
     InstCacheEntry* slot,
-    const MEMORY_MANAGER* mgr,
+    MEMORY_MANAGER* mgr,
+    uint8_t cpl,
+    bool check_canonical,
     uint64_t rip,
     InstCacheModeKey mode)
 {
     if (!slot || !mgr) {
         return;
     }
+    uint64_t phys_tag = rip;
+    uint64_t ver = mm_get_page_code_version(mgr, rip);
+    (void)cpu_resolve_exec_code_tag(mgr, cpl, check_canonical, rip, &phys_tag, &ver);
     slot->tag = rip;
-    slot->version = mm_get_page_code_version(mgr, rip);
+    slot->phys_tag = phys_tag;
+    slot->version = ver;
     slot->mode = mode;
     slot->has_next = 0;
     slot->has_target = 0;

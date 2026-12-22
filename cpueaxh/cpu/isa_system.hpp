@@ -26,7 +26,8 @@ inline void cpu_sync_paging_from_ctx(CPU_CONTEXT* ctx) {
     }
     const bool nxe = (ctx->msr_efer & (1ULL << 11)) != 0;
     const bool wp  = (ctx->control_regs[REG_CR0] & (1ULL << 16)) != 0;
-    mm_set_paging_state(ctx->mem_mgr, true, ctx->control_regs[REG_CR3], nxe, wp);
+    const bool pge = (ctx->control_regs[REG_CR4] & (1ULL << 7)) != 0;
+    mm_set_paging_state(ctx->mem_mgr, true, ctx->control_regs[REG_CR3], nxe, wp, pge);
 }
 
 inline uint8_t cpu_exception_to_x86_vector(uint32_t code, bool* out_has_error_code) {
@@ -173,10 +174,10 @@ inline void execute_system_mov_crx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     }
     else {
         ctx->control_regs[cr] = isa_read_reg(ctx, rm, w);
-        if (cr == REG_CR3 || cr == REG_CR0) {
+        if (cr == REG_CR3 || cr == REG_CR0 || cr == REG_CR4) {
             cpu_sync_paging_from_ctx(ctx);
             if (cr == REG_CR3 && ctx->mem_mgr && ctx->mem_mgr->paging_enabled) {
-                mm_invalidate_cache(ctx->mem_mgr);
+                mm_flush_tlb(ctx->mem_mgr, true);
             }
         }
     }

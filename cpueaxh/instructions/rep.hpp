@@ -161,6 +161,152 @@ inline void execute_rep_iteration_with_decoded(CPU_CONTEXT* ctx, uint8_t opcode,
     }
 }
 
+// Page-bulk fast path for forward 64-bit REP MOVS (0xA4/0xA5) and REP STOS
+// (0xAA/0xAB) when no memory hooks or byte-patch overlays are active.
+// Chunks strictly within 4KB page boundaries and rejects overlapping forward
+// MOVS (dest > src && dest - src < chunk_bytes) so RLE/LZ77 pattern copies
+// and mid-copy #PF faults remain 100% architecturally exact.
+inline void cpu_try_execute_rep_bulk64(
+    CPU_CONTEXT* ctx,
+    uint8_t opcode,
+    const DecodedInstruction& inst,
+    uint64_t* io_count)
+{
+    uint64_t count = *io_count;
+    if (count < 4u ||
+        (opcode != 0xA4 && opcode != 0xA5 && opcode != 0xAA && opcode != 0xAB) ||
+        (ctx->rflags & RFLAGS_DF) != 0 ||
+        inst.address_size != 64 ||
+        !cpu_is_64bit_code(ctx) ||
+        (ctx->active_hook_mask & CPU_MEM_CALLBACK_HOOKS_MASK) != 0 ||
+        !ctx->mem_mgr || ctx->mem_mgr->patch_count != 0) {
+        return;
+    }
+
+    const uint64_t elem_size = (uint64_t)(inst.operand_size >> 3);
+    if (elem_size != 1u && elem_size != 2u && elem_size != 4u && elem_size != 8u) {
+        return;
+    }
+
+    if (opcode == 0xAA || opcode == 0xAB) { // REP STOS
+        const uint64_t es_base = stos_segment_base(ctx);
+        const uint64_t acc_val = read_stos_accumulator(ctx, inst.operand_size);
+        uint64_t rdi = ctx->regs[REG_RDI];
+
+        while (count >= 4u) {
+            const uint64_t dest_addr = es_base + rdi;
+            const uint64_t dst_rem_bytes = CPUEAXH_PAGE_SIZE - (dest_addr & (CPUEAXH_PAGE_SIZE - 1));
+            const uint64_t elems_in_page = dst_rem_bytes / elem_size;
+            if (elems_in_page == 0) {
+                execute_stos_with_decoded(ctx, &inst);
+                if (cpu_has_exception(ctx)) {
+                    *io_count = count;
+                    return;
+                }
+                count--;
+                ctx->regs[REG_RCX] = count;
+                rdi = ctx->regs[REG_RDI];
+                continue;
+            }
+            if (!cpu_is_canonical_address(dest_addr)) {
+                break;
+            }
+            uint8_t* dst_host = NULL;
+            if (cpu_resolve_memory_access(ctx, dest_addr, MM_PROT_WRITE, &dst_host, dest_addr, (size_t)elem_size, acc_val) != MM_ACCESS_OK) {
+                cpu_clear_exception(ctx);
+                break;
+            }
+            const uint64_t chunk_elems = (count < elems_in_page) ? count : elems_in_page;
+            const size_t chunk_bytes = (size_t)(chunk_elems * elem_size);
+            if (elem_size == 1u) {
+                CPUEAXH_MEMSET(dst_host, (uint8_t)acc_val, chunk_bytes);
+            }
+            else if (acc_val == 0) {
+                CPUEAXH_MEMSET(dst_host, 0, chunk_bytes);
+            }
+            else if (elem_size == 2u) {
+                uint16_t __unaligned* p = reinterpret_cast<uint16_t __unaligned*>(dst_host);
+                const uint16_t v = (uint16_t)acc_val;
+                for (uint64_t k = 0; k < chunk_elems; ++k) p[k] = v;
+            }
+            else if (elem_size == 4u) {
+                uint32_t __unaligned* p = reinterpret_cast<uint32_t __unaligned*>(dst_host);
+                const uint32_t v = (uint32_t)acc_val;
+                for (uint64_t k = 0; k < chunk_elems; ++k) p[k] = v;
+            }
+            else {
+                uint64_t __unaligned* p = reinterpret_cast<uint64_t __unaligned*>(dst_host);
+                for (uint64_t k = 0; k < chunk_elems; ++k) p[k] = acc_val;
+            }
+            mm_notify_guest_write(ctx->mem_mgr, dest_addr, chunk_bytes);
+            rdi += (uint64_t)chunk_bytes;
+            count -= chunk_elems;
+            ctx->regs[REG_RDI] = rdi;
+            ctx->regs[REG_RCX] = count;
+        }
+        *io_count = count;
+        return;
+    }
+
+    // REP MOVS
+    const int src_seg = (int)inst.immediate;
+    const uint64_t src_base = movs_segment_base(ctx, src_seg);
+    const uint64_t dst_base = movs_segment_base(ctx, SEG_ES);
+    uint64_t rsi = ctx->regs[REG_RSI];
+    uint64_t rdi = ctx->regs[REG_RDI];
+
+    while (count >= 4u) {
+        const uint64_t src_addr = src_base + rsi;
+        const uint64_t dst_addr = dst_base + rdi;
+        const uint64_t src_elems = (CPUEAXH_PAGE_SIZE - (src_addr & (CPUEAXH_PAGE_SIZE - 1))) / elem_size;
+        const uint64_t dst_elems = (CPUEAXH_PAGE_SIZE - (dst_addr & (CPUEAXH_PAGE_SIZE - 1))) / elem_size;
+        uint64_t chunk_elems = (src_elems < dst_elems) ? src_elems : dst_elems;
+        if (chunk_elems == 0) {
+            execute_movs_with_decoded(ctx, &inst);
+            if (cpu_has_exception(ctx)) {
+                *io_count = count;
+                return;
+            }
+            count--;
+            ctx->regs[REG_RCX] = count;
+            rsi = ctx->regs[REG_RSI];
+            rdi = ctx->regs[REG_RDI];
+            continue;
+        }
+        if (count < chunk_elems) {
+            chunk_elems = count;
+        }
+        const uint64_t chunk_bytes64 = chunk_elems * elem_size;
+        // Reject forward overlapping RLE copies (0 < dst - src < chunk_bytes)
+        if (dst_addr > src_addr && (dst_addr - src_addr) < chunk_bytes64) {
+            break;
+        }
+        if (!cpu_is_canonical_address(src_addr) || !cpu_is_canonical_address(dst_addr)) {
+            break;
+        }
+        uint8_t* src_host = NULL;
+        uint8_t* dst_host = NULL;
+        if (cpu_resolve_memory_access(ctx, src_addr, MM_PROT_READ, &src_host, src_addr, (size_t)elem_size, 0) != MM_ACCESS_OK) {
+            cpu_clear_exception(ctx);
+            break;
+        }
+        if (cpu_resolve_memory_access(ctx, dst_addr, MM_PROT_WRITE, &dst_host, dst_addr, (size_t)elem_size, 0) != MM_ACCESS_OK) {
+            cpu_clear_exception(ctx);
+            break;
+        }
+        const size_t chunk_bytes = (size_t)chunk_bytes64;
+        CPUEAXH_MEMCPY(dst_host, src_host, chunk_bytes);
+        mm_notify_guest_write(ctx->mem_mgr, dst_addr, chunk_bytes);
+        rsi += chunk_bytes64;
+        rdi += chunk_bytes64;
+        count -= chunk_elems;
+        ctx->regs[REG_RSI] = rsi;
+        ctx->regs[REG_RDI] = rdi;
+        ctx->regs[REG_RCX] = count;
+    }
+    *io_count = count;
+}
+
 void execute_rep(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     size_t prefix_len = 0;
     cpu_reset_prefix_state(ctx);
@@ -171,7 +317,7 @@ void execute_rep(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     if (prefix_len >= code_size) {
         raise_gp_ctx(ctx, 0);
-return;
+        return;
     }
 
     uint8_t opcode = code[prefix_len];
@@ -182,6 +328,11 @@ return;
     DecodedInstruction inst = decode_rep_target(ctx, opcode, code, code_size);
     uint64_t count = get_rep_count(ctx, inst.address_size);
     if (count == 0) {
+        return;
+    }
+
+    cpu_try_execute_rep_bulk64(ctx, opcode, inst, &count);
+    if (cpu_has_exception(ctx) || count == 0) {
         return;
     }
 
@@ -229,6 +380,11 @@ inline void execute_rep_fast(CPU_CONTEXT* ctx, const DecodedInst* dec) {
 
     uint64_t count = get_rep_count(ctx, inst.address_size);
     if (count == 0) {
+        return;
+    }
+
+    cpu_try_execute_rep_bulk64(ctx, opcode, inst, &count);
+    if (cpu_has_exception(ctx) || count == 0) {
         return;
     }
 

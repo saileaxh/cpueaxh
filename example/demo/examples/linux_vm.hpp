@@ -46,7 +46,15 @@ struct LinuxVmBoard {
     bool echo_to_stdout = true;
     bool interactive_stdin = false;
     bool exit_requested = false;
+    bool guest_halted = false;
 };
+
+static cpueaxh_escape_action linux_vm_hlt_escape(cpueaxh_engine* eng, const cpueaxh_escape_info*, void* ud) {
+    auto* board = reinterpret_cast<LinuxVmBoard*>(ud);
+    board->guest_halted = true;
+    cpueaxh_emu_stop(eng);
+    return CPUEAXH_ESCAPE_ACTION_HANDLED;
+}
 
 static void linux_vm_poll_console_input(LinuxVmBoard* board) {
     if (!board || !board->interactive_stdin) {
@@ -546,10 +554,11 @@ static void run_linux_bzimage_vm(const char* kernel_path, const char* initrd_pat
     LinuxVmBoard board;
     board.echo_to_stdout = true;
     board.interactive_stdin = true;
-    cpueaxh_escape_handle h_in = 0, h_out = 0, h_cpuid = 0;
+    cpueaxh_escape_handle h_in = 0, h_out = 0, h_cpuid = 0, h_hlt = 0;
     cpueaxh_escape_add(eng, &h_in,    CPUEAXH_ESCAPE_INSN_IN,    linux_vm_io_escape,    &board, 0, 0);
     cpueaxh_escape_add(eng, &h_out,   CPUEAXH_ESCAPE_INSN_OUT,   linux_vm_io_escape,    &board, 0, 0);
     cpueaxh_escape_add(eng, &h_cpuid, CPUEAXH_ESCAPE_INSN_CPUID, linux_vm_cpuid_escape, &board, 0, 0);
+    cpueaxh_escape_add(eng, &h_hlt,   CPUEAXH_ESCAPE_INSN_HLT,   linux_vm_hlt_escape,   &board, 0, 0);
 
     std::cout << "[linux_vm] Booting " << kernel_path << " @ 0x" << std::hex << entry_rip << std::dec
               << " (Press Ctrl+] to exit)" << std::endl;
@@ -557,7 +566,8 @@ static void run_linux_bzimage_vm(const char* kernel_path, const char* initrd_pat
     uint64_t cur_rip = entry_rip;
     auto last_tick = std::chrono::steady_clock::now();
     for (uint64_t slice = 0; !board.exit_requested; ++slice) {
-        cpueaxh_err err = cpueaxh_emu_start(eng, cur_rip, 0, 0, 200000);
+        board.guest_halted = false;
+        cpueaxh_err err = cpueaxh_emu_start(eng, cur_rip, 0, 0, 500000);
         cur_rip = 0; // continue from current RIP on next slice
         if (err != CPUEAXH_ERR_OK) {
             uint64_t fail_rip = 0, fail_cr2 = 0;
@@ -582,6 +592,32 @@ static void run_linux_bzimage_vm(const char* kernel_path, const char* initrd_pat
             (board.pic_master_imr & (1u << 4)) == 0) {
             cpueaxh_irq_inject(eng, (uint8_t)(board.pic_master_base + 4u));
             continue;
+        }
+
+        // If guest executed HLT with IF=1 and no immediate UART IRQ, yield host CPU
+        // cleanly until either console input arrives or the next 10ms PIT tick fires.
+        if (board.guest_halted) {
+            uint64_t rfl = 0;
+            cpueaxh_reg_read(eng, CPUEAXH_X86_REG_EFLAGS, &rfl);
+            if (rfl & 0x200ULL) {
+                while (!board.exit_requested) {
+                    auto now_chk = std::chrono::steady_clock::now();
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(now_chk - last_tick).count() >= 10) {
+                        break;
+                    }
+                    linux_vm_poll_console_input(&board);
+                    if (!board.uart_rx.empty() || board.exit_requested) {
+                        break;
+                    }
+                    Sleep(1);
+                }
+                if (board.exit_requested) break;
+                if ((!board.uart_rx.empty() && (board.uart_ier & 1u)) &&
+                    (board.pic_master_imr & (1u << 4)) == 0) {
+                    cpueaxh_irq_inject(eng, (uint8_t)(board.pic_master_base + 4u));
+                    continue;
+                }
+            }
         }
 
         // Deliver 100 Hz PIT Timer IRQ0

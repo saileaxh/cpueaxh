@@ -893,20 +893,8 @@ int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, in
     // but rarely fire (the dominant pattern for whole-binary emulation).
     InstCache* const cache = ctx->inst_cache;
     const InstCacheModeKey mode_key = cpu_inst_cache_mode_key(ctx);
-    InstCacheEntry* hit = NULL;
-    if (cache && cache->slots) {
-        InstCacheEntry* const slot = &cache->slots[cpu_inst_cache_index(cache, rip_pre)];
-        const uint64_t current_version = mm_get_page_code_version(ctx->mem_mgr, rip_pre);
-        const bool is_hit = (slot->tag == rip_pre) &&
-                            (slot->version == current_version) &&
-                            (slot->mode.bits == mode_key.bits);
-        if (is_hit) {
-            hit = slot;
-        }
-#if defined(CPUEAXH_INST_CACHE_STATS)
-        if (is_hit) cache->hits++; else cache->misses++;
-#endif
-    }
+    const bool check_canon = cpu_uses_canonical_addresses(ctx);
+    InstCacheEntry* hit = cpu_inst_cache_lookup(cache, ctx->mem_mgr, ctx->cpl, check_canon, rip_pre, mode_key);
 
     DecodedInst local_decoded;
     DecodedInst* decoded = NULL;
@@ -965,7 +953,7 @@ int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, in
             InstCacheEntry* slot = cpu_inst_cache_reserve(cache, rip_pre);
             if (slot) {
                 slot->decoded = local_decoded;
-                cpu_inst_cache_commit(slot, ctx->mem_mgr, rip_pre, mode_key);
+                cpu_inst_cache_commit(slot, ctx->mem_mgr, ctx->cpl, check_canon, rip_pre, mode_key);
                 decoded = &slot->decoded;
             }
             else {
@@ -1051,13 +1039,9 @@ DecodedInst* cpu_resolve_decoded_at(CPU_CONTEXT* ctx, uint64_t rip, DecodedInst*
 
     InstCache* const cache = ctx->inst_cache;
     const InstCacheModeKey mode_key = cpu_inst_cache_mode_key(ctx);
-    if (cache && cache->slots) {
-        InstCacheEntry* const slot = &cache->slots[cpu_inst_cache_index(cache, rip)];
-        if (slot->tag == rip &&
-            slot->version == mm_get_page_code_version(ctx->mem_mgr, rip) &&
-            slot->mode.bits == mode_key.bits) {
-            return &slot->decoded;
-        }
+    const bool check_canon = cpu_uses_canonical_addresses(ctx);
+    if (InstCacheEntry* const hit_slot = cpu_inst_cache_lookup(cache, ctx->mem_mgr, ctx->cpl, check_canon, rip, mode_key)) {
+        return &hit_slot->decoded;
     }
 
     const uint64_t pre_cr2 = ctx->control_regs[REG_CR2];
@@ -1121,7 +1105,7 @@ DecodedInst* cpu_resolve_decoded_at(CPU_CONTEXT* ctx, uint64_t rip, DecodedInst*
         InstCacheEntry* slot = cpu_inst_cache_reserve(cache, rip);
         if (slot) {
             slot->decoded = *local_storage;
-            cpu_inst_cache_commit(slot, ctx->mem_mgr, rip, mode_key);
+            cpu_inst_cache_commit(slot, ctx->mem_mgr, ctx->cpl, check_canon, rip, mode_key);
             return &slot->decoded;
         }
     }
@@ -1204,14 +1188,16 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
             return CPU_STEP_OK;
         }
 
-        const uint64_t ver = mm_get_page_code_version(mem_mgr, rip);
+        uint64_t phys_tag = 0, ver = 0;
+        const bool code_ok = cpu_resolve_exec_code_tag(
+            mem_mgr, ctx->cpl, cpu_uses_canonical_addresses(ctx), rip, &phys_tag, &ver);
         const uint8_t mode_bits = cpu_inst_cache_mode_key(ctx).bits;
 
         InstCacheEntry* slot = NULL;
         uint32_t slot_idx = 0;
-        if (has_hint) {
+        if (code_ok && has_hint) {
             InstCacheEntry* const cand = &slots[hint_idx];
-            if (cand->tag == rip && cand->version == ver && cand->mode.bits == mode_bits) {
+            if (cand->tag == rip && cand->phys_tag == phys_tag && cand->version == ver && cand->mode.bits == mode_bits) {
                 slot = cand;
                 slot_idx = hint_idx;
             }
@@ -1219,7 +1205,7 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
         if (!slot) {
             slot_idx = cpu_inst_cache_index(cache, rip);
             InstCacheEntry* const cand = &slots[slot_idx];
-            if (cand->tag == rip && cand->version == ver && cand->mode.bits == mode_bits) {
+            if (code_ok && cand->tag == rip && cand->phys_tag == phys_tag && cand->version == ver && cand->mode.bits == mode_bits) {
                 slot = cand;
             }
             else {
@@ -1241,7 +1227,7 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
         }
 
         // Link previous slot directly to this slot for subsequent iterations.
-        if (prev_slot && prev_slot->version == mm_get_page_code_version(mem_mgr, prev_slot->tag)) {
+        if (prev_slot && prev_slot->version == mm_get_page_code_version(mem_mgr, prev_slot->phys_tag)) {
             if (prev_was_taken_branch) {
                 prev_slot->target_idx = (uint16_t)slot_idx;
                 prev_slot->has_target = 1;
@@ -1547,27 +1533,46 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
         return false;
     }
 
+    const bool check_canon = cpu_uses_canonical_addresses(ctx);
+    uint64_t start_phys_tag = 0;
+    uint64_t ver = 0;
+    if (!cpu_resolve_exec_code_tag(mem_mgr, ctx->cpl, check_canon, start_rip, &start_phys_tag, &ver)) {
+        return false;
+    }
+
     const uint64_t page_base = start_rip & CPUEAXH_PAGE_MASK;
     const uint64_t page_end  = page_base + CPUEAXH_PAGE_SIZE;
-    const uint64_t ver       = mm_get_page_code_version(mem_mgr, start_rip);
+    const uint64_t safe_end  = mem_mgr->paging_enabled ? (page_end - MAX_INST_FETCH) : page_end;
 
     uint64_t cur_rip = start_rip;
     uint8_t  count   = 0;
+    uint8_t  inst_count = 0;
+    uint8_t  jmp_inline_budget = 4;
     uint8_t  all_not_escape = 1;
     uint8_t  ends_with_branch = 0;
     BBMicroOp temp_ops[CPU_BB_MAX_OPS];
 
     while (count < CPU_BB_MAX_OPS) {
-        if (count > 0 && (cur_rip < page_base || cur_rip >= page_end)) {
+        if (count > 0 && (cur_rip < page_base || cur_rip >= safe_end)) {
             break;
         }
         if ((cur_rip - start_rip) > 0xFF00ULL) {
             break;
         }
 
+        uint64_t cur_phys_tag = cur_rip;
+        uint64_t cur_ver = ver;
+        if (!cpu_resolve_exec_code_tag(mem_mgr, ctx->cpl, check_canon, cur_rip, &cur_phys_tag, &cur_ver) ||
+            cur_ver != ver) {
+            if (count > 0) {
+                break;
+            }
+            return false;
+        }
+
         const uint32_t ic_idx = cpu_inst_cache_index(icache, cur_rip);
         InstCacheEntry* slot = &icache->slots[ic_idx];
-        if (!(slot->tag == cur_rip && slot->version == ver && slot->mode.bits == mode.bits)) {
+        if (!(slot->tag == cur_rip && slot->phys_tag == cur_phys_tag && slot->version == ver && slot->mode.bits == mode.bits)) {
             uint8_t local_buf[MAX_INST_FETCH];
             CPU_EXCEPTION_STATE saved_exc = ctx->exception;
             uint64_t saved_cr2 = ctx->control_regs[REG_CR2];
@@ -1592,7 +1597,7 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
                 return false;
             }
             slot->decoded = local_dec;
-            cpu_inst_cache_commit(slot, mem_mgr, cur_rip, mode);
+            cpu_inst_cache_commit(slot, mem_mgr, ctx->cpl, check_canon, cur_rip, mode);
         }
 
         const DecodedInst* dec = &slot->decoded;
@@ -1603,7 +1608,9 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
             break;
         }
 
-        const bool is_not_escape = (dec->flags & DECODED_FLAG_KNOWN_NOT_ESCAPE) != 0;
+        const bool is_not_escape = (dec->escape_insn_id == CPUEAXH_ESCAPE_INSN_NONE) ||
+            ((dec->escape_insn_id <= CPUEAXH_ESCAPE_INSN_MAX) &&
+             ((ctx->active_escape_mask & (1ULL << dec->escape_insn_id)) == 0));
         if (require_known_not_escape && !is_not_escape) {
             if (count == 0) {
                 return false;
@@ -1912,13 +1919,32 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
             terminate = true;
             ends_with_branch = 1;
             break;
-        case DECODED_INLINE_JMP_REL32:
+        case DECODED_INLINE_JMP_REL32: {
+            const uint64_t next_rip = cur_rip + (uint64_t)dec->length;
+            const uint64_t jmp_target = next_rip + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+            // Superblock trace chaining: inline forward same-page unconditional JMPs
+            // so DFE crosses jump boundaries and block dispatch overhead vanishes.
+            if (jmp_inline_budget > 0 && (count + 1u) < CPU_BB_MAX_OPS &&
+                jmp_target >= next_rip && jmp_target < safe_end &&
+                (jmp_target - start_rip) <= 0xFF00ULL &&
+                (!check_canon || cpu_is_canonical_address(jmp_target))) {
+                op.kind  = BB_OP_MOV64_RR;
+                op.u_dst = 0;
+                op.u_src = 0;
+                op.op_flags = 0;
+                temp_ops[count++] = op;
+                inst_count++;
+                jmp_inline_budget--;
+                cur_rip = jmp_target;
+                continue;
+            }
             op.kind  = BB_OP_JMP_LONG;
             op.imm32 = dec->inline_jcc_disp32;
             op.op_flags = BB_OP_FLAG_IS_BRANCH;
             terminate = true;
             ends_with_branch = 1;
             break;
+        }
         case DECODED_INLINE_CALL_REL32:
             op.kind  = BB_OP_CALL_REL32;
             op.imm32 = dec->inline_jcc_disp32;
@@ -1942,6 +1968,14 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
             ends_with_branch = 1;
             break;
         default:
+            if ((dec->handler == execute_nop || dec->handler == execute_endbr || dec->handler == execute_pause) &&
+                dec->length > 0 && ((dec->flags & DECODED_FLAG_NO_FAULT) != 0 || dec->fast_handler != NULL)) {
+                op.kind  = BB_OP_MOV64_RR;
+                op.u_dst = 0;
+                op.u_src = 0;
+                op.op_flags = 0;
+                break;
+            }
             if (dec->length == 0 && count > 0) {
                 // Never append a 0-length fallback op onto a multi-op block;
                 // otherwise bb->end_rip fails to cover the trailing op's RIP
@@ -1967,6 +2001,7 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
             break;
         }
         temp_ops[count++] = op;
+        inst_count++;
         cur_rip += (uint64_t)op.length;
         if (terminate || op.length == 0) {
             break;
@@ -1977,19 +2012,52 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
         return false;
     }
 
+    // Macro-Op Fusion: fuse trailing adjacent CMP/TEST + JCC into a single
+    // superinstruction (saves 1 dispatch & directly evaluates condition).
+    if (count >= 2u && temp_ops[count - 1u].kind == BB_OP_JCC_LONG) {
+        BBMicroOp& prev = temp_ops[count - 2u];
+        const BBMicroOp& jcc = temp_ops[count - 1u];
+        if ((jcc.length == 2u || jcc.length == 6u) &&
+            ((uint32_t)prev.rip_off + (uint32_t)prev.length == (uint32_t)jcc.rip_off) &&
+            ((uint32_t)prev.length + (uint32_t)jcc.length <= 255u)) {
+            uint8_t fused_kind = BB_OP_NONE;
+            if (prev.kind == BB_OP_ALU64_RR && prev.u_op == DECODED_ALU_CMP)      fused_kind = BB_OP_CMP64_RR_JCC;
+            else if (prev.kind == BB_OP_ALU64_RI && prev.u_op == DECODED_ALU_CMP) fused_kind = BB_OP_CMP64_RI_JCC;
+            else if (prev.kind == BB_OP_ALU32_RR && prev.u_op == DECODED_ALU_CMP) fused_kind = BB_OP_CMP32_RR_JCC;
+            else if (prev.kind == BB_OP_ALU32_RI && prev.u_op == DECODED_ALU_CMP) fused_kind = BB_OP_CMP32_RI_JCC;
+            else if (prev.kind == BB_OP_TEST64_RR)                                fused_kind = BB_OP_TEST64_RR_JCC;
+            else if (prev.kind == BB_OP_TEST32_RR)                                fused_kind = BB_OP_TEST32_RR_JCC;
+            else if (prev.kind == BB_OP_DEC64_R)                                  fused_kind = BB_OP_DEC64_R_JCC;
+            else if (prev.kind == BB_OP_DEC32_R)                                  fused_kind = BB_OP_DEC32_R_JCC;
+
+            if (fused_kind != BB_OP_NONE) {
+                prev.kind = fused_kind;
+                prev.u_op = (uint8_t)((jcc.u_op & 0x0Fu) | (jcc.length << 4));
+                prev.length = (uint8_t)(prev.length + jcc.length);
+                prev.op_flags = BB_OP_FLAG_IS_BRANCH;
+                prev.branch_rel32 = jcc.imm32;
+                count--;
+            }
+        }
+    }
+
     uint32_t op_offset = 0;
-    BBMicroOp* const dst_ops = cpu_bb_arena_alloc(ctx->bb_cache, count, &op_offset);
+    BBMicroOp* const dst_ops = cpu_bb_arena_alloc(ctx->bb_cache, (uint8_t)(count + 1u), &op_offset);
     if (!dst_ops) {
         return false;
     }
     CPUEAXH_MEMCPY(dst_ops, temp_ops, sizeof(BBMicroOp) * count);
+    CPUEAXH_MEMSET(&dst_ops[count], 0, sizeof(BBMicroOp));
+    dst_ops[count].kind = BB_OP_END_BLOCK;
 
-    bb->start_rip = start_rip;
-    bb->end_rip   = cur_rip;
-    bb->version   = ver;
-    bb->op_offset = op_offset;
-    bb->mode_bits = mode.bits;
-    bb->count     = count;
+    bb->start_rip  = start_rip;
+    bb->end_rip    = cur_rip;
+    bb->phys_tag   = start_phys_tag;
+    bb->version    = ver;
+    bb->op_offset  = op_offset;
+    bb->mode_bits  = mode.bits;
+    bb->count      = count;
+    bb->inst_count = inst_count;
     bb->all_known_not_escape = all_not_escape;
     bb->ends_with_branch = ends_with_branch;
     bb->has_next   = 0;
@@ -1999,10 +2067,111 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
     return true;
 }
 
-// High-throughput Basic Block execution loop with intra-block DFE and direct
-// block chaining. Falls back cleanly to single-instruction dispatch whenever
-// `until` falls inside a block, `max_count` has fewer remaining steps than the
-// block length, or an escape/hook boundary is reached.
+#if defined(_M_X64) || defined(__x86_64__)
+
+#define BB_ASM_RET_OK         0
+#define BB_ASM_RET_CHAIN_MISS 1
+#define BB_ASM_RET_SLOWPATH   2
+
+struct BBAsmExecFrame {
+    uint64_t*         regs;          // +0
+    uint64_t*         p_rip;         // +8
+    uint64_t*         p_rflags;      // +16
+    int32_t*          p_last_size;   // +24
+    CpuFastTlbEntry*  fast_tlb_r;    // +32
+    CpuFastTlbEntry*  fast_tlb_w;    // +40
+    BasicBlock*       bb_slots;      // +48
+    const BBMicroOp*  op_pool;       // +56
+    BasicBlock*       cur_bb;        // +64
+    uint64_t          budget;        // +72
+    uint64_t          until_rip;     // +80
+    const int32_t*    stop_req;      // +88
+    const uint8_t*    pending_irq;   // +96
+    uint32_t          need_not_esc;  // +104
+    uint32_t          out_taken;     // +108
+    uint64_t          executed_add;  // +112
+    uint64_t          slow_addr;     // +120
+    uint32_t          slow_kind;     // +128 (0 = non-TLB, 1 = read miss, 2 = write miss)
+    uint32_t          resume_idx;    // +132 (starting op index when resuming mid-block)
+    const BBMicroOp*  start_op;      // +136 (non-NULL to resume mid-block)
+};
+
+static_assert(sizeof(BasicBlock) == 48, "BasicBlock must match SIZEOF_BB in bb_dispatch.asm");
+static_assert(sizeof(CpuFastTlbEntry) == 16, "CpuFastTlbEntry must be 16 bytes");
+static_assert(offsetof(BBAsmExecFrame, start_op) == 136, "BBAsmExecFrame layout mismatch with bb_dispatch.asm");
+static_assert(BB_OP_ADD64_RR_NF == 1 && BB_OP_ALU64_RR == 34 && BB_OP_MOV64_RR == 49 &&
+              BB_OP_MOV64_LOAD == 63 && BB_OP_JCC_LONG == 79 && BB_OP_CMP64_RR_JCC == 85 &&
+              BB_OP_DEC64_R_JCC == 91 && BB_OP_FALLBACK == 93 && BB_OP_END_BLOCK == 94 && BB_OP_KIND_COUNT == 95,
+              "BBOpKind enum mismatch with bb_dispatch.asm");
+
+extern "C" int cpueaxh_bb_exec_asm(BBAsmExecFrame* frame);
+
+static inline void cpu_fast_tlb_flush_all(CPU_CONTEXT* ctx) {
+    for (size_t k = 0; k < CPU_FAST_TLB_SIZE; ++k) {
+        ctx->fast_tlb_r[k].page_tag = 1ULL;
+        ctx->fast_tlb_r[k].addend   = 0;
+        ctx->fast_tlb_w[k].page_tag = 1ULL;
+        ctx->fast_tlb_w[k].addend   = 0;
+    }
+}
+
+static inline void cpu_fast_tlb_sync(CPU_CONTEXT* ctx) {
+    MEMORY_MANAGER* const mem_mgr = ctx->mem_mgr;
+    if ((ctx->active_hook_mask & CPU_MEM_CALLBACK_HOOKS_MASK) != 0 || mem_mgr->patch_count != 0) {
+        if (ctx->fast_tlb_gen != 0) {
+            cpu_fast_tlb_flush_all(ctx);
+            ctx->fast_tlb_gen = 0;
+        }
+        return;
+    }
+    if (ctx->fast_tlb_gen != mem_mgr->tlb_generation || ctx->fast_tlb_cpl != ctx->cpl) {
+        cpu_fast_tlb_flush_all(ctx);
+        ctx->fast_tlb_gen = mem_mgr->tlb_generation;
+        ctx->fast_tlb_cpl = ctx->cpl;
+    }
+}
+
+static inline void cpu_fast_tlb_try_fill(CPU_CONTEXT* ctx, uint64_t addr, bool is_write) {
+    MEMORY_MANAGER* const mem_mgr = ctx->mem_mgr;
+    if ((ctx->active_hook_mask & CPU_MEM_CALLBACK_HOOKS_MASK) != 0 ||
+        mm_page_may_have_patch(mem_mgr, addr) ||
+        (cpu_uses_canonical_addresses(ctx) && !cpu_is_canonical_address(addr))) {
+        return;
+    }
+    const uint64_t page_base = addr & CPUEAXH_PAGE_MASK;
+    const MM_PAGE_CACHE_ENTRY* const e = &mem_mgr->page_cache[mm_cache_slot(addr)];
+    if (!e->valid || e->page_base != page_base) {
+        return;
+    }
+    if (ctx->cpl == 3u && (e->cpu_attrs & MM_CPU_ATTR_USER) == 0) {
+        return;
+    }
+    const size_t idx = (size_t)((addr >> 12) & CPU_FAST_TLB_MASK);
+    const uintptr_t addend = (uintptr_t)e->host_page - (uintptr_t)page_base;
+
+    if ((e->perms & MM_PROT_READ) != 0) {
+        ctx->fast_tlb_r[idx].page_tag = page_base;
+        ctx->fast_tlb_r[idx].addend   = addend;
+    }
+    if (is_write && (e->perms & MM_PROT_WRITE) != 0) {
+        // Never cache executed code pages in FastTLB_W so SMC writes always
+        // bounce to slowpath and bump page_code_version immediately.
+        const bool code_page = mm_is_page_executed(mem_mgr, e->phys_page_base) ||
+            (!mem_mgr->paging_enabled && e->phys_page_base >= CPUEAXH_PAGE_SIZE &&
+             mm_is_page_executed(mem_mgr, e->phys_page_base - CPUEAXH_PAGE_SIZE));
+        if (!code_page) {
+            ctx->fast_tlb_w[idx].page_tag = page_base;
+            ctx->fast_tlb_w[idx].addend   = addend;
+        }
+    }
+}
+
+#endif // _M_X64
+
+// High-throughput Basic Block execution loop with MASM64 direct-threaded
+// dispatch, native hardware EFLAGS harvesting, 64-entry Addend FastTLB,
+// CMP/TEST+JCC macro-op fusion, forward-JMP superblock chaining, and
+// physical-tagged block retention across CR3 switches.
 int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                            uint64_t until,
                            size_t max_count,
@@ -2019,9 +2188,7 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
 
     BasicBlock* const bb_slots = bb_cache->slots;
     const BBMicroOp* const bb_op_pool = bb_cache->op_pool;
-    InstCacheEntry* const ic_slots = icache->slots;
     MEMORY_MANAGER* const mem_mgr = ctx->mem_mgr;
-    uint64_t* const regs = ctx->regs;
 
     size_t executed = *io_executed;
     size_t next_timeout_check = executed + 4096;
@@ -2033,9 +2200,245 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
     const uint32_t outer_yield_mask = CPU_CODE_FETCH_HOOKS_MASK |
         (require_known_not_escape ? 0u : CPU_ACTIVE_ESCAPE_BIT);
 
+#if defined(_M_X64) || defined(__x86_64__)
+    cpu_fast_tlb_sync(ctx);
+
+    BBAsmExecFrame frame = {};
+    frame.regs         = ctx->regs;
+    frame.p_rip        = &ctx->rip;
+    frame.p_rflags     = &ctx->rflags;
+    frame.p_last_size  = &ctx->last_inst_size;
+    frame.fast_tlb_r   = ctx->fast_tlb_r;
+    frame.fast_tlb_w   = ctx->fast_tlb_w;
+    frame.bb_slots     = bb_slots;
+    frame.op_pool      = bb_op_pool;
+    frame.until_rip    = until;
+    frame.stop_req     = stop_requested;
+    frame.pending_irq  = &ctx->pending_irq_valid;
+    frame.need_not_esc = require_known_not_escape ? 1u : 0u;
+
+    for (;;) {
+        if (max_count != 0 && executed >= max_count) {
+            *io_executed = executed;
+            return CPU_STEP_OK;
+        }
+        if (deadline_us != 0 && executed >= next_timeout_check) {
+            if (cpueaxh_platform_now_us() >= deadline_us) {
+                *io_executed = executed;
+                return CPU_STEP_OK;
+            }
+            next_timeout_check = executed + 4096;
+        }
+        const uint64_t rip = ctx->rip;
+        if (until != 0 && rip == until) {
+            *io_executed = executed;
+            return CPU_STEP_OK;
+        }
+        if (stop_requested && *stop_requested) {
+            *io_executed = executed;
+            return CPU_STEP_OK;
+        }
+        if (ctx->pending_irq_valid && cpu_try_deliver_pending_irq(ctx)) {
+            cpu_fast_tlb_sync(ctx);
+            prev_bb = NULL;
+            has_hint = false;
+            continue;
+        }
+        if ((ctx->active_hook_mask & outer_yield_mask) != 0) {
+            *io_executed = executed;
+            return CPU_STEP_OK;
+        }
+
+        const bool check_canon = cpu_uses_canonical_addresses(ctx);
+        uint64_t phys_tag = 0, ver = 0;
+        const bool code_ok = cpu_resolve_exec_code_tag(mem_mgr, ctx->cpl, check_canon, rip, &phys_tag, &ver);
+        const InstCacheModeKey mode = cpu_inst_cache_mode_key(ctx);
+
+        BasicBlock* bb = NULL;
+        uint32_t bb_idx = 0;
+        if (code_ok && has_hint) {
+            BasicBlock* const cand = &bb_slots[hint_idx];
+            if (cand->start_rip == rip && cand->phys_tag == phys_tag && cand->version == ver &&
+                cand->mode_bits == mode.bits && cand->count != 0) {
+                bb = cand;
+                bb_idx = hint_idx;
+            }
+        }
+        if (!bb) {
+            bb_idx = cpu_bb_cache_index(bb_cache, rip);
+            BasicBlock* const cand = &bb_slots[bb_idx];
+            if (code_ok && cand->start_rip == rip && cand->phys_tag == phys_tag && cand->version == ver &&
+                cand->mode_bits == mode.bits && cand->count != 0) {
+                bb = cand;
+            }
+            else {
+                if (!code_ok || !cpu_bb_compile(ctx, cand, rip, mode, require_known_not_escape)) {
+                    if (require_known_not_escape) {
+                        *io_executed = executed;
+                        return CPU_STEP_OK;
+                    }
+                    int st = cpu_step_with_prefetch(ctx, NULL, 0);
+                    cpu_fast_tlb_sync(ctx);
+                    prev_bb = NULL;
+                    has_hint = false;
+                    if (st == CPU_STEP_OK) {
+                        executed++;
+                        continue;
+                    }
+                    *io_executed = executed;
+                    return st;
+                }
+                bb = cand;
+            }
+        }
+
+        if (prev_bb && prev_bb->count != 0 && prev_bb->version == mm_get_page_code_version(mem_mgr, prev_bb->phys_tag)) {
+            if (prev_taken) {
+                prev_bb->target_idx = (uint16_t)bb_idx;
+                prev_bb->has_target = 1;
+            }
+            else {
+                prev_bb->next_idx = (uint16_t)bb_idx;
+                prev_bb->has_next = 1;
+            }
+        }
+
+        if (require_known_not_escape && !bb->all_known_not_escape) {
+            *io_executed = executed;
+            return CPU_STEP_OK;
+        }
+
+        const bool until_inside = (until != 0 && until > bb->start_rip && until < bb->end_rip);
+        const bool count_short  = (max_count != 0 && (max_count - executed) < (size_t)bb->inst_count);
+        if (until_inside || count_short) {
+            int st = cpu_step_with_prefetch(ctx, NULL, 0);
+            cpu_fast_tlb_sync(ctx);
+            prev_bb = NULL;
+            has_hint = false;
+            if (st == CPU_STEP_OK) {
+                executed++;
+                continue;
+            }
+            *io_executed = executed;
+            return st;
+        }
+
+        frame.cur_bb       = bb;
+        frame.resume_idx   = 0;
+        frame.start_op     = NULL;
+
+        for (;;) {
+            cpu_fast_tlb_sync(ctx);
+
+            uint64_t budget = 4096ULL;
+            if (max_count != 0) {
+                const uint64_t rem = (uint64_t)(max_count - executed);
+                if (rem < budget) {
+                    budget = rem;
+                }
+            }
+
+            frame.budget       = budget;
+            frame.executed_add = 0;
+            frame.out_taken    = 0;
+            frame.slow_kind    = 0;
+
+            const int asm_ret = cpueaxh_bb_exec_asm(&frame);
+            executed += (size_t)frame.executed_add;
+
+            if (asm_ret == BB_ASM_RET_CHAIN_MISS) {
+                BasicBlock* const fin_bb = frame.cur_bb;
+                const bool taken = (frame.out_taken != 0);
+                has_hint = taken ? (fin_bb->has_target != 0) : (fin_bb->has_next != 0);
+                hint_idx = taken ? fin_bb->target_idx : fin_bb->next_idx;
+                prev_bb  = has_hint ? NULL : fin_bb;
+                prev_taken = taken;
+                break;
+            }
+
+            if (asm_ret == BB_ASM_RET_SLOWPATH) {
+                BasicBlock* const slow_bb = frame.cur_bb;
+                const uint32_t op_idx = frame.out_taken;
+                const BBMicroOp& slow_op = bb_op_pool[slow_bb->op_offset + op_idx];
+                const uint64_t op_rip = ctx->rip;
+                const uint8_t pre_cpl = ctx->cpl;
+
+                int st;
+                InstCacheEntry* const ic_entry = &icache->slots[slow_op.ic_slot_idx];
+                const uint64_t exp_phys = mem_mgr->paging_enabled
+                    ? ((slow_bb->phys_tag & CPUEAXH_PAGE_MASK) | (op_rip & (CPUEAXH_PAGE_SIZE - 1)))
+                    : op_rip;
+                if (ic_entry->tag == op_rip && ic_entry->phys_tag == exp_phys &&
+                    ic_entry->version == slow_bb->version && ic_entry->mode.bits == slow_bb->mode_bits) {
+                    st = cpu_step_dispatch_decoded(ctx, &ic_entry->decoded, op_rip);
+                    if ((st == CPU_STEP_EXCEPTION || st == CPU_STEP_UD) &&
+                        cpu_try_deliver_exception_via_idt(ctx)) {
+                        st = CPU_STEP_OK;
+                    }
+                }
+                else {
+                    st = cpu_step_with_prefetch(ctx, NULL, 0);
+                }
+
+                cpu_fast_tlb_sync(ctx);
+                if (st != CPU_STEP_OK) {
+                    *io_executed = executed;
+                    return st;
+                }
+                executed++;
+                if (frame.slow_kind != 0 && ctx->cpl == pre_cpl) {
+                    cpu_fast_tlb_try_fill(ctx, frame.slow_addr, frame.slow_kind == 2u);
+                }
+
+                // Resume directly inside `slow_bb` at `op_idx + 1` whenever the
+                // slow-path instruction fell through cleanly without SMC/hooks/IRQ!
+                const uint32_t next_op_idx = op_idx + 1u;
+                if (next_op_idx < slow_bb->count &&
+                    !(slow_op.op_flags & BB_OP_FLAG_IS_BRANCH) &&
+                    ctx->cpl == pre_cpl &&
+                    ctx->rip == (op_rip + (uint64_t)slow_op.length) &&
+                    !ctx->pending_irq_valid &&
+                    !(stop_requested && *stop_requested) &&
+                    (ctx->active_hook_mask & outer_yield_mask) == 0 &&
+                    (max_count == 0 || (max_count - executed) >= (size_t)(slow_bb->inst_count - next_op_idx)) &&
+                    mm_get_page_code_version(mem_mgr, slow_bb->phys_tag) == slow_bb->version) {
+                    frame.cur_bb     = slow_bb;
+                    frame.resume_idx = next_op_idx;
+                    frame.start_op   = &bb_op_pool[slow_bb->op_offset + next_op_idx];
+                    continue;
+                }
+
+                // If `slow_op` was the final non-branch op of `slow_bb`, preserve
+                // `slow_bb`'s outgoing fallthrough chain!
+                if (next_op_idx == slow_bb->count &&
+                    !slow_bb->ends_with_branch &&
+                    ctx->cpl == pre_cpl &&
+                    ctx->rip == slow_bb->end_rip &&
+                    mm_get_page_code_version(mem_mgr, slow_bb->phys_tag) == slow_bb->version) {
+                    has_hint = slow_bb->has_next != 0;
+                    hint_idx = slow_bb->next_idx;
+                    prev_bb  = has_hint ? NULL : slow_bb;
+                    prev_taken = false;
+                    break;
+                }
+
+                prev_bb = NULL;
+                has_hint = false;
+                break;
+            }
+
+            // BB_ASM_RET_OK: budget exhausted, until/stop/IRQ pending, or indirect branch.
+            prev_bb = NULL;
+            has_hint = false;
+            break;
+        }
+    }
+#else
+    InstCacheEntry* const ic_slots = icache->slots;
+    uint64_t* const regs = ctx->regs;
+
     // Register-resident L0 Micro-TLB for non-faulting same-page Stack, Read,
     // and Write accesses when no patches or memory hooks interfere.
-    // Page tags are initialized to 1ULL (odd -> never matches `addr & ~0xFFF`).
     uint64_t tlb_s_page = 1ULL;
     uint8_t* tlb_s_host = NULL;
     uint64_t tlb_r_page = 1ULL;
@@ -3025,6 +3428,7 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
             return CPU_STEP_OK;
         }
     }
+#endif // _M_X64
 }
 
 int cpu_step(CPU_CONTEXT* ctx) {

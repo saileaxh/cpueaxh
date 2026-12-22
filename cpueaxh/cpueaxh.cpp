@@ -506,8 +506,16 @@ static void cpueaxh_rebuild_escape_index(cpueaxh_engine* engine) {
             mask |= (1ULL << instruction_id);
         }
     }
+    const uint64_t new_ctx_escape_mask = (any_count != 0) ? ~0ULL : mask;
+    const uint64_t old_ctx_escape_mask = engine->context.active_escape_mask;
     engine->escape_active_mask = mask;
     engine->escape_any_count = any_count;
+    engine->context.active_escape_mask = new_ctx_escape_mask;
+    if ((new_ctx_escape_mask & ~old_ctx_escape_mask) != 0) {
+        // Newly registered escape ID: invalidate compiled BBs that may have
+        // inlined that opcode when no escape hook was registered for it.
+        mm_bump_code_version(&engine->memory_manager);
+    }
     if (engine->escape_count != 0) {
         engine->context.active_hook_mask |= CPU_ACTIVE_ESCAPE_BIT;
     }
