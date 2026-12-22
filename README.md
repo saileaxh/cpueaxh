@@ -108,9 +108,10 @@ In the native bridge routine, the top of the guest stack is prepared with a resu
 The current example project demonstrates both styles: native `asm` bridges for `syscall`, `cpuid`, and `xgetbv`, and direct `C/C++` emulation for instructions such as `rdtsc`, `rdtscp`, and `rdrand`.
 
 The escape mechanism currently supports dispatch for these instruction classes:
-- `syscall`, `sysenter`
-- `int`, `int3`, `hlt`
-- `cpuid`, `xgetbv`, `xsetbv`, `rdtsc`, `rdtscp`, `rdrand`, `rdseed`
+- `syscall`, `sysret`, `sysenter`, `sysexit`, `iret`
+- `int`, `int1` (`icebp`), `int3`, `hlt`, `ud2`
+- `vmcall`, `vmmcall`, `swapgs`, `invd`, `wbinvd`, `invlpg`, `cli`, `sti`, `monitor`, `mwait`
+- `cpuid`, `xgetbv`, `xsetbv`, `rdtsc`, `rdtscp`, `rdpmc`, `rdrand`, `rdseed`
 - `rdsspd`, `rdsspq`
 - `rdmsr`, `wrmsr`, `readcrx`, `writecrx`, `readdrx`, `writedrx`
 - port I/O instructions `in`, `out`, `ins`, `outs`

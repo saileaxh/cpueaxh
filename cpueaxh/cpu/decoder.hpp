@@ -241,7 +241,11 @@ inline uint8_t cpu_decoder_classify_escape(
     switch (opc) {
     case 0x00CC: return finish(CPUEAXH_ESCAPE_INSN_INT3, prefix_len + 1);
     case 0x00CD: return finish(CPUEAXH_ESCAPE_INSN_INT,  prefix_len + 2);
+    case 0x00CF: return finish(CPUEAXH_ESCAPE_INSN_IRET, prefix_len + 1);
+    case 0x00F1: return finish(CPUEAXH_ESCAPE_INSN_INT1, prefix_len + 1);
     case 0x00F4: return finish(CPUEAXH_ESCAPE_INSN_HLT,  prefix_len + 1);
+    case 0x00FA: return finish(CPUEAXH_ESCAPE_INSN_CLI,  prefix_len + 1);
+    case 0x00FB: return finish(CPUEAXH_ESCAPE_INSN_STI,  prefix_len + 1);
     case 0x00E4:
     case 0x00E5: return finish(CPUEAXH_ESCAPE_INSN_IN,   prefix_len + 2);
     case 0x00EC:
@@ -255,7 +259,13 @@ inline uint8_t cpu_decoder_classify_escape(
     case 0x006E:
     case 0x006F: return finish(CPUEAXH_ESCAPE_INSN_OUTS, prefix_len + 1);
     case 0x0F05: return finish(CPUEAXH_ESCAPE_INSN_SYSCALL,  prefix_len + 2);
+    case 0x0F07: return finish(CPUEAXH_ESCAPE_INSN_SYSRET,   prefix_len + 2);
+    case 0x0F08: return finish(CPUEAXH_ESCAPE_INSN_INVD,     prefix_len + 2);
+    case 0x0F09: return finish(CPUEAXH_ESCAPE_INSN_WBINVD,   prefix_len + 2);
+    case 0x0F0B: return finish(CPUEAXH_ESCAPE_INSN_UD2,      prefix_len + 2);
+    case 0x0F33: return finish(CPUEAXH_ESCAPE_INSN_RDPMC,    prefix_len + 2);
     case 0x0F34: return finish(CPUEAXH_ESCAPE_INSN_SYSENTER, prefix_len + 2);
+    case 0x0F35: return finish(CPUEAXH_ESCAPE_INSN_SYSEXIT,  prefix_len + 2);
     case 0x0FA2: return finish(CPUEAXH_ESCAPE_INSN_CPUID,    prefix_len + 2);
     case 0x0F31: return finish(CPUEAXH_ESCAPE_INSN_RDTSC,    prefix_len + 2);
     case 0x0F32: return finish(CPUEAXH_ESCAPE_INSN_RDMSR,    prefix_len + 2);
@@ -267,9 +277,33 @@ inline uint8_t cpu_decoder_classify_escape(
     case 0x0F01:
         if (fetched >= prefix_len + 3) {
             const uint8_t ext = buf[prefix_len + 2];
-            if (ext == 0xD0) return finish(CPUEAXH_ESCAPE_INSN_XGETBV, prefix_len + 3);
-            if (ext == 0xD1) return finish(CPUEAXH_ESCAPE_INSN_XSETBV, prefix_len + 3);
-            if (ext == 0xF9) return finish(CPUEAXH_ESCAPE_INSN_RDTSCP, prefix_len + 3);
+            if (ext == 0xC1) return finish(CPUEAXH_ESCAPE_INSN_VMCALL,  prefix_len + 3);
+            if (ext == 0xC8) return finish(CPUEAXH_ESCAPE_INSN_MONITOR, prefix_len + 3);
+            if (ext == 0xC9) return finish(CPUEAXH_ESCAPE_INSN_MWAIT,   prefix_len + 3);
+            if (ext == 0xD0) return finish(CPUEAXH_ESCAPE_INSN_XGETBV,  prefix_len + 3);
+            if (ext == 0xD1) return finish(CPUEAXH_ESCAPE_INSN_XSETBV,  prefix_len + 3);
+            if (ext == 0xD9) return finish(CPUEAXH_ESCAPE_INSN_VMMCALL, prefix_len + 3);
+            if (ext == 0xF8) return finish(CPUEAXH_ESCAPE_INSN_SWAPGS,  prefix_len + 3);
+            if (ext == 0xF9) return finish(CPUEAXH_ESCAPE_INSN_RDTSCP,  prefix_len + 3);
+            const uint8_t mod = (ext >> 6) & 0x03u;
+            const uint8_t reg = (ext >> 3) & 0x07u;
+            if (mod != 3u && reg == 7u) {
+                // INVLPG m (ModRM + optional SIB + disp)
+                int len = prefix_len + 3;
+                const uint8_t rm = ext & 0x07u;
+                bool has_sib = (rm == 4u && cpu_is_64bit_code(ctx));
+                if (has_sib) {
+                    if (fetched <= len) { *out_truncated = true; return CPUEAXH_ESCAPE_INSN_NONE; }
+                    const uint8_t sib = buf[len++];
+                    if (mod == 0u && (sib & 0x07u) == 5u) len += 4;
+                }
+                else if (mod == 0u && rm == 5u) {
+                    len += 4;
+                }
+                if (mod == 1u) len += 1;
+                else if (mod == 2u) len += 4;
+                return finish(CPUEAXH_ESCAPE_INSN_INVLPG, len);
+            }
         }
         return CPUEAXH_ESCAPE_INSN_NONE;
     case 0x0FC7:
@@ -337,14 +371,35 @@ inline DecodedExecuteFn cpu_decoder_resolve_two_byte_misc(
     if ((opc == 0x0F2B && mandatory_prefix == 0x66) ||
         (opc == 0x0FE7 && mandatory_prefix == 0x66) ||
         opc == 0x0FC3) return execute_sse2_store_misc;
-    if (opc == 0x0FAE) return execute_sse_state;
+    if (opc == 0x0FAE) {
+        if (mandatory_prefix == 0xF3 && (prefix_len + 2) < (int)fetched) {
+            const uint8_t m = buf[prefix_len + 2];
+            if (((m >> 6) & 3u) == 3u && ((m >> 3) & 7u) <= 3u) {
+                return execute_fsgsbase;
+            }
+        }
+        return execute_sse_state;
+    }
+    if (opc == 0x0F00 && (prefix_len + 2) < (int)fetched && (((buf[prefix_len + 2] >> 3) & 7u) == 0u)) {
+        return execute_sys_store_desc;
+    }
+    if (opc == 0x0F01 && (prefix_len + 2) < (int)fetched) {
+        const uint8_t m = buf[prefix_len + 2];
+        const uint8_t mod = (m >> 6) & 3u;
+        const uint8_t reg = (m >> 3) & 7u;
+        if ((mod != 3u && (reg == 0u || reg == 1u)) || reg == 4u) {
+            return execute_sys_store_desc;
+        }
+    }
     if (opc == 0x0FAF) return execute_imul;
     if (opc == 0x0FA4 || opc == 0x0FA5) return execute_shld;
     if (opc == 0x0FAC || opc == 0x0FAD) return execute_shrd;
     if (opc == 0x0FBE || opc == 0x0FBF) return execute_movsx;
     if (opc == 0x0FB6 || opc == 0x0FB7) return execute_movzx;
     if (opc == 0x0FA3 || opc == 0x0FAB || opc == 0x0FB3 || opc == 0x0FBB || opc == 0x0FBA) return execute_bt;
-    if (opc == 0x0FBC || opc == 0x0FBD) return execute_bsf;
+    if (opc == 0x0FBC || opc == 0x0FBD) {
+        return (mandatory_prefix == 0xF3) ? execute_tzcnt_lzcnt : execute_bsf;
+    }
     if (opc == 0x0FB8) return execute_popcnt;
     if (opc >= 0x0FC8 && opc <= 0x0FCF) return execute_bswap;
     if (opc == 0x0FA2) return execute_cpuid;
@@ -395,18 +450,40 @@ inline DecodedExecuteFn cpu_decoder_resolve_x87(
     if (raw_opc == 0xD9 || (raw_opc == 0x9B && (prefix_len + 1) < (int)fetched && buf[prefix_len + 1] == 0xD9)) {
         const uint8_t d9_opcode_offset = (raw_opc == 0x9B) ? 1u : 0u;
         const uint8_t d9_modrm = ((prefix_len + d9_opcode_offset + 1) < (int)fetched) ? buf[prefix_len + d9_opcode_offset + 1] : 0xFF;
+        const uint8_t d9_mod = (uint8_t)((d9_modrm >> 6) & 0x03);
         const uint8_t d9_reg = (uint8_t)((d9_modrm >> 3) & 0x07);
-        return (d9_reg == 4 || d9_reg == 6) ? execute_x87_env : execute_x87_control;
+        if (d9_mod != 3) {
+            if (d9_reg == 4 || d9_reg == 6) return execute_x87_env;
+            if (d9_reg == 5 || d9_reg == 7) return execute_x87_control;
+        }
+        return (raw_opc == 0x9B) ? execute_x87_control : execute_x87_arith;
     }
 
     if (raw_opc == 0xDB || (raw_opc == 0x9B && (prefix_len + 1) < (int)fetched && buf[prefix_len + 1] == 0xDB)) {
-        return execute_x87_init;
+        const uint8_t db_off = (raw_opc == 0x9B) ? 1u : 0u;
+        const uint8_t db_modrm = ((prefix_len + db_off + 1) < (int)fetched) ? buf[prefix_len + db_off + 1] : 0xFF;
+        if (db_modrm == 0xE2 || db_modrm == 0xE3 || raw_opc == 0x9B) {
+            return execute_x87_init;
+        }
+        return execute_x87_arith;
     }
 
     if (raw_opc == 0xDD || raw_opc == 0xDF ||
         (raw_opc == 0x9B && (prefix_len + 1) < (int)fetched &&
             (buf[prefix_len + 1] == 0xDD || buf[prefix_len + 1] == 0xDF))) {
-        return execute_x87_status;
+        const uint8_t d_off = (raw_opc == 0x9B) ? 1u : 0u;
+        const uint8_t d_opc = buf[prefix_len + d_off];
+        const uint8_t d_modrm = ((prefix_len + d_off + 1) < (int)fetched) ? buf[prefix_len + d_off + 1] : 0xFF;
+        const uint8_t d_mod = (uint8_t)((d_modrm >> 6) & 0x03);
+        const uint8_t d_reg = (uint8_t)((d_modrm >> 3) & 0x07);
+        if (raw_opc == 0x9B || (d_opc == 0xDD && d_mod != 3 && d_reg == 7) || (d_opc == 0xDF && d_modrm == 0xE0)) {
+            return execute_x87_status;
+        }
+        return execute_x87_arith;
+    }
+
+    if (raw_opc == 0xD8 || raw_opc == 0xDA || raw_opc == 0xDC || raw_opc == 0xDE) {
+        return execute_x87_arith;
     }
 
     return NULL;
@@ -537,6 +614,11 @@ inline void cpu_decode_instruction(
     }
     if (buf[0] == 0x62 && is_evex_pextr_instruction(buf, (size_t)fetched)) {
         dec->handler = execute_evex_pextr;
+        dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
+        return;
+    }
+    if (buf[0] == 0x62 && is_evex_core_simd_instruction(buf, (size_t)fetched)) {
+        dec->handler = execute_evex_core_simd;
         dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
         return;
     }
@@ -752,11 +834,24 @@ inline void cpu_decode_instruction(
     else if (opc == 0x0F38 && is_pshufb_instruction(buf, fetched, prefix_len)) {
         handler = execute_pshufb;
     }
+    else if (opc == 0x0F38 && (prefix_len + 3) <= fetched &&
+             (buf[prefix_len + 2] == 0xF0 || buf[prefix_len + 2] == 0xF1) &&
+             (mandatory_prefix == 0xF2 || mandatory_prefix == 0x00 || mandatory_prefix == 0x66)) {
+        handler = execute_crc32_movbe;
+    }
     else if (opc == 0x0F38 && mandatory_prefix == 0) {
         if (is_sha256rnds2_instruction(buf, fetched, prefix_len)) handler = execute_sha256rnds2;
         else if (is_sha256msg1_instruction(buf, fetched, prefix_len)) handler = execute_sha256msg1;
         else if (is_sha256msg2_instruction(buf, fetched, prefix_len)) handler = execute_sha256msg2;
         else { dec->flags |= DECODED_FLAG_UD; return; }
+    }
+    else if (opc == 0x0F38 && (mandatory_prefix == 0x66 || mandatory_prefix == 0xF3) &&
+             prefix_len + 3 <= fetched && buf[prefix_len + 2] == 0xF6) {
+        handler = execute_adx;
+    }
+    else if (opc == 0x0F38 && mandatory_prefix == 0x66 && (prefix_len + 3) <= fetched &&
+             is_sse_0f38_ext_opcode(buf[prefix_len + 2])) {
+        handler = execute_sse_0f38_ext;
     }
     else if (opc == 0x0F38 && mandatory_prefix == 0x66 && is_aesimc_instruction(buf, fetched, prefix_len)) {
         handler = execute_aesimc;
@@ -869,6 +964,9 @@ inline void cpu_decode_instruction(
             if (g_handler) {
                 handler = g_handler;
             }
+            else if ((prefix_len + 3) <= fetched && is_sse_0f3a_ext_opcode(buf[prefix_len + 2])) {
+                handler = execute_sse_0f3a_ext;
+            }
             else if (g_ud) {
                 dec->flags |= DECODED_FLAG_UD;
                 return;
@@ -900,6 +998,14 @@ inline void cpu_decode_instruction(
             }
             // 0x0F 0x1E NOP-like form, no handler dispatched in legacy path.
             handler = NULL;
+        }
+        else if (raw_opc == 0xF1 || raw_opc == 0xCE || raw_opc == 0xD6 ||
+                 raw_opc == 0x27 || raw_opc == 0x2F || raw_opc == 0x37 || raw_opc == 0x3F ||
+                 raw_opc == 0xD4 || raw_opc == 0xD5 ||
+                 (raw_opc == 0x9B && !((prefix_len + 1) < fetched &&
+                  (buf[prefix_len + 1] == 0xD9 || buf[prefix_len + 1] == 0xDB ||
+                   buf[prefix_len + 1] == 0xDD || buf[prefix_len + 1] == 0xDF)))) {
+            handler = execute_misc_legacy;
         }
         else if (raw_opc == 0x99) {
             handler = execute_cdq;
@@ -976,20 +1082,8 @@ inline void cpu_decode_instruction(
         else if (raw_opc == 0x9E || raw_opc == 0x9F) {
             handler = execute_lahf;
         }
-        else if (raw_opc >= 0x50 && raw_opc <= 0x57) {
-            handler = execute_push;
-        }
-        else if (raw_opc >= 0x58 && raw_opc <= 0x5F) {
-            handler = execute_pop;
-        }
-        else if (raw_opc >= 0x00 && raw_opc <= 0x05) {
-            handler = execute_add;
-        }
-        else if (raw_opc >= 0x08 && raw_opc <= 0x0D) {
-            handler = execute_or;
-        }
-        else if (raw_opc >= 0x10 && raw_opc <= 0x15) {
-            handler = execute_adc;
+        else if (DecodedExecuteFn direct_fn = cpu_opcode_1byte_direct_handler(raw_opc)) {
+            handler = direct_fn;
         }
         else if (raw_opc == 0x06 || raw_opc == 0x0E || raw_opc == 0x16 || raw_opc == 0x1E) {
             handler = execute_push;
@@ -997,68 +1091,16 @@ inline void cpu_decode_instruction(
         else if (raw_opc == 0x07 || raw_opc == 0x17 || raw_opc == 0x1F) {
             handler = execute_pop;
         }
-        else if (raw_opc >= 0x20 && raw_opc <= 0x25) {
-            handler = execute_and;
-        }
-        else if (raw_opc >= 0x18 && raw_opc <= 0x1D) {
-            handler = execute_sbb;
-        }
-        else if (raw_opc >= 0x28 && raw_opc <= 0x2D) {
-            handler = execute_sub;
-        }
-        else if (raw_opc >= 0x30 && raw_opc <= 0x35) {
-            handler = execute_xor;
-        }
-        else if (raw_opc >= 0x38 && raw_opc <= 0x3D) {
-            handler = execute_cmp;
-        }
-        else if (raw_opc >= 0x70 && raw_opc <= 0x7F) {
-            handler = execute_jcc;
-        }
-        else if ((raw_opc == 0x80 || raw_opc == 0x81 || raw_opc == 0x83) && group_reg != 0xFF) {
-            switch (group_reg) {
-            case 0: handler = execute_add; break;
-            case 1: handler = execute_or; break;
-            case 2: handler = execute_adc; break;
-            case 3: handler = execute_sbb; break;
-            case 4: handler = execute_and; break;
-            case 5: handler = execute_sub; break;
-            case 6: handler = execute_xor; break;
-            case 7: handler = execute_cmp; break;
-            default: dec->flags |= DECODED_FLAG_UD; return;
-            }
+        else if ((raw_opc == 0x80 || raw_opc == 0x81 || raw_opc == 0x82 || raw_opc == 0x83) && group_reg != 0xFF) {
+            handler = cpu_opcode_group1_handler(group_reg);
+            if (!handler) { dec->flags |= DECODED_FLAG_UD; return; }
         }
         else if ((raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
-            raw_opc == 0xC0 || raw_opc == 0xC1) && group2_reg == 1) {
-            handler = execute_ror;
+            raw_opc == 0xC0 || raw_opc == 0xC1) && group2_reg != 0xFF) {
+            handler = cpu_opcode_group2_handler(group2_reg);
+            if (!handler) { dec->flags |= DECODED_FLAG_UD; return; }
         }
-        else if ((raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
-            raw_opc == 0xC0 || raw_opc == 0xC1) && group2_reg == 2) {
-            handler = execute_rcl;
-        }
-        else if ((raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
-            raw_opc == 0xC0 || raw_opc == 0xC1) && group2_reg == 3) {
-            handler = execute_rcr;
-        }
-        else if ((raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
-            raw_opc == 0xC0 || raw_opc == 0xC1) && group2_reg == 0) {
-            handler = execute_rol;
-        }
-        else if ((raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
-            raw_opc == 0xC0 || raw_opc == 0xC1) && group2_reg == 4) {
-            handler = execute_shl;
-        }
-        else if ((raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
-            raw_opc == 0xC0 || raw_opc == 0xC1) && group2_reg == 5) {
-            handler = execute_shr;
-        }
-        else if ((raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
-            raw_opc == 0xC0 || raw_opc == 0xC1) && group2_reg == 7) {
-            handler = execute_sar;
-        }
-        else if (raw_opc == 0xA8 || raw_opc == 0xA9 ||
-            raw_opc == 0x84 || raw_opc == 0x85 ||
-            ((raw_opc == 0xF6 || raw_opc == 0xF7) && group3_reg == 0)) {
+        else if ((raw_opc == 0xF6 || raw_opc == 0xF7) && (group3_reg == 0 || group3_reg == 1)) {
             handler = execute_test;
         }
         else if ((raw_opc == 0xF6 || raw_opc == 0xF7) && group3_reg == 2) {

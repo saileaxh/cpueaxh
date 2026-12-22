@@ -336,6 +336,319 @@ bool run_simd_vex_vs_sse_upper_ymm_boundaries(TestContext& tctx, DifferentialOra
     return true;
 }
 
+// ============================================================================
+// 5. Real-Silicon Differential Matrix for BMI1, BMI2, LZCNT/TZCNT, ADX & FMA3
+// ============================================================================
+bool run_bmi_adx_fma3_silicon_differential(TestContext& tctx, DifferentialOracle& oracle) {
+    int leaf1[4] = {};
+    int leaf7[4] = {};
+    int ext1[4]  = {};
+    __cpuid(leaf1, 1);
+    __cpuidex(leaf7, 7, 0);
+    __cpuid(ext1, 0x80000001);
+
+    const bool has_fma3  = (leaf1[2] & (1 << 12)) != 0;
+    const bool has_bmi1  = (leaf7[1] & (1 << 3))  != 0;
+    const bool has_bmi2  = (leaf7[1] & (1 << 8))  != 0;
+    const bool has_adx   = (leaf7[1] & (1 << 19)) != 0;
+    const bool has_lzcnt = (ext1[2]  & (1 << 5))  != 0;
+
+    struct ScalarCase {
+        const char* name;
+        std::vector<std::uint8_t> code;
+        std::uint64_t flag_check_mask;
+        bool enabled;
+    };
+
+    // Flag masks to CHECK: BMI1 defines SF/ZF/CF/OF (AF/PF undefined);
+    // BEXTR defines ZF/CF/OF (SF/AF/PF undefined); LZCNT/TZCNT define CF/ZF;
+    // BMI2 (except BZHI) and ADX preserve all other arithmetic flags.
+    constexpr std::uint64_t kChkBmi1   = kFlagSF | kFlagZF | kFlagCF | kFlagOF;
+    constexpr std::uint64_t kChkBextr  = kFlagZF | kFlagCF | kFlagOF;
+    constexpr std::uint64_t kChkCnt    = kFlagZF | kFlagCF;
+    constexpr std::uint64_t kFlagsArith = kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF | kFlagOF;
+
+    const ScalarCase scalar_cases[] = {
+        // BMI1 (64-bit & 32-bit)
+        { "andn_r64",   { 0xC4, 0xE2, 0xE8, 0xF2, 0xC1 }, kChkBmi1,    has_bmi1 }, // andn rax, rdx, rcx
+        { "andn_r32",   { 0xC4, 0xE2, 0x68, 0xF2, 0xC1 }, kChkBmi1,    has_bmi1 }, // andn eax, edx, ecx
+        { "bextr_r64",  { 0xC4, 0xE2, 0xE8, 0xF7, 0xC1 }, kChkBextr,   has_bmi1 }, // bextr rax, rcx, rdx
+        { "bextr_r32",  { 0xC4, 0xE2, 0x68, 0xF7, 0xC1 }, kChkBextr,   has_bmi1 }, // bextr eax, ecx, edx
+        { "blsi_r64",   { 0xC4, 0xE2, 0xF8, 0xF3, 0xD9 }, kChkBmi1,    has_bmi1 }, // blsi rax, rcx
+        { "blsmsk_r64", { 0xC4, 0xE2, 0xF8, 0xF3, 0xD1 }, kChkBmi1,    has_bmi1 }, // blsmsk rax, rcx
+        { "blsr_r64",   { 0xC4, 0xE2, 0xF8, 0xF3, 0xC9 }, kChkBmi1,    has_bmi1 }, // blsr rax, rcx
+        { "tzcnt_r64",  { 0xF3, 0x48, 0x0F, 0xBC, 0xC1 }, kChkCnt,     has_bmi1 }, // tzcnt rax, rcx
+        { "tzcnt_r32",  { 0xF3, 0x0F, 0xBC, 0xC1 },       kChkCnt,     has_bmi1 }, // tzcnt eax, ecx
+        { "lzcnt_r64",  { 0xF3, 0x48, 0x0F, 0xBD, 0xC1 }, kChkCnt,     has_lzcnt },// lzcnt rax, rcx
+        { "lzcnt_r32",  { 0xF3, 0x0F, 0xBD, 0xC1 },       kChkCnt,     has_lzcnt },// lzcnt eax, ecx
+        // BMI2 (64-bit & 32-bit)
+        { "bzhi_r64",   { 0xC4, 0xE2, 0xE8, 0xF5, 0xC1 }, kChkBmi1,    has_bmi2 }, // bzhi rax, rcx, rdx
+        { "mulx_r64",   { 0xC4, 0xE2, 0xEB, 0xF6, 0xC1 }, kFlagsArith, has_bmi2 }, // mulx rax, rdx, rcx
+        { "mulx_r32",   { 0xC4, 0xE2, 0x6B, 0xF6, 0xC1 }, kFlagsArith, has_bmi2 }, // mulx eax, edx, ecx
+        { "pdep_r64",   { 0xC4, 0xE2, 0xEB, 0xF5, 0xC1 }, kFlagsArith, has_bmi2 }, // pdep rax, rdx, rcx
+        { "pext_r64",   { 0xC4, 0xE2, 0xEA, 0xF5, 0xC1 }, kFlagsArith, has_bmi2 }, // pext rax, rdx, rcx
+        { "rorx_r64",   { 0xC4, 0xE3, 0xFB, 0xF0, 0xC1, 0x17 }, kFlagsArith, has_bmi2 }, // rorx rax, rcx, 23
+        { "shlx_r64",   { 0xC4, 0xE2, 0xE9, 0xF7, 0xC1 }, kFlagsArith, has_bmi2 }, // shlx rax, rcx, rdx
+        { "shrx_r64",   { 0xC4, 0xE2, 0xEB, 0xF7, 0xC1 }, kFlagsArith, has_bmi2 }, // shrx rax, rcx, rdx
+        { "sarx_r64",   { 0xC4, 0xE2, 0xEA, 0xF7, 0xC1 }, kFlagsArith, has_bmi2 }, // sarx rax, rcx, rdx
+        // ADX (64-bit & 32-bit)
+        { "adcx_r64",   { 0x66, 0x48, 0x0F, 0x38, 0xF6, 0xC1 }, kFlagsArith, has_adx },  // adcx rax, rcx
+        { "adox_r64",   { 0xF3, 0x48, 0x0F, 0x38, 0xF6, 0xC1 }, kFlagsArith, has_adx },  // adox rax, rcx
+        { "adcx_r32",   { 0x66, 0x0F, 0x38, 0xF6, 0xC1 },       kFlagsArith, has_adx },  // adcx eax, ecx
+        { "adox_r32",   { 0xF3, 0x0F, 0x38, 0xF6, 0xC1 },       kFlagsArith, has_adx },  // adox eax, ecx
+    };
+
+    const std::uint64_t vals[] = {
+        0ULL, 1ULL, 0x7FFFFFFFULL, 0x80000000ULL, 0xFFFFFFFFULL,
+        0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL, 0x0123456789ABCDEFULL,
+        0x5555555555555555ULL, 0x0000000000001008ULL,
+    };
+
+    for (const auto& sc : scalar_cases) {
+        if (!sc.enabled || !tctx.should_run_case(sc.name)) continue;
+        std::vector<std::uint8_t> code_ret = sc.code;
+        code_ret.push_back(0xC3);
+        for (std::uint64_t a : vals) {
+            for (std::uint64_t b : vals) {
+                for (std::uint64_t fl : { kFlagsAllClear, kFlagsAllSet }) {
+                    cpueaxh_x86_context c = oracle.make_clean_context(fl);
+                    c.regs[0] = a; // RAX
+                    c.regs[1] = b; // RCX
+                    c.regs[2] = a ^ 0x0000000000000804ULL; // RDX
+                    std::string err;
+                    if (!oracle.verify_snippet(code_ret, c, sc.flag_check_mask, 0, nullptr, 0, false, err)) {
+                        if (!tctx.record_fail(sc.name, err)) return false;
+                    }
+                    else {
+                        tctx.record_pass();
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_fma3) {
+        struct FmaCase {
+            const char* name;
+            std::vector<std::uint8_t> code;
+            bool is_f64;
+        };
+        const FmaCase fma_cases[] = {
+            { "vfmadd213ps_ymm",  { 0xC4, 0xE2, 0x75, 0xA8, 0xC2 }, false }, // vfmadd213ps ymm0, ymm1, ymm2
+            { "vfmadd213pd_ymm",  { 0xC4, 0xE2, 0xF5, 0xA8, 0xC2 }, true  }, // vfmadd213pd ymm0, ymm1, ymm2
+            { "vfmsub213ps_xmm",  { 0xC4, 0xE2, 0x71, 0xAA, 0xC2 }, false }, // vfmsub213ps xmm0, xmm1, xmm2
+            { "vfnmadd231pd_ymm", { 0xC4, 0xE2, 0xF5, 0xBC, 0xC2 }, true  }, // vfnmadd231pd ymm0, ymm1, ymm2
+            { "vfmadd213ss",      { 0xC4, 0xE2, 0x71, 0xA9, 0xC2 }, false }, // vfmadd213ss xmm0, xmm1, xmm2
+            { "vfmadd213sd",      { 0xC4, 0xE2, 0xF1, 0xA9, 0xC2 }, true  }, // vfmadd213sd xmm0, xmm1, xmm2
+        };
+        const float f32_vals[] = { 0.0f, 1.5f, -2.25f, 1024.5f, -0.125f, 3.1415927f };
+        const double f64_vals[] = { 0.0, 1.5, -2.25, 1024.5, -0.125, 3.141592653589793 };
+        for (const auto& fc : fma_cases) {
+            if (!tctx.should_run_case(fc.name)) continue;
+            std::vector<std::uint8_t> code_ret = fc.code;
+            code_ret.push_back(0xC3);
+            for (std::size_t i = 0; i < 6; ++i) {
+                for (std::size_t j = 0; j < 6; ++j) {
+                    cpueaxh_x86_context c = oracle.make_clean_context(kFlagsAllClear);
+                    if (fc.is_f64) {
+                        double a0 = f64_vals[i], a1 = f64_vals[(i + 1) % 6];
+                        double b0 = f64_vals[j], b1 = f64_vals[(j + 2) % 6];
+                        double c0 = f64_vals[(i + j) % 6], c1 = f64_vals[(i + j + 3) % 6];
+                        std::memcpy(&c.xmm[0].low, &a0, 8); std::memcpy(&c.xmm[0].high, &a1, 8);
+                        std::memcpy(&c.ymm_upper[0].low, &a1, 8); std::memcpy(&c.ymm_upper[0].high, &a0, 8);
+                        std::memcpy(&c.xmm[1].low, &b0, 8); std::memcpy(&c.xmm[1].high, &b1, 8);
+                        std::memcpy(&c.ymm_upper[1].low, &b1, 8); std::memcpy(&c.ymm_upper[1].high, &b0, 8);
+                        std::memcpy(&c.xmm[2].low, &c0, 8); std::memcpy(&c.xmm[2].high, &c1, 8);
+                        std::memcpy(&c.ymm_upper[2].low, &c1, 8); std::memcpy(&c.ymm_upper[2].high, &c0, 8);
+                    }
+                    else {
+                        float v0[4] = { f32_vals[i], f32_vals[(i+1)%6], f32_vals[(i+2)%6], f32_vals[(i+3)%6] };
+                        float v1[4] = { f32_vals[j], f32_vals[(j+1)%6], f32_vals[(j+2)%6], f32_vals[(j+3)%6] };
+                        float v2[4] = { f32_vals[(i+j)%6], f32_vals[(i+j+1)%6], f32_vals[(i+j+2)%6], f32_vals[(i+j+3)%6] };
+                        std::memcpy(&c.xmm[0], v0, 16); std::memcpy(&c.ymm_upper[0], v0, 16);
+                        std::memcpy(&c.xmm[1], v1, 16); std::memcpy(&c.ymm_upper[1], v1, 16);
+                        std::memcpy(&c.xmm[2], v2, 16); std::memcpy(&c.ymm_upper[2], v2, 16);
+                    }
+                    std::string err;
+                    if (!oracle.verify_snippet(code_ret, c, 0, 0, nullptr, 0, false, err)) {
+                        if (!tctx.record_fail(fc.name, err)) return false;
+                    }
+                    else {
+                        tctx.record_pass();
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 6. Real-Silicon Differential Matrix for SSSE3, SSE4.1/4.2, PCLMUL, CRC32,
+//    AVX2 (Var-Shift / Broadcast / Permute / Blend), and x87 FPU Stack
+// ============================================================================
+bool run_sse_ext_avx2_x87_silicon_differential(TestContext& tctx, DifferentialOracle& oracle) {
+    int leaf1[4] = {};
+    int leaf7[4] = {};
+    __cpuid(leaf1, 1);
+    __cpuidex(leaf7, 7, 0);
+
+    const bool has_ssse3  = (leaf1[2] & (1 << 9))  != 0;
+    const bool has_sse41  = (leaf1[2] & (1 << 19)) != 0;
+    const bool has_sse42  = (leaf1[2] & (1 << 20)) != 0;
+    const bool has_pclmul = (leaf1[2] & (1 << 1))  != 0;
+    const bool has_movbe  = (leaf1[2] & (1 << 22)) != 0;
+    const bool has_avx2   = (leaf7[1] & (1 << 5))  != 0;
+
+    struct VecCase {
+        const char* name;
+        std::vector<std::uint8_t> code;
+        std::uint64_t flag_mask;
+        bool enabled;
+    };
+
+    const VecCase vec_cases[] = {
+        // SSSE3
+        { "phaddw_xmm",    { 0x66, 0x0F, 0x38, 0x01, 0xC1 }, 0ULL, has_ssse3 },
+        { "phsubd_xmm",    { 0x66, 0x0F, 0x38, 0x06, 0xC1 }, 0ULL, has_ssse3 },
+        { "pmaddubsw_xmm", { 0x66, 0x0F, 0x38, 0x04, 0xC1 }, 0ULL, has_ssse3 },
+        { "psignd_xmm",    { 0x66, 0x0F, 0x38, 0x0A, 0xC1 }, 0ULL, has_ssse3 },
+        { "pabsd_xmm",     { 0x66, 0x0F, 0x38, 0x1E, 0xC1 }, 0ULL, has_ssse3 },
+        // SSE4.1 / SSE4.2
+        { "ptest_xmm",     { 0x66, 0x0F, 0x38, 0x17, 0xC1 }, kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF | kFlagOF, has_sse41 },
+        { "pmovsxbd_xmm",  { 0x66, 0x0F, 0x38, 0x21, 0xC1 }, 0ULL, has_sse41 },
+        { "pmovzxwd_xmm",  { 0x66, 0x0F, 0x38, 0x33, 0xC1 }, 0ULL, has_sse41 },
+        { "pmulld_xmm",    { 0x66, 0x0F, 0x38, 0x40, 0xC1 }, 0ULL, has_sse41 },
+        { "pminsd_xmm",    { 0x66, 0x0F, 0x38, 0x39, 0xC1 }, 0ULL, has_sse41 },
+        { "pmaxud_xmm",    { 0x66, 0x0F, 0x38, 0x3F, 0xC1 }, 0ULL, has_sse41 },
+        { "pcmpeqq_xmm",   { 0x66, 0x0F, 0x38, 0x29, 0xC1 }, 0ULL, has_sse41 },
+        { "pcmpgtq_xmm",   { 0x66, 0x0F, 0x38, 0x37, 0xC1 }, 0ULL, has_sse42 },
+        { "blendps_xmm",   { 0x66, 0x0F, 0x3A, 0x0C, 0xC1, 0x05 }, 0ULL, has_sse41 },
+        { "pclmulqdq_xmm", { 0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x11 }, 0ULL, has_pclmul },
+        // AVX2 (256-bit)
+        { "vpsllvd_ymm",     { 0xC4, 0xE2, 0x75, 0x47, 0xC2 }, 0ULL, has_avx2 },
+        { "vpsrlvq_ymm",     { 0xC4, 0xE2, 0xF5, 0x45, 0xC2 }, 0ULL, has_avx2 },
+        { "vpsravd_ymm",     { 0xC4, 0xE2, 0x75, 0x46, 0xC2 }, 0ULL, has_avx2 },
+        { "vpbroadcastd_ymm",{ 0xC4, 0xE2, 0x7D, 0x58, 0xC1 }, 0ULL, has_avx2 },
+        { "vpermd_ymm",      { 0xC4, 0xE2, 0x75, 0x36, 0xC2 }, 0ULL, has_avx2 },
+        { "vpermq_ymm",      { 0xC4, 0xE3, 0xFD, 0x00, 0xC1, 0x1B }, 0ULL, has_avx2 },
+        { "vpblendd_ymm",    { 0xC4, 0xE3, 0x75, 0x02, 0xC2, 0xAA }, 0ULL, has_avx2 },
+        { "vinserti128_ymm", { 0xC4, 0xE3, 0x75, 0x38, 0xC2, 0x01 }, 0ULL, has_avx2 },
+        { "vextracti128_xmm",{ 0xC4, 0xE3, 0x7D, 0x39, 0xC8, 0x01 }, 0ULL, has_avx2 },
+        { "vperm2i128_ymm",  { 0xC4, 0xE3, 0x75, 0x46, 0xC2, 0x21 }, 0ULL, has_avx2 },
+        { "mpsadbw_xmm",     { 0x66, 0x0F, 0x3A, 0x42, 0xC1, 0x01 }, 0ULL, has_sse41 },
+    };
+
+    const std::uint64_t pat[] = {
+        0ULL, 0xFFFFFFFFFFFFFFFFULL, 0x800000007FFFFFFFULL,
+        0x0102030405060708ULL, 0xFFFE800100000005ULL, 0x123456789ABCDEF0ULL,
+    };
+
+    for (const auto& vc : vec_cases) {
+        if (!vc.enabled || !tctx.should_run_case(vc.name)) continue;
+        std::vector<std::uint8_t> code_ret = vc.code;
+        code_ret.push_back(0xC3);
+        for (std::size_t i = 0; i < 6; ++i) {
+            for (std::size_t j = 0; j < 6; ++j) {
+                cpueaxh_x86_context c = oracle.make_clean_context(kFlagsAllClear);
+                c.xmm[0].low = pat[i];       c.xmm[0].high = pat[(i + 1) % 6];
+                c.ymm_upper[0].low = pat[(i + 2) % 6]; c.ymm_upper[0].high = pat[(i + 3) % 6];
+                c.xmm[1].low = pat[j];       c.xmm[1].high = pat[(j + 1) % 6];
+                c.ymm_upper[1].low = pat[(j + 2) % 6]; c.ymm_upper[1].high = pat[(j + 3) % 6];
+                c.xmm[2].low = pat[(i + j) % 6]; c.xmm[2].high = pat[(i + j + 2) % 6];
+                c.ymm_upper[2].low = pat[(i + j + 4) % 6]; c.ymm_upper[2].high = pat[(i + j + 5) % 6];
+                std::string err;
+                if (!oracle.verify_snippet(code_ret, c, vc.flag_mask, 0, nullptr, 0, false, err)) {
+                    if (!tctx.record_fail(vc.name, err)) return false;
+                }
+                else {
+                    tctx.record_pass();
+                }
+            }
+        }
+    }
+
+    // CRC32 (r64, r64 / r32, r8)
+    if (has_sse42 && tctx.should_run_case("crc32_r64_and_r8")) {
+        const std::vector<std::uint8_t> code_crc64 = { 0xF2, 0x48, 0x0F, 0x38, 0xF1, 0xC1, 0xC3 }; // crc32 rax, rcx
+        const std::vector<std::uint8_t> code_crc8  = { 0xF2, 0x0F, 0x38, 0xF0, 0xC1, 0xC3 };       // crc32 eax, cl
+        for (std::uint64_t a : pat) {
+            for (std::uint64_t b : pat) {
+                cpueaxh_x86_context c = oracle.make_clean_context(kFlagsAllClear);
+                c.regs[0] = a; c.regs[1] = b;
+                std::string err;
+                if (!oracle.verify_snippet(code_crc64, c, 0, 0, nullptr, 0, false, err)) {
+                    if (!tctx.record_fail("crc32_r64", err)) return false;
+                } else tctx.record_pass();
+                if (!oracle.verify_snippet(code_crc8, c, 0, 0, nullptr, 0, false, err)) {
+                    if (!tctx.record_fail("crc32_r8", err)) return false;
+                } else tctx.record_pass();
+            }
+        }
+    }
+
+    // MOVBE load & store (64-bit)
+    if (has_movbe && tctx.should_run_case("movbe_load_store_64")) {
+        // movbe rax, [rdx]; movbe [rdx+8], rax; ret
+        const std::vector<std::uint8_t> code_mb = {
+            0x48, 0x0F, 0x38, 0xF0, 0x02,
+            0x48, 0x0F, 0x38, 0xF1, 0x42, 0x08,
+            0xC3
+        };
+        const std::uint8_t init_mem[16] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0,0,0,0,0,0,0,0 };
+        cpueaxh_x86_context c = oracle.make_clean_context(kFlagsAllClear);
+        c.regs[2] = 0; // offset 0 in data buffer
+        std::string err;
+        if (!oracle.verify_snippet(code_mb, c, 0, (1u << 2), init_mem, sizeof(init_mem), false, err)) {
+            if (!tctx.record_fail("movbe_load_store_64", err)) return false;
+        } else tctx.record_pass();
+    }
+
+    // x87 FPU arithmetic + FSQRT pipeline vs real silicon:
+    // fild qword ptr [rdx]; fld1; faddp; fsqrt; fild [rdx+8]; fmulp; fchs; fistp [rdx+16]; ret
+    if (tctx.should_run_case("x87_arith_stack_silicon")) {
+        const std::vector<std::uint8_t> code_x87 = {
+            0xDF, 0x2A,             // fild qword ptr [rdx] (48)
+            0xD9, 0xE8,             // fld1
+            0xDE, 0xC1,             // faddp st(1), st(0) -> 49.0
+            0xD9, 0xFA,             // fsqrt -> 7.0
+            0xDF, 0x6A, 0x08,       // fild qword ptr [rdx+8] (-7)
+            0xDE, 0xC9,             // fmulp st(1), st(0) -> -49.0
+            0xD9, 0xE0,             // fchs -> 49.0
+            0xDF, 0x7A, 0x10,       // fistp qword ptr [rdx+16]
+            0xC3
+        };
+        std::int64_t vals_mem[3] = { 48, -7, 0 };
+        cpueaxh_x86_context c = oracle.make_clean_context(kFlagsAllClear);
+        c.regs[2] = 0;
+        std::string err;
+        if (!oracle.verify_snippet(code_x87, c, 0, (1u << 2), reinterpret_cast<const std::uint8_t*>(vals_mem), sizeof(vals_mem), false, err)) {
+            if (!tctx.record_fail("x87_arith_stack_silicon", err)) return false;
+        } else tctx.record_pass();
+    }
+
+    // AVX2 VPGATHERDD real-silicon differential test
+    if (has_avx2 && tctx.should_run_case("vpgatherdd_ymm_silicon")) {
+        // vpgatherdd ymm0, dword ptr [rdx + ymm2*4], ymm1; ret
+        const std::vector<std::uint8_t> code_gather = { 0xC4, 0xE2, 0x75, 0x90, 0x04, 0x92, 0xC3 };
+        std::uint32_t table[16] = {};
+        for (std::uint32_t i = 0; i < 16; ++i) table[i] = 0x10000000u + i * 0x1111u;
+        cpueaxh_x86_context c = oracle.make_clean_context(kFlagsAllClear);
+        c.regs[2] = 0; // rdx = base of data
+        const std::uint32_t mask[8] = { 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u };
+        const std::uint32_t idxs[8] = { 3, 99, 7, 0, 99, 15, 2, 99 };
+        std::memcpy(&c.xmm[1], &mask[0], 16); std::memcpy(&c.ymm_upper[1], &mask[4], 16);
+        std::memcpy(&c.xmm[2], &idxs[0], 16); std::memcpy(&c.ymm_upper[2], &idxs[4], 16);
+        std::string err;
+        if (!oracle.verify_snippet(code_gather, c, 0, (1u << 2), reinterpret_cast<const std::uint8_t*>(table), sizeof(table), false, err)) {
+            if (!tctx.record_fail("vpgatherdd_ymm_silicon", err)) return false;
+        } else tctx.record_pass();
+    }
+
+    return true;
+}
+
 } // namespace
 
 bool run_suite_isa_boundaries(TestContext& ctx) {
@@ -355,6 +668,10 @@ bool run_suite_isa_boundaries(TestContext& ctx) {
     ok = run_shift_rotate_boundaries(ctx, oracle) && ok;
     if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
     ok = run_simd_vex_vs_sse_upper_ymm_boundaries(ctx, oracle) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = run_bmi_adx_fma3_silicon_differential(ctx, oracle) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = run_sse_ext_avx2_x87_silicon_differential(ctx, oracle) && ok;
 
     ctx.end_suite();
     return ok;

@@ -3866,6 +3866,15 @@ static XMMRegister apply_avx_sqrt_sd128(XMMRegister src1, uint64_t rhs_bits) {
 }
 
 void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    if (try_execute_vex_bmi(ctx, code, code_size)) {
+        return;
+    }
+    if (try_execute_vex_fma3(ctx, code, code_size)) {
+        return;
+    }
+    if (try_execute_vex_avx2_and_kops(ctx, code, code_size)) {
+        return;
+    }
     AVXVexPrefix prefix = decode_avx_vex_prefix(ctx, code, code_size);
     uint8_t opcode = prefix.opcode;
     uint8_t mandatory_prefix = avx_vex_mandatory_prefix(&prefix);

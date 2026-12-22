@@ -614,6 +614,42 @@ bool test_escape_architecture_torture(TestContext& tctx) {
                         "h1=" + std::to_string(st.h1_hits) + " h2=" + std::to_string(st.h2_hits))) return false;
     }
 
+    // (f) Extended system/VM Escape IDs: VMCALL, UD2, SWAPGS, CLI, INVLPG
+    if (tctx.should_run_case("escape_extended_system_vm_ids")) {
+        struct ExtEscState {
+            std::uint32_t seen_mask = 0;
+            int hits = 0;
+        } st;
+        auto cb = +[](cpueaxh_engine*, const cpueaxh_escape_info* info, void* ud) -> cpueaxh_escape_action {
+            auto* s = static_cast<ExtEscState*>(ud);
+            s->hits++;
+            if (info->instruction_id == CPUEAXH_ESCAPE_INSN_VMCALL) s->seen_mask |= 1u;
+            if (info->instruction_id == CPUEAXH_ESCAPE_INSN_UD2)    s->seen_mask |= 2u;
+            if (info->instruction_id == CPUEAXH_ESCAPE_INSN_SWAPGS) s->seen_mask |= 4u;
+            if (info->instruction_id == CPUEAXH_ESCAPE_INSN_CLI)    s->seen_mask |= 8u;
+            if (info->instruction_id == CPUEAXH_ESCAPE_INSN_INVLPG) s->seen_mask |= 16u;
+            return CPUEAXH_ESCAPE_ACTION_HANDLED;
+        };
+        cpueaxh_engine* eng = nullptr;
+        cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng);
+        cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+        cpueaxh_mem_map(eng, 0x100000, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+        // vmcall (0F 01 C1), ud2 (0F 0B), swapgs (0F 01 F8), cli (FA), invlpg [rax] (0F 01 38)
+        const std::uint8_t code[] = { 0x0F, 0x01, 0xC1, 0x0F, 0x0B, 0x0F, 0x01, 0xF8, 0xFA, 0x0F, 0x01, 0x38 };
+        cpueaxh_mem_write(eng, 0x100000, code, sizeof(code));
+        cpueaxh_escape_handle h = 0;
+        cpueaxh_escape_add(eng, &h, CPUEAXH_ESCAPE_INSN_ANY, cb, &st, 0, 0);
+        cpueaxh_err err = cpueaxh_emu_start(eng, 0x100000, 0x100000 + sizeof(code), 0, 0);
+        std::uint64_t rip = 0;
+        cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RIP, &rip);
+        cpueaxh_close(eng);
+
+        bool ok = (err == CPUEAXH_ERR_OK && st.hits == 5 && st.seen_mask == 31u && rip == 0x100000 + sizeof(code));
+        if (!tctx.check(ok, "escape_extended_system_vm_ids",
+                        "err=" + std::to_string(err) + " hits=" + std::to_string(st.hits) +
+                        " mask=" + std::to_string(st.seen_mask))) return false;
+    }
+
     return true;
 }
 

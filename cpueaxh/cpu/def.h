@@ -200,6 +200,7 @@ struct CPU_CONTEXT {
 
     uint64_t opmask[8];
     uint64_t mm[8];
+    double x87_st[8];
     XMMRegister xmm[16];
     XMMRegister ymm_upper[16];
     ZMMUpperRegister zmm_upper[16];

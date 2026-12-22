@@ -108,9 +108,10 @@ escape 的用途，是把模拟器中的特定指令转交给主机侧执行或�
 当前示例项目同时展示了这两种方式：`syscall`、`cpuid`、`xgetbv` 使用原生 `asm` 桥；`rdtsc`、`rdtscp`、`rdrand` 等则直接在 `C/C++` 中模拟。
 
 当前 escape 机制可分发的指令类别包括：
-- `syscall`, `sysenter`
-- `int`, `int3`, `hlt`
-- `cpuid`, `xgetbv`, `xsetbv`, `rdtsc`, `rdtscp`, `rdrand`, `rdseed`
+- `syscall`, `sysret`, `sysenter`, `sysexit`, `iret`
+- `int`, `int1` (`icebp`), `int3`, `hlt`, `ud2`
+- `vmcall`, `vmmcall`, `swapgs`, `invd`, `wbinvd`, `invlpg`, `cli`, `sti`, `monitor`, `mwait`
+- `cpuid`, `xgetbv`, `xsetbv`, `rdtsc`, `rdtscp`, `rdpmc`, `rdrand`, `rdseed`
 - `rdsspd`, `rdsspq`
 - `rdmsr`, `wrmsr`, `readcrx`, `writecrx`, `readdrx`, `writedrx`
 - 端口 I/O 指令 `in`、`out`、`ins`、`outs`
