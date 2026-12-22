@@ -627,7 +627,9 @@ static cpueaxh_err cpueaxh_apply_memory_mode(cpueaxh_engine* engine, uint32_t me
         return CPUEAXH_ERR_ARG;
     }
 
-    if (memory_mode != CPUEAXH_MEMORY_MODE_GUEST && memory_mode != CPUEAXH_MEMORY_MODE_HOST) {
+    if (memory_mode != CPUEAXH_MEMORY_MODE_GUEST &&
+        memory_mode != CPUEAXH_MEMORY_MODE_HOST &&
+        memory_mode != CPUEAXH_MEMORY_MODE_PAGING) {
         return CPUEAXH_ERR_MODE;
     }
 
@@ -636,6 +638,10 @@ static cpueaxh_err cpueaxh_apply_memory_mode(cpueaxh_engine* engine, uint32_t me
         &engine->memory_manager,
         MM_PROT_READ | MM_PROT_WRITE | MM_PROT_EXEC,
         memory_mode == CPUEAXH_MEMORY_MODE_HOST);
+    const bool enable_paging = (memory_mode == CPUEAXH_MEMORY_MODE_PAGING);
+    const bool nxe = (engine->context.msr_efer & (1ULL << 11)) != 0;
+    const bool wp  = (engine->context.control_regs[REG_CR0] & (1ULL << 16)) != 0;
+    mm_set_paging_state(&engine->memory_manager, enable_paging, engine->context.control_regs[REG_CR3], nxe, wp);
     return CPUEAXH_ERR_OK;
 }
 
@@ -853,6 +859,12 @@ static cpueaxh_err cpueaxh_reg_write_raw(CPU_CONTEXT* context, int regid, const 
     const int control_reg_index = cpueaxh_control_reg_index_from_regid(regid);
     if (control_reg_index >= 0) {
         context->control_regs[control_reg_index] = *reinterpret_cast<const uint64_t*>(value);
+        if (context->mem_mgr && context->mem_mgr->paging_enabled &&
+            (control_reg_index == REG_CR3 || control_reg_index == REG_CR0)) {
+            const bool nxe = (context->msr_efer & (1ULL << 11)) != 0;
+            const bool wp  = (context->control_regs[REG_CR0] & (1ULL << 16)) != 0;
+            mm_set_paging_state(context->mem_mgr, true, context->control_regs[REG_CR3], nxe, wp);
+        }
         return CPUEAXH_ERR_OK;
     }
 
@@ -1159,6 +1171,141 @@ extern "C" cpueaxh_err cpueaxh_mem_stats(const cpueaxh_engine* engine, cpueaxh_m
     out_stats->guest_mapped_regions = engine->memory_manager.region_count;
     out_stats->patch_count = engine->memory_manager.patch_count;
     return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_set_system_mode(cpueaxh_engine* engine, int enabled) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK) {
+        return error;
+    }
+    engine->context.system_mode_enabled = enabled ? 1u : 0u;
+    if (enabled && engine->context.msr_apic_base == 0) {
+        engine->context.msr_apic_base = 0xFEE00900ULL;
+        engine->context.msr_efer |= 0xD01ULL; // SCE | LME | LMA | NXE
+    }
+    return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_irq_inject(cpueaxh_engine* engine, uint8_t vector) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK) {
+        return error;
+    }
+    engine->context.pending_irq_vector = vector;
+    engine->context.pending_irq_valid = 1u;
+    return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_phys_read(cpueaxh_engine* engine, uint64_t phys_address, void* bytes, size_t size) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK || (!bytes && size != 0)) {
+        return error != CPUEAXH_ERR_OK ? error : CPUEAXH_ERR_ARG;
+    }
+    uint8_t* dst = reinterpret_cast<uint8_t*>(bytes);
+    size_t done = 0;
+    while (done < size) {
+        MM_ACCESS_INFO info = {};
+        if (!mm_query_physical(&engine->memory_manager, phys_address + done, &info, false) || !info.mapped || !info.ptr) {
+            return CPUEAXH_ERR_READ_UNMAPPED;
+        }
+        const size_t page_rem = (size_t)(CPUEAXH_PAGE_SIZE - ((phys_address + done) & (CPUEAXH_PAGE_SIZE - 1)));
+        const size_t chunk = (size - done < page_rem) ? (size - done) : page_rem;
+        CPUEAXH_MEMCPY(dst + done, info.ptr, chunk);
+        done += chunk;
+    }
+    return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_phys_write(cpueaxh_engine* engine, uint64_t phys_address, const void* bytes, size_t size) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK || (!bytes && size != 0)) {
+        return error != CPUEAXH_ERR_OK ? error : CPUEAXH_ERR_ARG;
+    }
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(bytes);
+    size_t done = 0;
+    while (done < size) {
+        MM_ACCESS_INFO info = {};
+        if (!mm_query_physical(&engine->memory_manager, phys_address + done, &info, true) || !info.mapped || !info.ptr) {
+            return CPUEAXH_ERR_WRITE_UNMAPPED;
+        }
+        if ((info.perms & MM_PROT_WRITE) == 0) {
+            return CPUEAXH_ERR_WRITE_PROT;
+        }
+        const size_t page_rem = (size_t)(CPUEAXH_PAGE_SIZE - ((phys_address + done) & (CPUEAXH_PAGE_SIZE - 1)));
+        const size_t chunk = (size - done < page_rem) ? (size - done) : page_rem;
+        CPUEAXH_MEMCPY(info.ptr, src + done, chunk);
+        done += chunk;
+    }
+    if (size != 0) {
+        mm_invalidate_cache(&engine->memory_manager);
+    }
+    return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_mem_va_to_pa(cpueaxh_engine* engine, uint64_t va, uint64_t* out_pa) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK || !out_pa) {
+        return error != CPUEAXH_ERR_OK ? error : CPUEAXH_ERR_ARG;
+    }
+    if (!engine->memory_manager.paging_enabled) {
+        *out_pa = va;
+        return CPUEAXH_ERR_OK;
+    }
+    uint64_t pa = 0;
+    uint32_t perms = 0;
+    uint32_t attrs = 0;
+    if (!mm_walk_page_tables(&engine->memory_manager, va, false, &pa, &perms, &attrs)) {
+        return CPUEAXH_ERR_READ_UNMAPPED;
+    }
+    *out_pa = pa;
+    return CPUEAXH_ERR_OK;
+}
+
+extern "C" cpueaxh_err cpueaxh_msr_read(const cpueaxh_engine* engine, uint32_t msr, uint64_t* out_value) {
+    cpueaxh_err error = cpueaxh_validate_engine(const_cast<cpueaxh_engine*>(engine));
+    if (error != CPUEAXH_ERR_OK || !out_value) {
+        return error != CPUEAXH_ERR_OK ? error : CPUEAXH_ERR_ARG;
+    }
+    const CPU_CONTEXT* ctx = &engine->context;
+    switch (msr) {
+    case 0x0000001Bu: *out_value = ctx->msr_apic_base; return CPUEAXH_ERR_OK;
+    case 0xC0000080u: *out_value = ctx->msr_efer; return CPUEAXH_ERR_OK;
+    case 0xC0000081u: *out_value = ctx->msr_star; return CPUEAXH_ERR_OK;
+    case 0xC0000082u: *out_value = ctx->msr_lstar; return CPUEAXH_ERR_OK;
+    case 0xC0000083u: *out_value = ctx->msr_cstar; return CPUEAXH_ERR_OK;
+    case 0xC0000084u: *out_value = ctx->msr_fmask; return CPUEAXH_ERR_OK;
+    case 0xC0000100u: *out_value = ctx->fs.descriptor.base; return CPUEAXH_ERR_OK;
+    case 0xC0000101u: *out_value = ctx->gs.descriptor.base; return CPUEAXH_ERR_OK;
+    case 0xC0000102u: *out_value = ctx->msr_kernel_gs_base; return CPUEAXH_ERR_OK;
+    default: *out_value = 0; return CPUEAXH_ERR_OK;
+    }
+}
+
+extern "C" cpueaxh_err cpueaxh_msr_write(cpueaxh_engine* engine, uint32_t msr, uint64_t value) {
+    cpueaxh_err error = cpueaxh_validate_engine(engine);
+    if (error != CPUEAXH_ERR_OK) {
+        return error;
+    }
+    CPU_CONTEXT* ctx = &engine->context;
+    switch (msr) {
+    case 0x0000001Bu: ctx->msr_apic_base = value; return CPUEAXH_ERR_OK;
+    case 0xC0000080u:
+        ctx->msr_efer = value;
+        if (engine->memory_manager.paging_enabled) {
+            mm_set_paging_state(&engine->memory_manager, true, ctx->control_regs[REG_CR3],
+                                (value & (1ULL << 11)) != 0,
+                                (ctx->control_regs[REG_CR0] & (1ULL << 16)) != 0);
+        }
+        return CPUEAXH_ERR_OK;
+    case 0xC0000081u: ctx->msr_star = value; return CPUEAXH_ERR_OK;
+    case 0xC0000082u: ctx->msr_lstar = value; return CPUEAXH_ERR_OK;
+    case 0xC0000083u: ctx->msr_cstar = value; return CPUEAXH_ERR_OK;
+    case 0xC0000084u: ctx->msr_fmask = value; return CPUEAXH_ERR_OK;
+    case 0xC0000100u: ctx->fs.descriptor.base = value; return CPUEAXH_ERR_OK;
+    case 0xC0000101u: ctx->gs.descriptor.base = value; return CPUEAXH_ERR_OK;
+    case 0xC0000102u: ctx->msr_kernel_gs_base = value; return CPUEAXH_ERR_OK;
+    default: return CPUEAXH_ERR_OK;
+    }
 }
 
 extern "C" void cpueaxh_close(cpueaxh_engine* engine) {
@@ -1489,7 +1636,10 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
             engine->last_error = CPUEAXH_ERR_OK;
             goto cpueaxh_emu_start_finish;
         }
-        if (status != CPU_STEP_OK) {
+        if (status == CPU_STEP_EXCEPTION && cpu_try_deliver_exception_via_idt(&engine->context)) {
+            // Delivered architecturally into Guest IDT handler; continue in loop below.
+        }
+        else if (status != CPU_STEP_OK) {
             error = cpueaxh_translate_step_error(engine, status);
             engine->last_error = error;
             result = error;
@@ -1535,6 +1685,10 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
                 engine->last_error = CPUEAXH_ERR_OK;
                 goto cpueaxh_emu_start_finish;
             }
+            if ((burst_status == CPU_STEP_EXCEPTION || burst_status == CPU_STEP_UD) &&
+                cpu_try_deliver_exception_via_idt(&engine->context)) {
+                continue;
+            }
             if (burst_status != CPU_STEP_OK) {
                 error = cpueaxh_translate_step_error(engine, burst_status);
                 engine->last_error = error;
@@ -1568,6 +1722,9 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
         int resolve_status = CPU_STEP_OK;
         DecodedInst* decoded = cpu_resolve_decoded_at(&engine->context, address, &local_decoded, &resolve_status);
         if (!decoded) {
+            if (resolve_status == CPU_STEP_EXCEPTION && cpu_try_deliver_exception_via_idt(&engine->context)) {
+                continue;
+            }
             error = cpueaxh_translate_step_error(engine, resolve_status);
             engine->last_error = error;
             result = error;
@@ -1596,6 +1753,10 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
         }
 
         int status = cpu_step_resolved_decoded(&engine->context, decoded, address, fetch_notified);
+        if ((status == CPU_STEP_EXCEPTION || status == CPU_STEP_UD) &&
+            cpu_try_deliver_exception_via_idt(&engine->context)) {
+            status = CPU_STEP_OK;
+        }
         if (status == CPU_STEP_OK) {
             executed++;
             if (engine->hook_type_counts[CPUEAXH_HOOK_CODE_POST] != 0) {

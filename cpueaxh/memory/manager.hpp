@@ -72,6 +72,12 @@ struct MEMORY_MANAGER {
     bool host_read_passthrough;
     bool host_write_passthrough;
     bool host_exec_passthrough;
+    // Optional x86-64 4-level hardware paging MMU mode (CPUEAXH_MEMORY_MODE_PAGING).
+    // When false (GUEST/HOST modes), mm_query uses flat addressing with zero overhead.
+    bool paging_enabled;
+    bool paging_nxe;
+    bool paging_wp;
+    uint64_t paging_cr3;
     MM_PAGE_CACHE_ENTRY page_cache[MM_PAGE_CACHE_SIZE];
     // 2048-bit hashed bloom filter recording which pages have had instructions
     // fetched into InstCache/BasicBlockCache since their last invalidation.
@@ -306,6 +312,35 @@ inline void mm_invalidate_cache(MEMORY_MANAGER* mgr) {
     }
     CPUEAXH_MEMSET(mgr->page_cache, 0, sizeof(mgr->page_cache));
     mm_bump_code_version(mgr);
+}
+
+inline void mm_flush_tlb_page(MEMORY_MANAGER* mgr, uint64_t linear_addr) {
+    if (!mgr) {
+        return;
+    }
+    const uint64_t page_base = align_down_page(linear_addr);
+    const size_t slot = (size_t)(((page_base >> 12) ^ ((page_base >> 12) >> 10)) & (MM_PAGE_CACHE_SIZE - 1));
+    if (mgr->page_cache[slot].valid && mgr->page_cache[slot].page_base == page_base) {
+        mgr->page_cache[slot].valid = 0;
+    }
+    mm_bump_page_code_version(mgr, linear_addr);
+}
+
+inline void mm_set_paging_state(MEMORY_MANAGER* mgr, bool enabled, uint64_t cr3, bool nxe, bool wp) {
+    if (!mgr) {
+        return;
+    }
+    const bool changed = (mgr->paging_enabled != enabled) ||
+                         (mgr->paging_cr3 != cr3) ||
+                         (mgr->paging_nxe != nxe) ||
+                         (mgr->paging_wp != wp);
+    mgr->paging_enabled = enabled;
+    mgr->paging_cr3 = cr3;
+    mgr->paging_nxe = nxe;
+    mgr->paging_wp = wp;
+    if (changed) {
+        mm_invalidate_cache(mgr);
+    }
 }
 
 inline uint32_t mm_host_passthrough_perms(const MEMORY_MANAGER* mgr) {
@@ -1056,6 +1091,132 @@ inline size_t mm_cache_slot(uint64_t address) {
     return (size_t)((page ^ (page >> 10)) & (MM_PAGE_CACHE_SIZE - 1));
 }
 
+inline bool mm_query_physical(MEMORY_MANAGER* mgr, uint64_t phys_address, MM_ACCESS_INFO* out_info, bool for_write) {
+    if (!mgr || !out_info) {
+        return false;
+    }
+    const uint64_t page_base = align_down_page(phys_address);
+    size_t index = mm_find_region_index(mgr, phys_address);
+    if (index == (size_t)-1) {
+        out_info->ptr = NULL;
+        out_info->perms = 0;
+        out_info->cpu_attrs = 0;
+        out_info->mapped = false;
+        return true;
+    }
+
+    MEMORY_REGION* region = &mgr->regions[index];
+    uint8_t* host_page = NULL;
+    uint32_t cached_perms = region->perms;
+    if (region->external) {
+        host_page = region->data + (page_base - region->base);
+    }
+    else {
+        const size_t page_idx = (size_t)((page_base - region->base) >> 12);
+        host_page = region->pages[page_idx];
+        if (!host_page) {
+            if (for_write && (region->perms & MM_PROT_WRITE) != 0) {
+                host_page = reinterpret_cast<uint8_t*>(CPUEAXH_ALLOC_ZEROED(CPUEAXH_PAGE_SIZE));
+                if (!host_page) {
+                    out_info->ptr = NULL;
+                    out_info->perms = 0;
+                    out_info->cpu_attrs = 0;
+                    out_info->mapped = false;
+                    return false;
+                }
+                region->pages[page_idx] = host_page;
+                mgr->committed_page_count++;
+            }
+            else {
+                host_page = const_cast<uint8_t*>(mm_shared_zero_page());
+                cached_perms = region->perms & ~MM_PROT_WRITE;
+            }
+        }
+    }
+
+    out_info->ptr = host_page + (size_t)(phys_address - page_base);
+    out_info->perms = cached_perms;
+    out_info->cpu_attrs = region->cpu_attrs;
+    out_info->mapped = true;
+    return true;
+}
+
+// Walk x86-64 4-level page tables (PML4 -> PDPT -> PD -> PT) supporting 4KB,
+// 2MB, and 1GB pages, P/W/U/NX/A/D bits. Returns true if present.
+inline bool mm_walk_page_tables(MEMORY_MANAGER* mgr,
+                                uint64_t linear_addr,
+                                bool for_write,
+                                uint64_t* out_phys_addr,
+                                uint32_t* out_perms,
+                                uint32_t* out_cpu_attrs) {
+    if (!mgr || !out_phys_addr || !out_perms || !out_cpu_attrs) {
+        return false;
+    }
+    const uint64_t kAddrMask = 0x000FFFFFFFFFF000ULL;
+    const uint64_t kBitP  = 1ULL << 0;
+    const uint64_t kBitW  = 1ULL << 1;
+    const uint64_t kBitU  = 1ULL << 2;
+    const uint64_t kBitA  = 1ULL << 5;
+    const uint64_t kBitD  = 1ULL << 6;
+    const uint64_t kBitPS = 1ULL << 7;
+    const uint64_t kBitNX = 1ULL << 63;
+
+    uint64_t table_pa = mgr->paging_cr3 & kAddrMask;
+    bool eff_w = true;
+    bool eff_u = true;
+    bool eff_nx = false;
+
+    const int shifts[4] = { 39, 30, 21, 12 };
+    for (int level = 0; level < 4; ++level) {
+        const uint64_t entry_pa = table_pa + (((linear_addr >> shifts[level]) & 0x1FFULL) << 3);
+        MM_ACCESS_INFO pte_info = {};
+        if (!mm_query_physical(mgr, entry_pa, &pte_info, true) || !pte_info.mapped || !pte_info.ptr) {
+            return false;
+        }
+        uint64_t entry = 0;
+        CPUEAXH_MEMCPY(&entry, pte_info.ptr, 8);
+        if ((entry & kBitP) == 0) {
+            return false;
+        }
+        eff_w  = eff_w  && ((entry & kBitW) != 0);
+        eff_u  = eff_u  && ((entry & kBitU) != 0);
+        if (mgr->paging_nxe && (entry & kBitNX) != 0) {
+            eff_nx = true;
+        }
+
+        const bool is_leaf = (level == 3) || ((level == 1 || level == 2) && (entry & kBitPS) != 0);
+        uint64_t updated = entry | kBitA;
+        if (is_leaf && for_write && eff_w) {
+            updated |= kBitD;
+        }
+        if (updated != entry && (pte_info.perms & MM_PROT_WRITE) != 0) {
+            CPUEAXH_MEMCPY(pte_info.ptr, &updated, 8);
+        }
+
+        if (is_leaf) {
+            uint64_t page_mask = 0x000FFFFFFFFFF000ULL;
+            uint64_t off_mask  = 0xFFFULL;
+            if (level == 1) { // 1GB page
+                page_mask = 0x000FFFFFC0000000ULL;
+                off_mask  = 0x3FFFFFFFULL;
+            }
+            else if (level == 2) { // 2MB page
+                page_mask = 0x000FFFFFFFE00000ULL;
+                off_mask  = 0x1FFFFFULL;
+            }
+            *out_phys_addr = (entry & page_mask) | (linear_addr & off_mask);
+            uint32_t perms = MM_PROT_READ;
+            if (eff_w) perms |= MM_PROT_WRITE;
+            if (!eff_nx) perms |= MM_PROT_EXEC;
+            *out_perms = perms;
+            *out_cpu_attrs = eff_u ? MM_CPU_ATTR_USER : 0u;
+            return true;
+        }
+        table_pa = entry & kAddrMask;
+    }
+    return false;
+}
+
 inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info, bool for_write) {
     if (!mgr || !out_info) {
         return false;
@@ -1073,50 +1234,56 @@ inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_
         return true;
     }
 
-    size_t index = mm_find_region_index(mgr, address);
-    if (index != (size_t)-1) {
-        MEMORY_REGION* region = &mgr->regions[index];
-        uint8_t* host_page = NULL;
-        uint32_t cached_perms = region->perms;
-        if (region->external) {
-            host_page = region->data + (page_base - region->base);
+    if (mgr->paging_enabled) {
+        uint64_t phys_addr = 0;
+        uint32_t pt_perms = 0;
+        uint32_t pt_attrs = 0;
+        if (!mm_walk_page_tables(mgr, address, for_write, &phys_addr, &pt_perms, &pt_attrs)) {
+            out_info->ptr = NULL;
+            out_info->perms = 0;
+            out_info->cpu_attrs = 0;
+            out_info->mapped = false;
+            return true;
         }
-        else {
-            const size_t page_idx = (size_t)((page_base - region->base) >> 12);
-            host_page = region->pages[page_idx];
-            if (!host_page) {
-                if (for_write && (region->perms & MM_PROT_WRITE) != 0) {
-                    host_page = reinterpret_cast<uint8_t*>(CPUEAXH_ALLOC_ZEROED(CPUEAXH_PAGE_SIZE));
-                    if (!host_page) {
-                        out_info->ptr = NULL;
-                        out_info->perms = 0;
-                        out_info->cpu_attrs = 0;
-                        out_info->mapped = false;
-                        return false;
-                    }
-                    region->pages[page_idx] = host_page;
-                    mgr->committed_page_count++;
-                }
-                else {
-                    // Demand-zero read/exec: return shared read-only zero page
-                    // and strip MM_PROT_WRITE from the page_cache entry so the
-                    // first write misses fast path and commits a private page.
-                    host_page = const_cast<uint8_t*>(mm_shared_zero_page());
-                    cached_perms = region->perms & ~MM_PROT_WRITE;
-                }
-            }
+        const bool phys_write = for_write && ((pt_perms & MM_PROT_WRITE) != 0);
+        MM_ACCESS_INFO phys_info = {};
+        if (!mm_query_physical(mgr, phys_addr, &phys_info, phys_write)) {
+            return false;
         }
-
+        if (!phys_info.mapped) {
+            out_info->ptr = NULL;
+            out_info->perms = 0;
+            out_info->cpu_attrs = 0;
+            out_info->mapped = false;
+            return true;
+        }
+        const uint32_t eff_perms = phys_info.perms & pt_perms;
+        uint8_t* const host_page = phys_info.ptr - (size_t)(phys_addr & (CPUEAXH_PAGE_SIZE - 1));
         cache_entry->valid = 1;
         cache_entry->page_base = page_base;
         cache_entry->host_page = host_page;
-        cache_entry->perms = (uint8_t)cached_perms;
-        cache_entry->cpu_attrs = (uint8_t)region->cpu_attrs;
+        cache_entry->perms = (uint8_t)eff_perms;
+        cache_entry->cpu_attrs = (uint8_t)pt_attrs;
 
-        out_info->ptr = host_page + (size_t)(address - page_base);
-        out_info->perms = cached_perms;
-        out_info->cpu_attrs = region->cpu_attrs;
+        out_info->ptr = phys_info.ptr;
+        out_info->perms = eff_perms;
+        out_info->cpu_attrs = pt_attrs;
         out_info->mapped = true;
+        return true;
+    }
+
+    MM_ACCESS_INFO phys_info = {};
+    if (!mm_query_physical(mgr, address, &phys_info, for_write)) {
+        return false;
+    }
+    if (phys_info.mapped) {
+        uint8_t* const host_page = phys_info.ptr - (size_t)(address - page_base);
+        cache_entry->valid = 1;
+        cache_entry->page_base = page_base;
+        cache_entry->host_page = host_page;
+        cache_entry->perms = (uint8_t)phys_info.perms;
+        cache_entry->cpu_attrs = (uint8_t)phys_info.cpu_attrs;
+        *out_info = phys_info;
         return true;
     }
 

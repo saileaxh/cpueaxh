@@ -141,6 +141,13 @@ void load_segment_register(CPU_CONTEXT* ctx, int seg_index, uint16_t selector) {
 
     if (seg_index == SEG_SS) {
         if (is_null_selector(selector)) {
+            if (cpu_is_64bit_code(ctx) && ctx->cpl < 3 && rpl == ctx->cpl) {
+                ctx->ss.selector = selector;
+                CPUEAXH_MEMSET(&ctx->ss.descriptor, 0, sizeof(SegmentDescriptor));
+                ctx->ss.descriptor.present = true;
+                ctx->ss.descriptor.db = true;
+                return;
+            }
             raise_gp_ctx(ctx, 0);
             return;
         }
@@ -286,7 +293,7 @@ uint64_t get_effective_offset(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t* sib, int
             bool no_base = (mod == 0 && raw_base == 5);
 
             if (no_base) {
-                addr = (uint32_t)(*disp);
+                addr = (addr_size == 64) ? (uint64_t)(int64_t)(*disp) : (uint64_t)(uint32_t)(*disp);
             }
             else {
                 addr = ctx->regs[base];

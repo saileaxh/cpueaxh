@@ -183,7 +183,10 @@ inline void cpu_decoder_set_inline_ret(DecodedInst* dec, uint8_t prefix_len, int
 // Returns true if `opc` corresponds to a privileged / system instruction that
 // has no built-in emulator implementation and should default to #UD when no
 // escape callback intercepts it.
-inline bool cpu_decoder_is_escape_owned_ud(uint16_t opc) {
+inline bool cpu_decoder_is_escape_owned_ud(uint16_t opc, bool system_mode = false) {
+    if (system_mode && (opc == 0x0F05 || opc == 0x0F20 || opc == 0x0F21 || opc == 0x0F22 || opc == 0x0F23 || opc == 0x0F30 || opc == 0x0F32)) {
+        return false;
+    }
     return opc == 0x00CD ||
         opc == 0x006C || opc == 0x006D || opc == 0x006E || opc == 0x006F ||
         opc == 0x00E4 || opc == 0x00E5 || opc == 0x00E6 || opc == 0x00E7 ||
@@ -380,8 +383,10 @@ inline DecodedExecuteFn cpu_decoder_resolve_two_byte_misc(
         }
         return execute_sse_state;
     }
-    if (opc == 0x0F00 && (prefix_len + 2) < (int)fetched && (((buf[prefix_len + 2] >> 3) & 7u) == 0u)) {
-        return execute_sys_store_desc;
+    if (opc == 0x0F00 && (prefix_len + 2) < (int)fetched) {
+        const uint8_t reg = (buf[prefix_len + 2] >> 3) & 7u;
+        if (reg == 0u) return execute_sys_store_desc;
+        if (reg == 2u || reg == 3u) return execute_system_0f00_0f01;
     }
     if (opc == 0x0F01 && (prefix_len + 2) < (int)fetched) {
         const uint8_t m = buf[prefix_len + 2];
@@ -390,7 +395,14 @@ inline DecodedExecuteFn cpu_decoder_resolve_two_byte_misc(
         if ((mod != 3u && (reg == 0u || reg == 1u)) || reg == 4u) {
             return execute_sys_store_desc;
         }
+        if (m == 0xF8 || (mod != 3u && (reg == 2u || reg == 3u || reg == 7u))) {
+            return execute_system_0f00_0f01;
+        }
     }
+    if (opc == 0x0F20 || opc == 0x0F22) return execute_system_mov_crx;
+    if (opc == 0x0F21 || opc == 0x0F23) return execute_system_mov_drx;
+    if (opc == 0x0F30 || opc == 0x0F32) return execute_system_rdmsr_wrmsr;
+    if (opc == 0x0F05 || opc == 0x0F07) return execute_system_syscall_sysret;
     if (opc == 0x0FAF) return execute_imul;
     if (opc == 0x0FA4 || opc == 0x0FA5) return execute_shld;
     if (opc == 0x0FAC || opc == 0x0FAD) return execute_shrd;
@@ -658,7 +670,7 @@ inline void cpu_decode_instruction(
         dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
     }
 
-    if (is_branch_opcode(opc)) {
+    if (is_branch_opcode(opc) || opc == 0x0F05 || opc == 0x0F07 || opc == 0x00CF) {
         dec->flags |= DECODED_FLAG_BRANCH;
     }
 
@@ -691,7 +703,7 @@ inline void cpu_decode_instruction(
         dec->length = dec->escape_length;
         return;
     }
-    if (cpu_decoder_is_escape_owned_ud(opc)) {
+    if (cpu_decoder_is_escape_owned_ud(opc, ctx->system_mode_enabled != 0)) {
         dec->flags |= DECODED_FLAG_UD;
         dec->length = dec->escape_length;
         return;
@@ -799,7 +811,7 @@ inline void cpu_decode_instruction(
         handler = execute_ret;
     }
     else if (opc == 0x00CF) {
-        handler = execute_iret;
+        handler = ctx->system_mode_enabled ? execute_system_iret : execute_iret;
     }
     else if (opc >= 0x0F40 && opc <= 0x0F4F) {
         handler = execute_cmovcc;
@@ -998,6 +1010,12 @@ inline void cpu_decode_instruction(
             }
             // 0x0F 0x1E NOP-like form, no handler dispatched in legacy path.
             handler = NULL;
+        }
+        else if (raw_opc == 0xFA || raw_opc == 0xFB) {
+            handler = execute_system_cli_sti;
+        }
+        else if (raw_opc == 0xCF) {
+            handler = execute_system_iret;
         }
         else if (raw_opc == 0xF1 || raw_opc == 0xCE || raw_opc == 0xD6 ||
                  raw_opc == 0x27 || raw_opc == 0x2F || raw_opc == 0x37 || raw_opc == 0x3F ||

@@ -16,6 +16,7 @@
 #include "cpu/isa_simd.hpp"
 #include "cpu/isa_sse_ext.hpp"
 #include "cpu/isa_x87.hpp"
+#include "cpu/isa_system.hpp"
 #include "instructions/mov.hpp"
 #include "instructions/movss.hpp"
 #include "instructions/movups.hpp"

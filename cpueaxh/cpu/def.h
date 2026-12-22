@@ -38,6 +38,7 @@ struct BasicBlockCache;
 #define RFLAGS_AF  (1ULL << 4)
 #define RFLAGS_ZF  (1ULL << 6)
 #define RFLAGS_SF  (1ULL << 7)
+#define RFLAGS_IF  (1ULL << 9)
 #define RFLAGS_DF  (1ULL << 10)
 #define RFLAGS_OF  (1ULL << 11)
 
@@ -183,20 +184,37 @@ struct CPU_CONTEXT {
     SegmentRegister gs;
 
     uint64_t control_regs[16];
+    uint64_t debug_regs[8];
     uint32_t processor_id;
     uint32_t mxcsr;
 
     uint64_t gdtr_base;
     uint16_t gdtr_limit;
+    uint16_t idtr_limit;
+    uint16_t tr_selector;
     uint16_t x87_control_word;
     uint16_t x87_status_word;
     uint16_t x87_tag_word;
+    uint64_t idtr_base;
+    uint64_t tr_base;
+    uint32_t tr_limit;
+    uint8_t  system_mode_enabled;
+    uint8_t  pending_irq_valid;
+    uint8_t  pending_irq_vector;
+    uint8_t  reserved_sys0;
     uint64_t ldtr_base;
     uint16_t ldtr_limit;
     uint16_t x87_last_opcode;
     bool x87_pending_exception;
     uint64_t x87_instruction_pointer;
     uint64_t x87_data_pointer;
+    uint64_t msr_efer;
+    uint64_t msr_star;
+    uint64_t msr_lstar;
+    uint64_t msr_cstar;
+    uint64_t msr_fmask;
+    uint64_t msr_kernel_gs_base;
+    uint64_t msr_apic_base;
 
     uint64_t opmask[8];
     uint64_t mm[8];
@@ -242,6 +260,7 @@ inline int cpu_effective_segment_override_or_default(const CPU_CONTEXT* ctx, int
 struct CPU_SCALAR_SNAPSHOT {
     uint64_t regs[16];
     uint64_t control_regs[16];
+    uint64_t debug_regs[8];
     bool long_mode_active;
     SegmentRegister es;
     SegmentRegister cs;

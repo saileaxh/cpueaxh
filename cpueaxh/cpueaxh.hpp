@@ -136,6 +136,7 @@ typedef cpueaxh_escape_action (*cpueaxh_cb_escape_t)(cpueaxh_engine* engine, con
 
 #define CPUEAXH_MEMORY_MODE_GUEST 0u
 #define CPUEAXH_MEMORY_MODE_HOST 1u
+#define CPUEAXH_MEMORY_MODE_PAGING 2u
 
 #define CPUEAXH_PROT_READ 1u
 #define CPUEAXH_PROT_WRITE 2u
@@ -432,6 +433,19 @@ typedef struct cpueaxh_mem_stats_info {
 cpueaxh_err cpueaxh_set_cache_profile(cpueaxh_engine* engine, uint32_t profile);
 cpueaxh_err cpueaxh_cache_trim(cpueaxh_engine* engine);
 cpueaxh_err cpueaxh_mem_stats(const cpueaxh_engine* engine, cpueaxh_mem_stats_info* out_stats);
+
+// Opt-in System-Mode CPU capabilities (pure CPU + MMU, zero device emulation):
+//   * CPUEAXH_MEMORY_MODE_PAGING enables x86-64 4-level hardware paging via CR3.
+//   * cpueaxh_set_system_mode(1) enables architectural IDT/TSS exception & IRQ
+//     delivery plus native privileged instructions (CRx/MSR/LIDT/LGDT/LTR/
+//     SWAPGS/CLI/STI/INVLPG/SYSCALL/SYSRET/IRETQ).
+cpueaxh_err cpueaxh_set_system_mode(cpueaxh_engine* engine, int enabled);
+cpueaxh_err cpueaxh_irq_inject(cpueaxh_engine* engine, uint8_t vector);
+cpueaxh_err cpueaxh_phys_read(cpueaxh_engine* engine, uint64_t phys_address, void* bytes, size_t size);
+cpueaxh_err cpueaxh_phys_write(cpueaxh_engine* engine, uint64_t phys_address, const void* bytes, size_t size);
+cpueaxh_err cpueaxh_mem_va_to_pa(cpueaxh_engine* engine, uint64_t va, uint64_t* out_pa);
+cpueaxh_err cpueaxh_msr_read(const cpueaxh_engine* engine, uint32_t msr, uint64_t* out_value);
+cpueaxh_err cpueaxh_msr_write(cpueaxh_engine* engine, uint32_t msr, uint64_t value);
 
 cpueaxh_err cpueaxh_hook_del(cpueaxh_engine* engine, cpueaxh_hook hook);
 cpueaxh_err cpueaxh_escape_add(cpueaxh_engine* engine, cpueaxh_escape_handle* out_hook, cpueaxh_escape_insn_id instruction_id, cpueaxh_cb_escape_t callback, void* user_data, uint64_t begin, uint64_t end);

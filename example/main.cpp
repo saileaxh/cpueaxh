@@ -25,6 +25,7 @@
 #include "demo/examples/guest_hook/guest_hook_post.hpp"
 #include "demo/examples/guest_hook/guest_hook_exact.hpp"
 #include "demo/examples/host.hpp"
+#include "demo/examples/linux_vm.hpp"
 
 // Interactive vs non-interactive presentation of a single demo. In non-
 // interactive mode (selected via --demo N or --demo all on the command line)
@@ -109,10 +110,16 @@ static const DemoEntry kDemos[] = {
         run_message_box_demo,
     },
     {
-        "[8/8] host memory patch demo",
+        "[8/9] host memory patch demo",
         "Demonstrates host-mode memory patches that override reads and writes for specific host addresses during emulation.",
         "The MessageBox should show the patched text and caption, and the printed host-side strings should remain original after deleting the patches.",
         run_message_box_patch_demo,
+    },
+    {
+        "[9/9] system-mode paging & linux vm demo",
+        "Demonstrates 4-level x86-64 paging, Ring 0/Ring 3 transitions (SYSRET/SYSCALL), IDT #PF/Timer IRQ delivery, and 8250 UART I/O escape.",
+        "You should see 'Hello from cpueaxh Paging+Ring3+IDT+UART VM!' followed by 'PASS'.",
+        run_linux_vm_demo,
     },
 };
 
@@ -153,6 +160,12 @@ int main(int argc, char** argv) {
                 single_demo = (int)parsed - 1;
             }
             i++;
+        }
+        else if (std::strcmp(argv[i], "--linux") == 0 && i + 1 < argc) {
+            const char* bz = argv[i + 1];
+            const char* rd = (i + 2 < argc && argv[i + 2][0] != '-') ? argv[i + 2] : nullptr;
+            run_linux_bzimage_vm(bz, rd);
+            return 0;
         }
         else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);

@@ -45,6 +45,10 @@ The core project [cpueaxh/cpueaxh.vcxproj](cpueaxh/cpueaxh.vcxproj) builds as a 
   - emulation runs against the current process address space.
   - supports patch overlays so the CPU can see patched bytes without modifying the underlying real memory.
   - useful for host tracing, live function analysis, and instrumentation.
+- **Paging + System Mode** (`CPUEAXH_MEMORY_MODE_PAGING` + `cpueaxh_set_system_mode(engine, 1)`):
+  - opt-in architectural x86-64 4-level hardware page table walker (PML4/PDPT/PD/PT, 4 KB / 2 MB / 1 GB pages, `P/W/U/NX/A/D`, `CR3`/`INVLPG` TLB invalidation).
+  - native privileged CPU instructions (`MOV CRx/DRx`, `RDMSR/WRMSR`, `LGDT/LIDT/LLDT/LTR`, `SWAPGS`, `CLI/STI`, `INVLPG`, `SYSCALL`, `SYSRETQ`, `IRETQ`) and 64-bit IDT + TSS (`RSP0`/`IST`) exception & external IRQ delivery (`cpueaxh_irq_inject`).
+  - strictly pure CPU + MMU in `cpueaxh` core (zero devices or OS hacks; user-side boards wire UART/PIC/PIT via standard Escape callbacks).
 
 ### 4. Status-based CPU exceptions
 Exception state is stored in the CPU context and can be queried through:
@@ -371,6 +375,7 @@ The example is located in [example/main.cpp](example/main.cpp) and includes:
 - a guest invalid-memory recovery demo for `READ_UNMAPPED` and `WRITE_PROT`
 - a host-mode `MessageBoxA` execution demo
 - a host-mode memory patch demo
+- a **Paging + System-Mode & Linux VM demo** (`--demo 9` self-contained Ring 0/3 + 4-level Paging + IDT `#PF` + Timer IRQ + UART self-test, and `--linux <vmlinux|bzImage> [initramfs.cpio]` to boot a real 64-bit Linux kernel into an interactive serial shell)
 - default escape handlers covering `syscall`, `sysenter`, `int`, `int3`, `cpuid`, `xgetbv`, `rdtsc`, `rdtscp`, `rdrand`, `rdsspd`, `rdsspq`, `hlt`, `in`, and `out`
 
 The example project currently has no external library dependency beyond the Windows / MSVC toolchain and uses MASM for the native escape bridge samples.

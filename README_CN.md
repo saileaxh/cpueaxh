@@ -45,6 +45,10 @@
   - 直接针对当前进程地址空间执行模拟。
   - 支持补丁覆盖，使 CPU 可看到未实际写回到底层真实内存的补丁字节。
   - 适用于主机侧跟踪、在线函数分析与插桩。
+- **页表分页 + 系统模式**（`CPUEAXH_MEMORY_MODE_PAGING` + `cpueaxh_set_system_mode(engine, 1)`）：
+  - 可选开启的原生 x86-64 四级硬件页表遍历（PML4/PDPT/PD/PT，支持 4KB/2MB/1GB 大页与 `P/W/U/NX/A/D` 权限位、`CR3`/`INVLPG` TLB 刷新）。
+  - 原生特权 CPU 指令（`MOV CRx/DRx`、`RDMSR/WRMSR`、`LGDT/LIDT/LLDT/LTR`、`SWAPGS`、`CLI/STI`、`INVLPG`、`SYSCALL`、`SYSRETQ`、`IRETQ`）与 64 位 IDT + TSS（`RSP0`/`IST`）异常和外部中断投递（`cpueaxh_irq_inject`）。
+  - `cpueaxh` 核心严格保持纯粹的 CPU + MMU 定位（零外设、零 OS 耦合，串口/PIC/PIT 等主板外设完全由用户侧通过标准 Escape 回调实现）。
 
 ### 4. 基于状态的 CPU 异常
 异常状态保存在 CPU 上下文中，可通过以下接口查询：
@@ -371,6 +375,7 @@ if (cpueaxh_mem_regions(engine, &regions, &count) == CPUEAXH_ERR_OK) {
 - guest 非法内存恢复示例：恢复 `READ_UNMAPPED` 与 `WRITE_PROT`
 - host 模式 `MessageBoxA` 执行示例
 - host 模式内存补丁示例
+- **页表系统模式与 Linux 虚拟机示例**（`--demo 9` 自包含 Ring 0/3 + 四级页表 + IDT `#PF` + 时钟中断 + UART 自测；`--linux <vmlinux|bzImage> [initramfs.cpio]` 可直接引导真实 64 位 Linux 内核进入交互式串口 Shell）
 - 默认 escape 处理器，覆盖 `syscall`、`sysenter`、`int`、`int3`、`cpuid`、`xgetbv`、`rdtsc`、`rdtscp`、`rdrand`、`rdsspd`、`rdsspq`、`hlt`、`in`、`out`
 
 当前示例项目除 Windows / MSVC 工具链外不依赖其他外部库，并使用 MASM 展示原生 escape 桥接样例。

@@ -755,6 +755,7 @@ static inline int cpu_step_dispatch_decoded(CPU_CONTEXT* ctx, DecodedInst* decod
             goto cpu_step_finish;
         }
         if (decoded->flags & DECODED_FLAG_BP) {
+            ctx->last_inst_size = decoded->length ? decoded->length : 1;
             raise_bp_ctx(ctx);
             result_code = CPU_STEP_EXCEPTION;
             goto cpu_step_finish;
@@ -857,6 +858,8 @@ cpu_step_finish:
 // ---------------------------------------------------------------------------
 // cpu_step - execute one instruction at ctx->rip
 // ---------------------------------------------------------------------------
+bool cpu_try_deliver_exception_via_idt(CPU_CONTEXT* ctx);
+
 int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, int prefetched_size) {
     if (cpu_has_exception(ctx)) {
         return CPU_STEP_EXCEPTION;
@@ -867,6 +870,9 @@ int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, in
     // cpu_raise_exception always overwrites error_code when it fires, so a
     // stale value never reaches the guest.
 
+    if (ctx->pending_irq_valid && cpu_try_deliver_pending_irq(ctx)) {
+        return CPU_STEP_OK;
+    }
     const uint64_t rip_pre = ctx->rip;
 
     // Resolve the cached decoded instruction (or decode one if absent /
@@ -983,7 +989,33 @@ int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, in
         ctx->exception = speculative_fetch_pf;
         ctx->control_regs[REG_CR2] = speculative_fetch_cr2;
     }
+    if ((dispatch_res == CPU_STEP_EXCEPTION || dispatch_res == CPU_STEP_UD) &&
+        cpu_try_deliver_exception_via_idt(ctx)) {
+        return CPU_STEP_OK;
+    }
     return dispatch_res;
+}
+
+bool cpu_try_deliver_exception_via_idt(CPU_CONTEXT* ctx) {
+    if (!ctx || !ctx->system_mode_enabled || !cpu_has_exception(ctx)) {
+        return false;
+    }
+    bool has_err = false;
+    const uint32_t exc_code = ctx->exception.code;
+    const uint8_t vec = cpu_exception_to_x86_vector(exc_code, &has_err);
+    if (vec == 0xFF) {
+        return false;
+    }
+    const uint64_t saved_rip = ctx->rip;
+    if (exc_code == CPU_EXCEPTION_BP || exc_code == CPU_EXCEPTION_OF) {
+        const uint64_t trap_len = (ctx->last_inst_size > 0) ? (uint64_t)ctx->last_inst_size : 1ULL;
+        ctx->rip = saved_rip + trap_len;
+    }
+    if (!cpu_deliver_idt_vector(ctx, vec, has_err, ctx->exception.error_code)) {
+        ctx->rip = saved_rip;
+        return false;
+    }
+    return true;
 }
 
 // Execute the instruction whose decoded form already lives in `slot`. Used by
@@ -2065,6 +2097,12 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
         if (stop_requested && *stop_requested) {
             *io_executed = executed;
             return CPU_STEP_OK;
+        }
+        if (ctx->pending_irq_valid && cpu_try_deliver_pending_irq(ctx)) {
+            tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
+            prev_bb = NULL;
+            has_hint = false;
+            continue;
         }
         if ((ctx->active_hook_mask & outer_yield_mask) != 0) {
             *io_executed = executed;
