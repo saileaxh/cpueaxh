@@ -2067,7 +2067,13 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
     return true;
 }
 
-#if defined(_M_X64) || defined(__x86_64__)
+#if !defined(CPUEAXH_USE_MASM_BB_DISPATCH)
+#if defined(_MSC_VER) && defined(_M_X64)
+#define CPUEAXH_USE_MASM_BB_DISPATCH 1
+#else
+#define CPUEAXH_USE_MASM_BB_DISPATCH 0
+#endif
+#endif
 
 #define BB_ASM_RET_OK         0
 #define BB_ASM_RET_CHAIN_MISS 1
@@ -2094,6 +2100,7 @@ struct BBAsmExecFrame {
     uint32_t          slow_kind;     // +128 (0 = non-TLB, 1 = read miss, 2 = write miss)
     uint32_t          resume_idx;    // +132 (starting op index when resuming mid-block)
     const BBMicroOp*  start_op;      // +136 (non-NULL to resume mid-block)
+    CPU_CONTEXT*      ctx;           // +144 (used by portable pure-C++ dispatcher)
 };
 
 static_assert(sizeof(BasicBlock) == 48, "BasicBlock must match SIZEOF_BB in bb_dispatch.asm");
@@ -2104,7 +2111,435 @@ static_assert(BB_OP_ADD64_RR_NF == 1 && BB_OP_ALU64_RR == 34 && BB_OP_MOV64_RR =
               BB_OP_DEC64_R_JCC == 91 && BB_OP_FALLBACK == 93 && BB_OP_END_BLOCK == 94 && BB_OP_KIND_COUNT == 95,
               "BBOpKind enum mismatch with bb_dispatch.asm");
 
+#if CPUEAXH_USE_MASM_BB_DISPATCH
 extern "C" int cpueaxh_bb_exec_asm(BBAsmExecFrame* frame);
+#endif
+
+// Portable pure-C++ BasicBlock/Superblock dispatcher implementing the exact
+// same BBAsmExecFrame contract as bb_dispatch.asm (64-entry Addend FastTLB,
+// same-page direct block chaining, mid-block resume_op, and all 8 fused
+// CMP/TEST/DEC + JCC superinstructions). Used automatically on Linux/macOS/
+// Win32/ARM64 or whenever CPUEAXH_USE_MASM_BB_DISPATCH == 0.
+static int cpueaxh_bb_exec_cpp(BBAsmExecFrame* frame) {
+    CPU_CONTEXT* const ctx = frame->ctx;
+    uint64_t* const regs = frame->regs;
+    CpuFastTlbEntry* const tlb_r = frame->fast_tlb_r;
+    CpuFastTlbEntry* const tlb_w = frame->fast_tlb_w;
+    BasicBlock* const bb_slots = frame->bb_slots;
+    const BBMicroOp* const op_pool = frame->op_pool;
+
+    BasicBlock* cur_bb = frame->cur_bb;
+    uint64_t start_rip = cur_bb->start_rip;
+    const BBMicroOp* op = frame->start_op ? frame->start_op : &op_pool[cur_bb->op_offset];
+    frame->start_op = NULL;
+
+    auto bounce_slow = [&](uint32_t kind, uint64_t addr) -> int {
+        const uint32_t op_idx = (uint32_t)(op - &op_pool[cur_bb->op_offset]);
+        const uint32_t delta  = op_idx - frame->resume_idx;
+        frame->resume_idx = 0;
+        frame->out_taken = op_idx;
+        frame->slow_kind = kind;
+        frame->slow_addr = addr;
+        frame->executed_add += (uint64_t)delta;
+        frame->budget -= (uint64_t)delta;
+        *frame->p_rip = start_rip + (uint64_t)op->rip_off;
+        return BB_ASM_RET_SLOWPATH;
+    };
+
+    auto tlb_read_ptr = [&](uint64_t addr, uint64_t size) -> const uint8_t* {
+        if ((addr & 0xFFFULL) > (0x1000ULL - size)) return NULL;
+        const CpuFastTlbEntry& e = tlb_r[(addr >> 12) & CPU_FAST_TLB_MASK];
+        if ((addr & CPUEAXH_PAGE_MASK) != e.page_tag) return NULL;
+        return reinterpret_cast<const uint8_t*>((uintptr_t)addr + e.addend);
+    };
+
+    auto tlb_write_ptr = [&](uint64_t addr, uint64_t size) -> uint8_t* {
+        if ((addr & 0xFFFULL) > (0x1000ULL - size)) return NULL;
+        const CpuFastTlbEntry& e = tlb_w[(addr >> 12) & CPU_FAST_TLB_MASK];
+        if ((addr & CPUEAXH_PAGE_MASK) != e.page_tag) return NULL;
+        return reinterpret_cast<uint8_t*>((uintptr_t)addr + e.addend);
+    };
+
+    auto finish_direct = [&](uint64_t dst_rip, uint32_t taken) -> int {
+        *frame->p_rip = dst_rip;
+        frame->out_taken = taken;
+        const uint64_t done = (uint64_t)cur_bb->inst_count - (uint64_t)frame->resume_idx;
+        frame->resume_idx = 0;
+        frame->executed_add += done;
+        frame->budget -= done;
+
+        if (*frame->pending_irq != 0) return BB_ASM_RET_OK;
+        if (frame->stop_req && *frame->stop_req != 0) return BB_ASM_RET_OK;
+        if (frame->until_rip != 0 && dst_rip == frame->until_rip) return BB_ASM_RET_OK;
+
+        const bool has_link = taken ? (cur_bb->has_target != 0) : (cur_bb->has_next != 0);
+        if (!has_link) return BB_ASM_RET_CHAIN_MISS;
+        if ((dst_rip ^ start_rip) >= CPUEAXH_PAGE_SIZE) return BB_ASM_RET_CHAIN_MISS;
+
+        const uint16_t next_idx = taken ? cur_bb->target_idx : cur_bb->next_idx;
+        BasicBlock* const next_bb = &bb_slots[next_idx];
+        if (next_bb->start_rip != dst_rip ||
+            next_bb->version != cur_bb->version ||
+            next_bb->mode_bits != cur_bb->mode_bits ||
+            next_bb->count == 0) {
+            return BB_ASM_RET_CHAIN_MISS;
+        }
+        if (frame->need_not_esc && next_bb->all_known_not_escape == 0) return BB_ASM_RET_OK;
+        if (frame->budget < (uint64_t)next_bb->inst_count) return BB_ASM_RET_OK;
+        if (frame->until_rip != 0 && frame->until_rip > dst_rip && frame->until_rip < next_bb->end_rip) {
+            return BB_ASM_RET_OK;
+        }
+        cur_bb = next_bb;
+        frame->cur_bb = next_bb;
+        start_rip = dst_rip;
+        op = &op_pool[next_bb->op_offset];
+        return -1; // continue chained block
+    };
+
+    auto finish_indirect = [&](uint64_t dst_rip, uint8_t len) -> int {
+        *frame->p_last_size = (int32_t)len;
+        *frame->p_rip = dst_rip;
+        const uint64_t done = (uint64_t)cur_bb->inst_count - (uint64_t)frame->resume_idx;
+        frame->resume_idx = 0;
+        frame->executed_add += done;
+        frame->budget -= done;
+        frame->out_taken = 2u;
+        return BB_ASM_RET_OK;
+    };
+
+    for (;;) {
+        switch (op->kind) {
+        case BB_OP_ADD64_RR_NF: regs[op->u_dst] += regs[op->u_src]; ++op; continue;
+        case BB_OP_SUB64_RR_NF: regs[op->u_dst] -= regs[op->u_src]; ++op; continue;
+        case BB_OP_XOR64_RR_NF: regs[op->u_dst] ^= regs[op->u_src]; ++op; continue;
+        case BB_OP_AND64_RR_NF: regs[op->u_dst] &= regs[op->u_src]; ++op; continue;
+        case BB_OP_OR64_RR_NF:  regs[op->u_dst] |= regs[op->u_src]; ++op; continue;
+        case BB_OP_ADD64_RI_NF: regs[op->u_dst] += (uint64_t)(int64_t)op->imm32; ++op; continue;
+        case BB_OP_SUB64_RI_NF: regs[op->u_dst] -= (uint64_t)(int64_t)op->imm32; ++op; continue;
+        case BB_OP_XOR64_RI_NF: regs[op->u_dst] ^= (uint64_t)(int64_t)op->imm32; ++op; continue;
+        case BB_OP_AND64_RI_NF: regs[op->u_dst] &= (uint64_t)(int64_t)op->imm32; ++op; continue;
+        case BB_OP_OR64_RI_NF:  regs[op->u_dst] |= (uint64_t)(int64_t)op->imm32; ++op; continue;
+        case BB_OP_ALU64_LOAD_NF: {
+            const uint64_t addr = regs[op->u_src] + (uint64_t)(int64_t)op->imm32;
+            const uint8_t* p = tlb_read_ptr(addr, 8);
+            if (!p) return bounce_slow(1u, addr);
+            uint64_t rhs = 0; CPUEAXH_MEMCPY(&rhs, p, 8);
+            if (op->u_op == DECODED_ALU_ADD) regs[op->u_dst] += rhs;
+            else if (op->u_op == DECODED_ALU_SUB) regs[op->u_dst] -= rhs;
+            else if (op->u_op == DECODED_ALU_XOR) regs[op->u_dst] ^= rhs;
+            else if (op->u_op == DECODED_ALU_AND) regs[op->u_dst] &= rhs;
+            else if (op->u_op == DECODED_ALU_OR)  regs[op->u_dst] |= rhs;
+            ++op; continue;
+        }
+        case BB_OP_ADD32_RR_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] + (uint32_t)regs[op->u_src]); ++op; continue;
+        case BB_OP_SUB32_RR_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] - (uint32_t)regs[op->u_src]); ++op; continue;
+        case BB_OP_XOR32_RR_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] ^ (uint32_t)regs[op->u_src]); ++op; continue;
+        case BB_OP_AND32_RR_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] & (uint32_t)regs[op->u_src]); ++op; continue;
+        case BB_OP_OR32_RR_NF:  regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] | (uint32_t)regs[op->u_src]); ++op; continue;
+        case BB_OP_ADD32_RI_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] + (uint32_t)op->imm32); ++op; continue;
+        case BB_OP_SUB32_RI_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] - (uint32_t)op->imm32); ++op; continue;
+        case BB_OP_XOR32_RI_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] ^ (uint32_t)op->imm32); ++op; continue;
+        case BB_OP_AND32_RI_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] & (uint32_t)op->imm32); ++op; continue;
+        case BB_OP_OR32_RI_NF:  regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] | (uint32_t)op->imm32); ++op; continue;
+
+        case BB_OP_INC64_R_NF:  regs[op->u_dst] += 1ULL; ++op; continue;
+        case BB_OP_DEC64_R_NF:  regs[op->u_dst] -= 1ULL; ++op; continue;
+        case BB_OP_INC32_R_NF:  regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] + 1U); ++op; continue;
+        case BB_OP_DEC32_R_NF:  regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] - 1U); ++op; continue;
+        case BB_OP_SHL64_RI_NF: regs[op->u_dst] <<= op->u_src; ++op; continue;
+        case BB_OP_SHR64_RI_NF: regs[op->u_dst] >>= op->u_src; ++op; continue;
+        case BB_OP_SAR64_RI_NF: regs[op->u_dst] = (uint64_t)((int64_t)regs[op->u_dst] >> op->u_src); ++op; continue;
+        case BB_OP_SHL32_RI_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] << op->u_src); ++op; continue;
+        case BB_OP_SHR32_RI_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] >> op->u_src); ++op; continue;
+        case BB_OP_SAR32_RI_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((int32_t)(uint32_t)regs[op->u_dst] >> op->u_src); ++op; continue;
+        case BB_OP_IMUL64_RR_NF: regs[op->u_dst] *= regs[op->u_src]; ++op; continue;
+        case BB_OP_IMUL32_RR_NF: regs[op->u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op->u_dst] * (uint32_t)regs[op->u_src]); ++op; continue;
+
+        case BB_OP_ALU64_RR: cpu_executor_apply_alu64(ctx, op->u_op, op->u_dst, regs[op->u_dst], regs[op->u_src]); ++op; continue;
+        case BB_OP_ALU64_RI: cpu_executor_apply_alu64(ctx, op->u_op, op->u_dst, regs[op->u_dst], (uint64_t)(int64_t)op->imm32); ++op; continue;
+        case BB_OP_ALU32_RR: cpu_executor_apply_alu32(ctx, op->u_op, op->u_dst, (uint32_t)regs[op->u_dst], (uint32_t)regs[op->u_src]); ++op; continue;
+        case BB_OP_ALU32_RI: cpu_executor_apply_alu32(ctx, op->u_op, op->u_dst, (uint32_t)regs[op->u_dst], (uint32_t)op->imm32); ++op; continue;
+        case BB_OP_INC64_R: { const uint64_t r = regs[op->u_dst] + 1ULL; regs[op->u_dst] = r; cpu_set_flags_inc64(ctx, r); ++op; continue; }
+        case BB_OP_DEC64_R: { const uint64_t d = regs[op->u_dst], r = d - 1ULL; regs[op->u_dst] = r; cpu_set_flags_dec64(ctx, d, r); ++op; continue; }
+        case BB_OP_INC32_R: { const uint32_t r = (uint32_t)regs[op->u_dst] + 1U; regs[op->u_dst] = (uint64_t)r; cpu_set_flags_inc32(ctx, r); ++op; continue; }
+        case BB_OP_DEC32_R: { const uint32_t d = (uint32_t)regs[op->u_dst], r = d - 1U; regs[op->u_dst] = (uint64_t)r; cpu_set_flags_dec32(ctx, d, r); ++op; continue; }
+        case BB_OP_SHIFT64_RI: cpu_apply_shift64_const(ctx, op->u_op, op->u_dst, op->u_src); ++op; continue;
+        case BB_OP_SHIFT32_RI: cpu_apply_shift32_const(ctx, op->u_op, op->u_dst, op->u_src); ++op; continue;
+        case BB_OP_IMUL64_RR: {
+#if defined(_MSC_VER) && defined(_M_X64)
+            __int64 hi = 0;
+            const __int64 lo = _mul128((__int64)regs[op->u_dst], (__int64)regs[op->u_src], &hi);
+#elif defined(__SIZEOF_INT128__)
+            const __int128 prod = (__int128)(int64_t)regs[op->u_dst] * (__int128)(int64_t)regs[op->u_src];
+            const int64_t lo = (int64_t)prod;
+            const int64_t hi = (int64_t)(prod >> 64);
+#else
+            return bounce_slow(0u, 0);
+#endif
+            regs[op->u_dst] = (uint64_t)lo;
+            if (hi != (lo >> 63)) ctx->rflags |= (RFLAGS_CF | RFLAGS_OF);
+            else ctx->rflags &= ~(RFLAGS_CF | RFLAGS_OF);
+            ++op; continue;
+        }
+        case BB_OP_IMUL32_RR: {
+            const int64_t prod = (int64_t)(int32_t)regs[op->u_dst] * (int64_t)(int32_t)regs[op->u_src];
+            const int32_t res = (int32_t)prod;
+            regs[op->u_dst] = (uint64_t)(uint32_t)res;
+            if (prod != (int64_t)res) ctx->rflags |= (RFLAGS_CF | RFLAGS_OF);
+            else ctx->rflags &= ~(RFLAGS_CF | RFLAGS_OF);
+            ++op; continue;
+        }
+        case BB_OP_TEST64_RR: cpu_set_flags_logic64(ctx, regs[op->u_dst] & regs[op->u_src]); ++op; continue;
+        case BB_OP_TEST32_RR: cpu_set_flags_logic32(ctx, (uint32_t)regs[op->u_dst] & (uint32_t)regs[op->u_src]); ++op; continue;
+        case BB_OP_ALU64_LOAD: {
+            const uint64_t addr = regs[op->u_src] + (uint64_t)(int64_t)op->imm32;
+            const uint8_t* p = tlb_read_ptr(addr, 8);
+            if (!p) return bounce_slow(1u, addr);
+            uint64_t rhs = 0; CPUEAXH_MEMCPY(&rhs, p, 8);
+            cpu_executor_apply_alu64(ctx, op->u_op, op->u_dst, regs[op->u_dst], rhs);
+            ++op; continue;
+        }
+
+        case BB_OP_MOV64_RR:    regs[op->u_dst] = regs[op->u_src]; ++op; continue;
+        case BB_OP_MOV32_RR:    regs[op->u_dst] = (uint64_t)(uint32_t)regs[op->u_src]; ++op; continue;
+        case BB_OP_MOV32_RI:    regs[op->u_dst] = (uint64_t)(uint32_t)op->imm32; ++op; continue;
+        case BB_OP_MOV64_RI32:  regs[op->u_dst] = (uint64_t)(int64_t)op->imm32; ++op; continue;
+        case BB_OP_MOVSXD_RR:   regs[op->u_dst] = (uint64_t)(int64_t)(int32_t)regs[op->u_src]; ++op; continue;
+        case BB_OP_MOVZX8_RR:   regs[op->u_dst] = (uint64_t)(uint8_t)regs[op->u_src]; ++op; continue;
+        case BB_OP_MOVZX16_RR:  regs[op->u_dst] = (uint64_t)(uint16_t)regs[op->u_src]; ++op; continue;
+        case BB_OP_NOT64_R:     regs[op->u_dst] = ~regs[op->u_dst]; ++op; continue;
+        case BB_OP_NOT32_R:     regs[op->u_dst] = (uint64_t)(uint32_t)(~(uint32_t)regs[op->u_dst]); ++op; continue;
+        case BB_OP_CMOVCC64_RR:
+            if (cpu_executor_eval_jcc_condition(ctx->rflags, op->u_op)) regs[op->u_dst] = regs[op->u_src];
+            ++op; continue;
+        case BB_OP_CMOVCC32_RR:
+            regs[op->u_dst] = cpu_executor_eval_jcc_condition(ctx->rflags, op->u_op)
+                ? (uint64_t)(uint32_t)regs[op->u_src]
+                : (uint64_t)(uint32_t)regs[op->u_dst];
+            ++op; continue;
+        case BB_OP_LEA64_DISP:  regs[op->u_dst] = regs[op->u_src] + (uint64_t)(int64_t)op->imm32; ++op; continue;
+        case BB_OP_LEA64_SIB:   regs[op->u_dst] = regs[op->u_src] + (regs[op->sib_index] << op->sib_scale) + (uint64_t)(int64_t)op->imm32; ++op; continue;
+        case BB_OP_LEA64_RIP:   regs[op->u_dst] = start_rip + op->rip_off + op->length + (uint64_t)(int64_t)op->imm32; ++op; continue;
+
+        case BB_OP_MOV64_LOAD:
+        case BB_OP_MOV64_LOAD_SIB:
+        case BB_OP_MOV64_LOAD_RIP: {
+            uint64_t addr = (op->kind == BB_OP_MOV64_LOAD_RIP)
+                ? (start_rip + op->rip_off + op->length + (uint64_t)(int64_t)op->imm32)
+                : (regs[op->u_src] + (uint64_t)(int64_t)op->imm32 + ((op->kind == BB_OP_MOV64_LOAD_SIB) ? (regs[op->sib_index] << op->sib_scale) : 0ULL));
+            const uint8_t* p = tlb_read_ptr(addr, 8);
+            if (!p) return bounce_slow(1u, addr);
+            uint64_t v = 0; CPUEAXH_MEMCPY(&v, p, 8);
+            regs[op->u_dst] = v;
+            ++op; continue;
+        }
+        case BB_OP_MOV64_STORE:
+        case BB_OP_MOV64_STORE_SIB:
+        case BB_OP_MOV64_STORE_RIP: {
+            uint64_t addr = (op->kind == BB_OP_MOV64_STORE_RIP)
+                ? (start_rip + op->rip_off + op->length + (uint64_t)(int64_t)op->imm32)
+                : (regs[op->u_dst] + (uint64_t)(int64_t)op->imm32 + ((op->kind == BB_OP_MOV64_STORE_SIB) ? (regs[op->sib_index] << op->sib_scale) : 0ULL));
+            uint8_t* p = tlb_write_ptr(addr, 8);
+            if (!p) return bounce_slow(2u, addr);
+            const uint64_t v = regs[op->u_src];
+            CPUEAXH_MEMCPY(p, &v, 8);
+            ++op; continue;
+        }
+        case BB_OP_MOV32_LOAD:
+        case BB_OP_MOV32_LOAD_RIP: {
+            const uint64_t addr = (op->kind == BB_OP_MOV32_LOAD_RIP)
+                ? (start_rip + op->rip_off + op->length + (uint64_t)(int64_t)op->imm32)
+                : (regs[op->u_src] + (uint64_t)(int64_t)op->imm32);
+            const uint8_t* p = tlb_read_ptr(addr, 4);
+            if (!p) return bounce_slow(1u, addr);
+            uint32_t v = 0; CPUEAXH_MEMCPY(&v, p, 4);
+            regs[op->u_dst] = (uint64_t)v;
+            ++op; continue;
+        }
+        case BB_OP_MOV32_STORE:
+        case BB_OP_MOV32_STORE_RIP: {
+            const uint64_t addr = (op->kind == BB_OP_MOV32_STORE_RIP)
+                ? (start_rip + op->rip_off + op->length + (uint64_t)(int64_t)op->imm32)
+                : (regs[op->u_dst] + (uint64_t)(int64_t)op->imm32);
+            uint8_t* p = tlb_write_ptr(addr, 4);
+            if (!p) return bounce_slow(2u, addr);
+            const uint32_t v = (uint32_t)regs[op->u_src];
+            CPUEAXH_MEMCPY(p, &v, 4);
+            ++op; continue;
+        }
+        case BB_OP_MOVZX8_LOAD:
+        case BB_OP_MOVZX8_LOAD_SIB: {
+            const uint64_t addr = regs[op->u_src] + (uint64_t)(int64_t)op->imm32 +
+                ((op->kind == BB_OP_MOVZX8_LOAD_SIB) ? (regs[op->sib_index] << op->sib_scale) : 0ULL);
+            const uint8_t* p = tlb_read_ptr(addr, 1);
+            if (!p) return bounce_slow(1u, addr);
+            regs[op->u_dst] = (uint64_t)(*p);
+            ++op; continue;
+        }
+        case BB_OP_MOVZX16_LOAD:
+        case BB_OP_MOVZX16_LOAD_SIB: {
+            const uint64_t addr = regs[op->u_src] + (uint64_t)(int64_t)op->imm32 +
+                ((op->kind == BB_OP_MOVZX16_LOAD_SIB) ? (regs[op->sib_index] << op->sib_scale) : 0ULL);
+            const uint8_t* p = tlb_read_ptr(addr, 2);
+            if (!p) return bounce_slow(1u, addr);
+            uint16_t v = 0; CPUEAXH_MEMCPY(&v, p, 2);
+            regs[op->u_dst] = (uint64_t)v;
+            ++op; continue;
+        }
+        case BB_OP_PUSH_R64: {
+            const uint64_t new_rsp = regs[REG_RSP] - 8ULL;
+            uint8_t* p = tlb_write_ptr(new_rsp, 8);
+            if (!p) return bounce_slow(2u, new_rsp);
+            const uint64_t v = regs[op->u_src];
+            CPUEAXH_MEMCPY(p, &v, 8);
+            regs[REG_RSP] = new_rsp;
+            ++op; continue;
+        }
+        case BB_OP_POP_R64: {
+            const uint64_t old_rsp = regs[REG_RSP];
+            const uint8_t* p = tlb_read_ptr(old_rsp, 8);
+            if (!p) return bounce_slow(1u, old_rsp);
+            uint64_t v = 0; CPUEAXH_MEMCPY(&v, p, 8);
+            regs[REG_RSP] = old_rsp + 8ULL;
+            regs[op->u_dst] = v;
+            ++op; continue;
+        }
+
+        case BB_OP_JCC_LONG: {
+            const bool taken = cpu_executor_eval_jcc_condition(ctx->rflags, op->u_op);
+            const uint64_t next_rip = start_rip + op->rip_off + op->length;
+            const uint64_t dst_rip = taken ? (next_rip + (uint64_t)(int64_t)op->imm32) : next_rip;
+            if (!cpu_is_canonical_address(dst_rip)) return bounce_slow(0u, 0);
+            *frame->p_last_size = (int32_t)op->length;
+            const int r = finish_direct(dst_rip, taken ? 1u : 0u);
+            if (r >= 0) return r;
+            continue;
+        }
+        case BB_OP_JMP_LONG: {
+            const uint64_t dst_rip = start_rip + op->rip_off + op->length + (uint64_t)(int64_t)op->imm32;
+            if (!cpu_is_canonical_address(dst_rip)) return bounce_slow(0u, 0);
+            *frame->p_last_size = (int32_t)op->length;
+            const int r = finish_direct(dst_rip, 1u);
+            if (r >= 0) return r;
+            continue;
+        }
+        case BB_OP_JMP_R64: {
+            const uint64_t dst_rip = regs[op->u_src];
+            if (!cpu_is_canonical_address(dst_rip)) return bounce_slow(0u, 0);
+            return finish_indirect(dst_rip, op->length);
+        }
+        case BB_OP_CALL_REL32: {
+            const uint64_t next_rip = start_rip + op->rip_off + op->length;
+            const uint64_t dst_rip = next_rip + (uint64_t)(int64_t)op->imm32;
+            if (!cpu_is_canonical_address(dst_rip)) return bounce_slow(0u, 0);
+            const uint64_t new_rsp = regs[REG_RSP] - 8ULL;
+            uint8_t* p = tlb_write_ptr(new_rsp, 8);
+            if (!p) return bounce_slow(2u, new_rsp);
+            CPUEAXH_MEMCPY(p, &next_rip, 8);
+            regs[REG_RSP] = new_rsp;
+            *frame->p_last_size = (int32_t)op->length;
+            const int r = finish_direct(dst_rip, 1u);
+            if (r >= 0) return r;
+            continue;
+        }
+        case BB_OP_CALL_R64: {
+            const uint64_t dst_rip = regs[op->u_src];
+            if (!cpu_is_canonical_address(dst_rip)) return bounce_slow(0u, 0);
+            const uint64_t next_rip = start_rip + op->rip_off + op->length;
+            const uint64_t new_rsp = regs[REG_RSP] - 8ULL;
+            uint8_t* p = tlb_write_ptr(new_rsp, 8);
+            if (!p) return bounce_slow(2u, new_rsp);
+            CPUEAXH_MEMCPY(p, &next_rip, 8);
+            regs[REG_RSP] = new_rsp;
+            return finish_indirect(dst_rip, op->length);
+        }
+        case BB_OP_RET_NEAR64: {
+            const uint64_t old_rsp = regs[REG_RSP];
+            const uint8_t* p = tlb_read_ptr(old_rsp, 8);
+            if (!p) return bounce_slow(1u, old_rsp);
+            uint64_t dst_rip = 0; CPUEAXH_MEMCPY(&dst_rip, p, 8);
+            if (!cpu_is_canonical_address(dst_rip)) return bounce_slow(0u, 0);
+            regs[REG_RSP] = old_rsp + 8ULL;
+            return finish_indirect(dst_rip, op->length);
+        }
+
+        // All 8 Macro-Op Fused CMP/TEST/DEC + JCC superinstructions
+        case BB_OP_CMP64_RR_JCC:
+        case BB_OP_CMP64_RI_JCC:
+        case BB_OP_CMP32_RR_JCC:
+        case BB_OP_CMP32_RI_JCC:
+        case BB_OP_TEST64_RR_JCC:
+        case BB_OP_TEST32_RR_JCC:
+        case BB_OP_DEC64_R_JCC:
+        case BB_OP_DEC32_R_JCC: {
+            const uint64_t saved_rflags = ctx->rflags;
+            uint64_t new_reg_val = 0;
+            bool write_reg = false;
+            switch (op->kind) {
+            case BB_OP_CMP64_RR_JCC: {
+                const uint64_t a = regs[op->u_dst], b = regs[op->u_src];
+                cpu_set_flags_sub64(ctx, a, b, a - b);
+                break;
+            }
+            case BB_OP_CMP64_RI_JCC: {
+                const uint64_t a = regs[op->u_dst], b = (uint64_t)(int64_t)op->imm32;
+                cpu_set_flags_sub64(ctx, a, b, a - b);
+                break;
+            }
+            case BB_OP_CMP32_RR_JCC: {
+                const uint32_t a = (uint32_t)regs[op->u_dst], b = (uint32_t)regs[op->u_src];
+                cpu_set_flags_sub32(ctx, a, b, a - b);
+                break;
+            }
+            case BB_OP_CMP32_RI_JCC: {
+                const uint32_t a = (uint32_t)regs[op->u_dst], b = (uint32_t)op->imm32;
+                cpu_set_flags_sub32(ctx, a, b, a - b);
+                break;
+            }
+            case BB_OP_TEST64_RR_JCC:
+                cpu_set_flags_logic64(ctx, regs[op->u_dst] & regs[op->u_src]);
+                break;
+            case BB_OP_TEST32_RR_JCC:
+                cpu_set_flags_logic32(ctx, (uint32_t)regs[op->u_dst] & (uint32_t)regs[op->u_src]);
+                break;
+            case BB_OP_DEC64_R_JCC: {
+                const uint64_t d = regs[op->u_dst], r = d - 1ULL;
+                cpu_set_flags_dec64(ctx, d, r);
+                new_reg_val = r; write_reg = true;
+                break;
+            }
+            default: { // BB_OP_DEC32_R_JCC
+                const uint32_t d = (uint32_t)regs[op->u_dst], r = d - 1U;
+                cpu_set_flags_dec32(ctx, d, r);
+                new_reg_val = (uint64_t)r; write_reg = true;
+                break;
+            }
+            }
+            const bool taken = cpu_executor_eval_jcc_condition(ctx->rflags, (uint8_t)(op->u_op & 0x0Fu));
+            const uint64_t next_rip = start_rip + op->rip_off + op->length;
+            const uint64_t dst_rip = taken ? (next_rip + (uint64_t)(int64_t)op->branch_rel32) : next_rip;
+            if (!cpu_is_canonical_address(dst_rip)) {
+                ctx->rflags = saved_rflags;
+                return bounce_slow(0u, 0);
+            }
+            if (write_reg) regs[op->u_dst] = new_reg_val;
+            *frame->p_last_size = (int32_t)(op->u_op >> 4);
+            const int r = finish_direct(dst_rip, taken ? 1u : 0u);
+            if (r >= 0) return r;
+            continue;
+        }
+
+        case BB_OP_END_BLOCK: {
+            const int r = finish_direct(cur_bb->end_rip, 0u);
+            if (r >= 0) return r;
+            continue;
+        }
+
+        default:
+            return bounce_slow(0u, 0);
+        }
+    }
+}
 
 static inline void cpu_fast_tlb_flush_all(CPU_CONTEXT* ctx) {
     for (size_t k = 0; k < CPU_FAST_TLB_SIZE; ++k) {
@@ -2166,12 +2601,10 @@ static inline void cpu_fast_tlb_try_fill(CPU_CONTEXT* ctx, uint64_t addr, bool i
     }
 }
 
-#endif // _M_X64
-
 // High-throughput Basic Block execution loop with MASM64 direct-threaded
-// dispatch, native hardware EFLAGS harvesting, 64-entry Addend FastTLB,
-// CMP/TEST+JCC macro-op fusion, forward-JMP superblock chaining, and
-// physical-tagged block retention across CR3 switches.
+// dispatch (MSVC x64) or portable pure-C++ FastTLB+chained dispatcher (Linux/
+// macOS/Win32/ARM64), 64-entry Addend FastTLB, CMP/TEST/DEC+JCC macro-op
+// fusion, forward-JMP superblock chaining, and physical-tagged code cache.
 int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                            uint64_t until,
                            size_t max_count,
@@ -2200,7 +2633,6 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
     const uint32_t outer_yield_mask = CPU_CODE_FETCH_HOOKS_MASK |
         (require_known_not_escape ? 0u : CPU_ACTIVE_ESCAPE_BIT);
 
-#if defined(_M_X64) || defined(__x86_64__)
     cpu_fast_tlb_sync(ctx);
 
     BBAsmExecFrame frame = {};
@@ -2216,6 +2648,7 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
     frame.stop_req     = stop_requested;
     frame.pending_irq  = &ctx->pending_irq_valid;
     frame.need_not_esc = require_known_not_escape ? 1u : 0u;
+    frame.ctx          = ctx;
 
     for (;;) {
         if (max_count != 0 && executed >= max_count) {
@@ -2343,7 +2776,11 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
             frame.out_taken    = 0;
             frame.slow_kind    = 0;
 
+#if CPUEAXH_USE_MASM_BB_DISPATCH
             const int asm_ret = cpueaxh_bb_exec_asm(&frame);
+#else
+            const int asm_ret = cpueaxh_bb_exec_cpp(&frame);
+#endif
             executed += (size_t)frame.executed_add;
 
             if (asm_ret == BB_ASM_RET_CHAIN_MISS) {
@@ -2433,1002 +2870,6 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
             break;
         }
     }
-#else
-    InstCacheEntry* const ic_slots = icache->slots;
-    uint64_t* const regs = ctx->regs;
-
-    // Register-resident L0 Micro-TLB for non-faulting same-page Stack, Read,
-    // and Write accesses when no patches or memory hooks interfere.
-    uint64_t tlb_s_page = 1ULL;
-    uint8_t* tlb_s_host = NULL;
-    uint64_t tlb_r_page = 1ULL;
-    const uint8_t* tlb_r_host = NULL;
-    uint64_t tlb_w_page = 1ULL;
-    uint8_t* tlb_w_host = NULL;
-
-    auto try_fill_l0_read = [&](uint64_t addr) {
-        if (!mm_page_may_have_patch(mem_mgr, addr) && (ctx->active_hook_mask & (1u << CPUEAXH_HOOK_MEM_READ)) == 0) {
-            const uint64_t page_base = addr & CPUEAXH_PAGE_MASK;
-            const MM_PAGE_CACHE_ENTRY* const e = &mem_mgr->page_cache[mm_cache_slot(addr)];
-            if (e->valid && e->page_base == page_base && (e->perms & MM_PROT_READ) != 0 &&
-                (ctx->cpl != 3 || (e->cpu_attrs & MM_CPU_ATTR_USER) != 0) &&
-                (!cpu_uses_canonical_addresses(ctx) || cpu_is_canonical_address(addr))) {
-                tlb_r_page = page_base;
-                tlb_r_host = e->host_page;
-            }
-        }
-    };
-
-    auto try_fill_l0_write = [&](uint64_t addr, bool for_stack) {
-        if (!mm_page_may_have_patch(mem_mgr, addr) && (ctx->active_hook_mask & (1u << CPUEAXH_HOOK_MEM_WRITE)) == 0) {
-            const uint64_t page_base = addr & CPUEAXH_PAGE_MASK;
-            const MM_PAGE_CACHE_ENTRY* const e = &mem_mgr->page_cache[mm_cache_slot(addr)];
-            const uint32_t req = for_stack ? (MM_PROT_READ | MM_PROT_WRITE) : MM_PROT_WRITE;
-            if (e->valid && e->page_base == page_base &&
-                (e->perms & req) == req && (e->perms & MM_PROT_EXEC) == 0 &&
-                (ctx->cpl != 3 || (e->cpu_attrs & MM_CPU_ATTR_USER) != 0) &&
-                (!cpu_uses_canonical_addresses(ctx) || cpu_is_canonical_address(addr))) {
-                if (for_stack && (ctx->active_hook_mask & (1u << CPUEAXH_HOOK_MEM_READ)) == 0) {
-                    tlb_s_page = page_base;
-                    tlb_s_host = e->host_page;
-                }
-                else if (!for_stack) {
-                    tlb_w_page = page_base;
-                    tlb_w_host = e->host_page;
-                }
-            }
-        }
-    };
-
-    for (;;) {
-        if (max_count != 0 && executed >= max_count) {
-            *io_executed = executed;
-            return CPU_STEP_OK;
-        }
-        if (deadline_us != 0 && executed >= next_timeout_check) {
-            if (cpueaxh_platform_now_us() >= deadline_us) {
-                *io_executed = executed;
-                return CPU_STEP_OK;
-            }
-            next_timeout_check = executed + 4096;
-        }
-        const uint64_t rip = ctx->rip;
-        if (until != 0 && rip == until) {
-            *io_executed = executed;
-            return CPU_STEP_OK;
-        }
-        if (stop_requested && *stop_requested) {
-            *io_executed = executed;
-            return CPU_STEP_OK;
-        }
-        if (ctx->pending_irq_valid && cpu_try_deliver_pending_irq(ctx)) {
-            tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-            prev_bb = NULL;
-            has_hint = false;
-            continue;
-        }
-        if ((ctx->active_hook_mask & outer_yield_mask) != 0) {
-            *io_executed = executed;
-            return CPU_STEP_OK;
-        }
-
-        const uint64_t ver = mm_get_page_code_version(mem_mgr, rip);
-        const InstCacheModeKey mode = cpu_inst_cache_mode_key(ctx);
-
-        BasicBlock* bb = NULL;
-        uint32_t bb_idx = 0;
-        if (has_hint) {
-            BasicBlock* const cand = &bb_slots[hint_idx];
-            if (cand->start_rip == rip && cand->version == ver && cand->mode_bits == mode.bits && cand->count != 0) {
-                bb = cand;
-                bb_idx = hint_idx;
-            }
-        }
-        if (!bb) {
-            bb_idx = cpu_bb_cache_index(bb_cache, rip);
-            BasicBlock* const cand = &bb_slots[bb_idx];
-            if (cand->start_rip == rip && cand->version == ver && cand->mode_bits == mode.bits && cand->count != 0) {
-                bb = cand;
-            }
-            else {
-                if (!cpu_bb_compile(ctx, cand, rip, mode, require_known_not_escape)) {
-                    if (require_known_not_escape) {
-                        *io_executed = executed;
-                        return CPU_STEP_OK;
-                    }
-                    int st = cpu_step_with_prefetch(ctx, NULL, 0);
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    prev_bb = NULL;
-                    has_hint = false;
-                    if (st == CPU_STEP_OK) {
-                        executed++;
-                        continue;
-                    }
-                    *io_executed = executed;
-                    return st;
-                }
-                bb = cand;
-            }
-        }
-
-        // Only link previous block on unhinted transitions (avoids redundant
-        // version hashing and cacheline writes on steady-state loops).
-        if (prev_bb && prev_bb->count != 0 && prev_bb->version == mm_get_page_code_version(mem_mgr, prev_bb->start_rip)) {
-            if (prev_taken) {
-                prev_bb->target_idx = (uint16_t)bb_idx;
-                prev_bb->has_target = 1;
-            }
-            else {
-                prev_bb->next_idx = (uint16_t)bb_idx;
-                prev_bb->has_next = 1;
-            }
-        }
-
-        if (require_known_not_escape && !bb->all_known_not_escape) {
-            *io_executed = executed;
-            return CPU_STEP_OK;
-        }
-
-        // Exact-boundary guard: if `until` falls strictly inside this block, or
-        // `max_count` would terminate mid-block, step a single instruction
-        // without DFE so RFLAGS at the stop point is 100% architecturally exact.
-        const bool until_inside = (until != 0 && until > bb->start_rip && until < bb->end_rip);
-        const bool count_short  = (max_count != 0 && (max_count - executed) < (size_t)bb->count);
-        if (until_inside || count_short) {
-            int st = cpu_step_with_prefetch(ctx, NULL, 0);
-            tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-            prev_bb = NULL;
-            has_hint = false;
-            if (st == CPU_STEP_OK) {
-                executed++;
-                continue;
-            }
-            *io_executed = executed;
-            return st;
-        }
-
-        // Execute the compiled micro-op array tightly in L1 cache.
-        const BBMicroOp* const ops = &bb_op_pool[bb->op_offset];
-        const uint8_t n = bb->count;
-        const uint64_t start_rip = bb->start_rip;
-        bool exited_early = false;
-
-        const uint32_t mem_cb_mask = CPU_MEM_CALLBACK_HOOKS_MASK;
-        auto should_yield_for_dyn_hook = [&]() -> bool {
-            return (ctx->active_hook_mask & outer_yield_mask) != 0;
-        };
-
-        for (uint8_t i = 0; i < n; ++i) {
-            const BBMicroOp& op = ops[i];
-            switch (op.kind) {
-            // --- Flag-free 64-bit ALU (DFE-downgraded) ---
-            case BB_OP_ADD64_RR_NF: regs[op.u_dst] += regs[op.u_src]; continue;
-            case BB_OP_SUB64_RR_NF: regs[op.u_dst] -= regs[op.u_src]; continue;
-            case BB_OP_XOR64_RR_NF: regs[op.u_dst] ^= regs[op.u_src]; continue;
-            case BB_OP_AND64_RR_NF: regs[op.u_dst] &= regs[op.u_src]; continue;
-            case BB_OP_OR64_RR_NF:  regs[op.u_dst] |= regs[op.u_src]; continue;
-            case BB_OP_ADD64_RI_NF: regs[op.u_dst] += (uint64_t)(int64_t)op.imm32; continue;
-            case BB_OP_SUB64_RI_NF: regs[op.u_dst] -= (uint64_t)(int64_t)op.imm32; continue;
-            case BB_OP_XOR64_RI_NF: regs[op.u_dst] ^= (uint64_t)(int64_t)op.imm32; continue;
-            case BB_OP_AND64_RI_NF: regs[op.u_dst] &= (uint64_t)(int64_t)op.imm32; continue;
-            case BB_OP_OR64_RI_NF:  regs[op.u_dst] |= (uint64_t)(int64_t)op.imm32; continue;
-
-            // --- Flag-free 32-bit ALU (DFE-downgraded, zero-extends to 64-bit) ---
-            case BB_OP_ADD32_RR_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] + (uint32_t)regs[op.u_src]); continue;
-            case BB_OP_SUB32_RR_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] - (uint32_t)regs[op.u_src]); continue;
-            case BB_OP_XOR32_RR_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] ^ (uint32_t)regs[op.u_src]); continue;
-            case BB_OP_AND32_RR_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] & (uint32_t)regs[op.u_src]); continue;
-            case BB_OP_OR32_RR_NF:  regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] | (uint32_t)regs[op.u_src]); continue;
-            case BB_OP_ADD32_RI_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] + (uint32_t)op.imm32); continue;
-            case BB_OP_SUB32_RI_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] - (uint32_t)op.imm32); continue;
-            case BB_OP_XOR32_RI_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] ^ (uint32_t)op.imm32); continue;
-            case BB_OP_AND32_RI_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] & (uint32_t)op.imm32); continue;
-            case BB_OP_OR32_RI_NF:  regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] | (uint32_t)op.imm32); continue;
-
-            // --- Flag-free INC / DEC / SHIFT (DFE-downgraded) ---
-            case BB_OP_INC64_R_NF:  regs[op.u_dst] += 1ULL; continue;
-            case BB_OP_DEC64_R_NF:  regs[op.u_dst] -= 1ULL; continue;
-            case BB_OP_INC32_R_NF:  regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] + 1U); continue;
-            case BB_OP_DEC32_R_NF:  regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] - 1U); continue;
-            case BB_OP_SHL64_RI_NF: regs[op.u_dst] <<= op.u_src; continue;
-            case BB_OP_SHR64_RI_NF: regs[op.u_dst] >>= op.u_src; continue;
-            case BB_OP_SAR64_RI_NF: regs[op.u_dst] = (uint64_t)((int64_t)regs[op.u_dst] >> op.u_src); continue;
-            case BB_OP_SHL32_RI_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] << op.u_src); continue;
-            case BB_OP_SHR32_RI_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] >> op.u_src); continue;
-            case BB_OP_SAR32_RI_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((int32_t)(uint32_t)regs[op.u_dst] >> op.u_src); continue;
-            case BB_OP_IMUL64_RR_NF: regs[op.u_dst] *= regs[op.u_src]; continue;
-            case BB_OP_IMUL32_RR_NF: regs[op.u_dst] = (uint64_t)(uint32_t)((uint32_t)regs[op.u_dst] * (uint32_t)regs[op.u_src]); continue;
-
-            // --- Full-flag 64-bit / 32-bit ALU, INC/DEC, SHIFT & TEST ---
-            case BB_OP_ALU64_RR:
-                cpu_executor_apply_alu64(ctx, op.u_op, op.u_dst, regs[op.u_dst], regs[op.u_src]);
-                continue;
-            case BB_OP_ALU64_RI:
-                cpu_executor_apply_alu64(ctx, op.u_op, op.u_dst, regs[op.u_dst], (uint64_t)(int64_t)op.imm32);
-                continue;
-            case BB_OP_ALU32_RR:
-                cpu_executor_apply_alu32(ctx, op.u_op, op.u_dst, (uint32_t)regs[op.u_dst], (uint32_t)regs[op.u_src]);
-                continue;
-            case BB_OP_ALU32_RI:
-                cpu_executor_apply_alu32(ctx, op.u_op, op.u_dst, (uint32_t)regs[op.u_dst], (uint32_t)op.imm32);
-                continue;
-            case BB_OP_INC64_R: {
-                const uint64_t res = regs[op.u_dst] + 1ULL;
-                regs[op.u_dst] = res;
-                cpu_set_flags_inc64(ctx, res);
-                continue;
-            }
-            case BB_OP_DEC64_R: {
-                const uint64_t dst = regs[op.u_dst];
-                const uint64_t res = dst - 1ULL;
-                regs[op.u_dst] = res;
-                cpu_set_flags_dec64(ctx, dst, res);
-                continue;
-            }
-            case BB_OP_INC32_R: {
-                const uint32_t res = (uint32_t)regs[op.u_dst] + 1U;
-                regs[op.u_dst] = (uint64_t)res;
-                cpu_set_flags_inc32(ctx, res);
-                continue;
-            }
-            case BB_OP_DEC32_R: {
-                const uint32_t dst = (uint32_t)regs[op.u_dst];
-                const uint32_t res = dst - 1U;
-                regs[op.u_dst] = (uint64_t)res;
-                cpu_set_flags_dec32(ctx, dst, res);
-                continue;
-            }
-            case BB_OP_SHIFT64_RI:
-                cpu_apply_shift64_const(ctx, op.u_op, op.u_dst, op.u_src);
-                continue;
-            case BB_OP_SHIFT32_RI:
-                cpu_apply_shift32_const(ctx, op.u_op, op.u_dst, op.u_src);
-                continue;
-            case BB_OP_IMUL64_RR: {
-                __int64 hi = 0;
-                const __int64 lo = _mul128((__int64)regs[op.u_dst], (__int64)regs[op.u_src], &hi);
-                regs[op.u_dst] = (uint64_t)lo;
-                if (hi != (lo >> 63)) ctx->rflags |= (RFLAGS_CF | RFLAGS_OF);
-                else ctx->rflags &= ~(RFLAGS_CF | RFLAGS_OF);
-                continue;
-            }
-            case BB_OP_IMUL32_RR: {
-                const int64_t prod = (int64_t)(int32_t)regs[op.u_dst] * (int64_t)(int32_t)regs[op.u_src];
-                const int32_t res = (int32_t)prod;
-                regs[op.u_dst] = (uint64_t)(uint32_t)res;
-                if (prod != (int64_t)res) ctx->rflags |= (RFLAGS_CF | RFLAGS_OF);
-                else ctx->rflags &= ~(RFLAGS_CF | RFLAGS_OF);
-                continue;
-            }
-            case BB_OP_TEST64_RR:
-                cpu_set_flags_logic64(ctx, regs[op.u_dst] & regs[op.u_src]);
-                continue;
-            case BB_OP_TEST32_RR:
-                cpu_set_flags_logic32(ctx, (uint32_t)regs[op.u_dst] & (uint32_t)regs[op.u_src]);
-                continue;
-
-            // --- Register MOV, MOVZX, NOT, CMOVcc & LEA ---
-            case BB_OP_MOV64_RR:    regs[op.u_dst] = regs[op.u_src]; continue;
-            case BB_OP_MOV32_RR:    regs[op.u_dst] = (uint64_t)(uint32_t)regs[op.u_src]; continue;
-            case BB_OP_MOV32_RI:    regs[op.u_dst] = (uint64_t)(uint32_t)op.imm32; continue;
-            case BB_OP_MOV64_RI32:  regs[op.u_dst] = (uint64_t)(int64_t)op.imm32; continue;
-            case BB_OP_MOVSXD_RR:   regs[op.u_dst] = (uint64_t)(int64_t)(int32_t)regs[op.u_src]; continue;
-            case BB_OP_MOVZX8_RR:   regs[op.u_dst] = (uint64_t)(uint8_t)regs[op.u_src]; continue;
-            case BB_OP_MOVZX16_RR:  regs[op.u_dst] = (uint64_t)(uint16_t)regs[op.u_src]; continue;
-            case BB_OP_NOT64_R:     regs[op.u_dst] = ~regs[op.u_dst]; continue;
-            case BB_OP_NOT32_R:     regs[op.u_dst] = (uint64_t)(uint32_t)(~(uint32_t)regs[op.u_dst]); continue;
-            case BB_OP_CMOVCC64_RR:
-                if (cpu_executor_eval_jcc_condition(ctx->rflags, op.u_op)) regs[op.u_dst] = regs[op.u_src];
-                continue;
-            case BB_OP_CMOVCC32_RR:
-                regs[op.u_dst] = cpu_executor_eval_jcc_condition(ctx->rflags, op.u_op)
-                    ? (uint64_t)(uint32_t)regs[op.u_src]
-                    : (uint64_t)(uint32_t)regs[op.u_dst];
-                continue;
-            case BB_OP_LEA64_DISP:  regs[op.u_dst] = regs[op.u_src] + (uint64_t)(int64_t)op.imm32; continue;
-            case BB_OP_LEA64_SIB:   regs[op.u_dst] = regs[op.u_src] + (regs[op.sib_index] << op.sib_scale) + (uint64_t)(int64_t)op.imm32; continue;
-            case BB_OP_LEA64_RIP:   regs[op.u_dst] = start_rip + op.rip_off + op.length + (uint64_t)(int64_t)op.imm32; continue;
-
-            // --- Commit-on-Success Memory & Stack (L0 Micro-TLB accelerated) ---
-            case BB_OP_MOV64_LOAD: {
-                const uint64_t addr = regs[op.u_src] + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) && (off <= 0xFF8ULL)) {
-                    regs[op.u_dst] = *reinterpret_cast<const uint64_t __unaligned*>(tlb_r_host + off);
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint64_t val = read_memory_qword(ctx, addr);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[op.u_dst] = val;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_read(addr);
-                }
-                continue;
-            }
-            case BB_OP_MOV64_LOAD_SIB: {
-                const uint64_t addr = regs[op.u_src] + (regs[op.sib_index] << op.sib_scale) + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) && (off <= 0xFF8ULL)) {
-                    regs[op.u_dst] = *reinterpret_cast<const uint64_t __unaligned*>(tlb_r_host + off);
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint64_t val = read_memory_qword(ctx, addr);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[op.u_dst] = val;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_read(addr);
-                }
-                continue;
-            }
-            case BB_OP_MOV64_STORE: {
-                const uint64_t addr = regs[op.u_dst] + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_w_page) && (off <= 0xFF8ULL)) {
-                    *reinterpret_cast<uint64_t __unaligned*>(tlb_w_host + off) = regs[op.u_src];
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                write_memory_qword(ctx, addr, regs[op.u_src]);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_write(addr, false);
-                }
-                if (mm_get_page_code_version(mem_mgr, start_rip) != ver || should_yield_for_dyn_hook()) {
-                    ctx->rip = start_rip + op.rip_off + op.length;
-                    executed += (size_t)(i + 1);
-                    prev_bb = NULL;
-                    has_hint = false;
-                    exited_early = true;
-                    break;
-                }
-                continue;
-            }
-            case BB_OP_MOV64_STORE_SIB: {
-                const uint64_t addr = regs[op.u_dst] + (regs[op.sib_index] << op.sib_scale) + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_w_page) && (off <= 0xFF8ULL)) {
-                    *reinterpret_cast<uint64_t __unaligned*>(tlb_w_host + off) = regs[op.u_src];
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                write_memory_qword(ctx, addr, regs[op.u_src]);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_write(addr, false);
-                }
-                if (mm_get_page_code_version(mem_mgr, start_rip) != ver || should_yield_for_dyn_hook()) {
-                    ctx->rip = start_rip + op.rip_off + op.length;
-                    executed += (size_t)(i + 1);
-                    prev_bb = NULL;
-                    has_hint = false;
-                    exited_early = true;
-                    break;
-                }
-                continue;
-            }
-            case BB_OP_MOV32_LOAD: {
-                const uint64_t addr = regs[op.u_src] + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) && (off <= 0xFFCULL)) {
-                    regs[op.u_dst] = (uint64_t)(*reinterpret_cast<const uint32_t __unaligned*>(tlb_r_host + off));
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint32_t val = read_memory_dword(ctx, addr);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[op.u_dst] = (uint64_t)val;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else if (off <= 0xFFCULL) {
-                    try_fill_l0_read(addr);
-                }
-                continue;
-            }
-            case BB_OP_MOV32_STORE: {
-                const uint64_t addr = regs[op.u_dst] + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_w_page) && (off <= 0xFFCULL)) {
-                    *reinterpret_cast<uint32_t __unaligned*>(tlb_w_host + off) = (uint32_t)regs[op.u_src];
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                write_memory_dword(ctx, addr, (uint32_t)regs[op.u_src]);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                }
-                else if (off <= 0xFFCULL) {
-                    try_fill_l0_write(addr, false);
-                }
-                if (mm_get_page_code_version(mem_mgr, start_rip) != ver || should_yield_for_dyn_hook()) {
-                    ctx->rip = start_rip + op.rip_off + op.length;
-                    executed += (size_t)(i + 1);
-                    prev_bb = NULL;
-                    has_hint = false;
-                    exited_early = true;
-                    break;
-                }
-                continue;
-            }
-            case BB_OP_ALU64_LOAD: {
-                const uint64_t addr = regs[op.u_src] + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) && (off <= 0xFF8ULL)) {
-                    const uint64_t rhs = *reinterpret_cast<const uint64_t __unaligned*>(tlb_r_host + off);
-                    cpu_executor_apply_alu64(ctx, op.u_op, op.u_dst, regs[op.u_dst], rhs);
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint64_t rhs = read_memory_qword(ctx, addr);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                cpu_executor_apply_alu64(ctx, op.u_op, op.u_dst, regs[op.u_dst], rhs);
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_read(addr);
-                }
-                continue;
-            }
-            case BB_OP_ALU64_LOAD_NF: {
-                const uint64_t addr = regs[op.u_src] + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                uint64_t rhs;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) && (off <= 0xFF8ULL)) {
-                    rhs = *reinterpret_cast<const uint64_t __unaligned*>(tlb_r_host + off);
-                }
-                else {
-                    ctx->rip = start_rip + op.rip_off;
-                    rhs = read_memory_qword(ctx, addr);
-                    if (cpu_has_exception(ctx)) {
-                        *io_executed = executed + i;
-                        return CPU_STEP_EXCEPTION;
-                    }
-                    if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                        tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    }
-                    else if (off <= 0xFF8ULL) {
-                        try_fill_l0_read(addr);
-                    }
-                }
-                switch (op.u_op) {
-                case DECODED_ALU_ADD: regs[op.u_dst] += rhs; break;
-                case DECODED_ALU_SUB: regs[op.u_dst] -= rhs; break;
-                case DECODED_ALU_XOR: regs[op.u_dst] ^= rhs; break;
-                case DECODED_ALU_AND: regs[op.u_dst] &= rhs; break;
-                case DECODED_ALU_OR:  regs[op.u_dst] |= rhs; break;
-                default: break;
-                }
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0 && should_yield_for_dyn_hook()) {
-                    ctx->rip = start_rip + op.rip_off + op.length;
-                    *io_executed = executed + i + 1;
-                    return CPU_STEP_OK;
-                }
-                continue;
-            }
-            case BB_OP_PUSH_R64: {
-                const uint64_t new_rsp = regs[REG_RSP] - 8ULL;
-                const uint64_t off = new_rsp & 0xFFFULL;
-                if (((new_rsp & CPUEAXH_PAGE_MASK) == tlb_s_page) && (off <= 0xFF8ULL)) {
-                    const uint64_t src_val = regs[op.u_src];
-                    *reinterpret_cast<uint64_t __unaligned*>(tlb_s_host + off) = src_val;
-                    regs[REG_RSP] = new_rsp;
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                write_memory_qword(ctx, new_rsp, regs[op.u_src]);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[REG_RSP] = new_rsp;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_write(new_rsp, true);
-                }
-                if (mm_get_page_code_version(mem_mgr, start_rip) != ver || should_yield_for_dyn_hook()) {
-                    ctx->rip = start_rip + op.rip_off + op.length;
-                    executed += (size_t)(i + 1);
-                    prev_bb = NULL;
-                    has_hint = false;
-                    exited_early = true;
-                    break;
-                }
-                continue;
-            }
-            case BB_OP_POP_R64: {
-                const uint64_t old_rsp = regs[REG_RSP];
-                const uint64_t off = old_rsp & 0xFFFULL;
-                if (((old_rsp & CPUEAXH_PAGE_MASK) == tlb_s_page) && (off <= 0xFF8ULL)) {
-                    const uint64_t val = *reinterpret_cast<const uint64_t __unaligned*>(tlb_s_host + off);
-                    regs[REG_RSP] = old_rsp + 8ULL;
-                    regs[op.u_dst] = val;
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint64_t val = read_memory_qword(ctx, old_rsp);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[REG_RSP] = old_rsp + 8ULL;
-                regs[op.u_dst] = val;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_write(old_rsp, true);
-                }
-                continue;
-            }
-
-            case BB_OP_MOV64_LOAD_RIP: {
-                const uint64_t addr = start_rip + op.rip_off + op.length + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) && (off <= 0xFF8ULL)) {
-                    regs[op.u_dst] = *reinterpret_cast<const uint64_t __unaligned*>(tlb_r_host + off);
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint64_t val = read_memory_qword(ctx, addr);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[op.u_dst] = val;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_read(addr);
-                }
-                continue;
-            }
-            case BB_OP_MOV64_STORE_RIP: {
-                const uint64_t addr = start_rip + op.rip_off + op.length + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_w_page) && (off <= 0xFF8ULL)) {
-                    *reinterpret_cast<uint64_t __unaligned*>(tlb_w_host + off) = regs[op.u_src];
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                write_memory_qword(ctx, addr, regs[op.u_src]);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                }
-                else if (off <= 0xFF8ULL) {
-                    try_fill_l0_write(addr, false);
-                }
-                if (mm_get_page_code_version(mem_mgr, start_rip) != ver || should_yield_for_dyn_hook()) {
-                    ctx->rip = start_rip + op.rip_off + op.length;
-                    executed += (size_t)(i + 1);
-                    prev_bb = NULL;
-                    has_hint = false;
-                    exited_early = true;
-                    break;
-                }
-                continue;
-            }
-            case BB_OP_MOV32_LOAD_RIP: {
-                const uint64_t addr = start_rip + op.rip_off + op.length + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) && (off <= 0xFFCULL)) {
-                    regs[op.u_dst] = (uint64_t)(*reinterpret_cast<const uint32_t __unaligned*>(tlb_r_host + off));
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint32_t val = read_memory_dword(ctx, addr);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[op.u_dst] = (uint64_t)val;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else if (off <= 0xFFCULL) {
-                    try_fill_l0_read(addr);
-                }
-                continue;
-            }
-            case BB_OP_MOV32_STORE_RIP: {
-                const uint64_t addr = start_rip + op.rip_off + op.length + (uint64_t)(int64_t)op.imm32;
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_w_page) && (off <= 0xFFCULL)) {
-                    *reinterpret_cast<uint32_t __unaligned*>(tlb_w_host + off) = (uint32_t)regs[op.u_src];
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                write_memory_dword(ctx, addr, (uint32_t)regs[op.u_src]);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                }
-                else if (off <= 0xFFCULL) {
-                    try_fill_l0_write(addr, false);
-                }
-                if (mm_get_page_code_version(mem_mgr, start_rip) != ver || should_yield_for_dyn_hook()) {
-                    ctx->rip = start_rip + op.rip_off + op.length;
-                    executed += (size_t)(i + 1);
-                    prev_bb = NULL;
-                    has_hint = false;
-                    exited_early = true;
-                    break;
-                }
-                continue;
-            }
-            case BB_OP_MOVZX8_LOAD:
-            case BB_OP_MOVZX8_LOAD_SIB: {
-                uint64_t addr = regs[op.u_src] + (uint64_t)(int64_t)op.imm32;
-                if (op.kind == BB_OP_MOVZX8_LOAD_SIB) {
-                    addr += regs[op.sib_index] << op.sib_scale;
-                }
-                const uint64_t off = addr & 0xFFFULL;
-                if ((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) {
-                    regs[op.u_dst] = (uint64_t)tlb_r_host[off];
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint8_t val = read_memory_byte(ctx, addr);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[op.u_dst] = (uint64_t)val;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else {
-                    try_fill_l0_read(addr);
-                }
-                continue;
-            }
-            case BB_OP_MOVZX16_LOAD:
-            case BB_OP_MOVZX16_LOAD_SIB: {
-                uint64_t addr = regs[op.u_src] + (uint64_t)(int64_t)op.imm32;
-                if (op.kind == BB_OP_MOVZX16_LOAD_SIB) {
-                    addr += regs[op.sib_index] << op.sib_scale;
-                }
-                const uint64_t off = addr & 0xFFFULL;
-                if (((addr & CPUEAXH_PAGE_MASK) == tlb_r_page) && (off <= 0xFFEULL)) {
-                    regs[op.u_dst] = (uint64_t)(*reinterpret_cast<const uint16_t __unaligned*>(tlb_r_host + off));
-                    continue;
-                }
-                ctx->rip = start_rip + op.rip_off;
-                const uint16_t val = read_memory_word(ctx, addr);
-                if (cpu_has_exception(ctx)) {
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[op.u_dst] = (uint64_t)val;
-                if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                    tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    if (should_yield_for_dyn_hook()) {
-                        ctx->rip = start_rip + op.rip_off + op.length;
-                        *io_executed = executed + i + 1;
-                        return CPU_STEP_OK;
-                    }
-                }
-                else if (off <= 0xFFEULL) {
-                    try_fill_l0_read(addr);
-                }
-                continue;
-            }
-            case BB_OP_JMP_R64: {
-                const uint64_t target = regs[op.u_src];
-                if (!cpu_is_canonical_address(target)) {
-                    ctx->rip = start_rip + op.rip_off;
-                    raise_gp_ctx(ctx, 0);
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                ctx->rip = target;
-                ctx->last_inst_size = op.length;
-                executed += n;
-                prev_bb = NULL;
-                has_hint = false;
-                exited_early = true;
-                break;
-            }
-            case BB_OP_CALL_R64: {
-                const uint64_t op_rip = start_rip + op.rip_off;
-                const uint64_t next_rip = op_rip + op.length;
-                const uint64_t target = regs[op.u_src];
-                if (!cpu_is_canonical_address(target)) {
-                    ctx->rip = op_rip;
-                    raise_gp_ctx(ctx, 0);
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                const uint64_t new_rsp = regs[REG_RSP] - 8ULL;
-                const uint64_t off = new_rsp & 0xFFFULL;
-                if (((new_rsp & CPUEAXH_PAGE_MASK) == tlb_s_page) && (off <= 0xFF8ULL)) {
-                    *reinterpret_cast<uint64_t __unaligned*>(tlb_s_host + off) = next_rip;
-                }
-                else {
-                    ctx->rip = op_rip;
-                    write_memory_qword(ctx, new_rsp, next_rip);
-                    if (cpu_has_exception(ctx)) {
-                        *io_executed = executed + i;
-                        return CPU_STEP_EXCEPTION;
-                    }
-                    if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                        tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    }
-                    else if (off <= 0xFF8ULL) {
-                        try_fill_l0_write(new_rsp, true);
-                    }
-                }
-                regs[REG_RSP] = new_rsp;
-                ctx->rip = target;
-                ctx->last_inst_size = op.length;
-                executed += n;
-                prev_bb = NULL;
-                has_hint = false;
-                exited_early = true;
-                break;
-            }
-
-            // --- Block-terminating control flow ---
-            case BB_OP_JCC_LONG: {
-                const uint64_t next_rip = start_rip + op.rip_off + op.length;
-                const bool taken = cpu_executor_eval_jcc_condition(ctx->rflags, op.u_op);
-                const uint64_t dst_rip = taken ? (next_rip + (uint64_t)(int64_t)op.imm32) : next_rip;
-                if (!cpu_is_canonical_address(dst_rip)) {
-                    ctx->rip = start_rip + op.rip_off;
-                    raise_gp_ctx(ctx, 0);
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                ctx->rip = dst_rip;
-                ctx->last_inst_size = op.length;
-                executed += n;
-                has_hint = taken ? (bb->has_target != 0) : (bb->has_next != 0);
-                hint_idx = taken ? bb->target_idx : bb->next_idx;
-                prev_bb = has_hint ? NULL : bb;
-                prev_taken = taken;
-                exited_early = true;
-                break;
-            }
-            case BB_OP_JMP_LONG: {
-                const uint64_t next_rip = start_rip + op.rip_off + op.length;
-                const uint64_t dst_rip = next_rip + (uint64_t)(int64_t)op.imm32;
-                if (!cpu_is_canonical_address(dst_rip)) {
-                    ctx->rip = start_rip + op.rip_off;
-                    raise_gp_ctx(ctx, 0);
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                ctx->rip = dst_rip;
-                ctx->last_inst_size = op.length;
-                executed += n;
-                has_hint = bb->has_target != 0;
-                hint_idx = bb->target_idx;
-                prev_bb = has_hint ? NULL : bb;
-                prev_taken = true;
-                exited_early = true;
-                break;
-            }
-            case BB_OP_CALL_REL32: {
-                const uint64_t op_rip = start_rip + op.rip_off;
-                const uint64_t next_rip = op_rip + op.length;
-                const uint64_t target = next_rip + (uint64_t)(int64_t)op.imm32;
-                if (!cpu_is_canonical_address(target)) {
-                    ctx->rip = op_rip;
-                    raise_gp_ctx(ctx, 0);
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                const uint64_t new_rsp = regs[REG_RSP] - 8ULL;
-                const uint64_t off = new_rsp & 0xFFFULL;
-                if (((new_rsp & CPUEAXH_PAGE_MASK) == tlb_s_page) && (off <= 0xFF8ULL)) {
-                    *reinterpret_cast<uint64_t __unaligned*>(tlb_s_host + off) = next_rip;
-                }
-                else {
-                    ctx->rip = op_rip;
-                    write_memory_qword(ctx, new_rsp, next_rip);
-                    if (cpu_has_exception(ctx)) {
-                        *io_executed = executed + i;
-                        return CPU_STEP_EXCEPTION;
-                    }
-                    if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                        tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    }
-                    else if (off <= 0xFF8ULL) {
-                        try_fill_l0_write(new_rsp, true);
-                    }
-                }
-                regs[REG_RSP] = new_rsp;
-                ctx->rip = target;
-                ctx->last_inst_size = op.length;
-                executed += n;
-                has_hint = bb->has_target != 0;
-                hint_idx = bb->target_idx;
-                prev_bb = has_hint ? NULL : bb;
-                prev_taken = true;
-                exited_early = true;
-                break;
-            }
-            case BB_OP_RET_NEAR64: {
-                const uint64_t op_rip = start_rip + op.rip_off;
-                const uint64_t old_rsp = regs[REG_RSP];
-                const uint64_t off = old_rsp & 0xFFFULL;
-                uint64_t target;
-                if (((old_rsp & CPUEAXH_PAGE_MASK) == tlb_s_page) && (off <= 0xFF8ULL)) {
-                    target = *reinterpret_cast<const uint64_t __unaligned*>(tlb_s_host + off);
-                }
-                else {
-                    ctx->rip = op_rip;
-                    target = read_memory_qword(ctx, old_rsp);
-                    if (cpu_has_exception(ctx)) {
-                        *io_executed = executed + i;
-                        return CPU_STEP_EXCEPTION;
-                    }
-                    if ((ctx->active_hook_mask & mem_cb_mask) != 0) {
-                        tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                    }
-                    else if (off <= 0xFF8ULL) {
-                        try_fill_l0_write(old_rsp, true);
-                    }
-                }
-                if (!cpu_is_canonical_address(target)) {
-                    ctx->rip = op_rip;
-                    raise_gp_ctx(ctx, 0);
-                    *io_executed = executed + i;
-                    return CPU_STEP_EXCEPTION;
-                }
-                regs[REG_RSP] = old_rsp + 8ULL;
-                ctx->rip = target;
-                ctx->last_inst_size = op.length;
-                executed += n;
-                prev_bb = NULL;
-                has_hint = false;
-                exited_early = true;
-                break;
-            }
-
-            // --- General fallback ---
-            default: {
-                const uint64_t op_rip = start_rip + op.rip_off;
-                ctx->rip = op_rip;
-                InstCacheEntry* const ic_entry = &ic_slots[op.ic_slot_idx];
-                int st;
-                if (ic_entry->tag == op_rip && ic_entry->version == ver && ic_entry->mode.bits == mode.bits) {
-                    st = cpu_step_dispatch_decoded(ctx, &ic_entry->decoded, op_rip);
-                }
-                else {
-                    st = cpu_step_with_prefetch(ctx, NULL, 0);
-                }
-                tlb_s_page = tlb_r_page = tlb_w_page = 1ULL;
-                if (st != CPU_STEP_OK) {
-                    *io_executed = executed + i;
-                    return st;
-                }
-                if (mm_get_page_code_version(mem_mgr, start_rip) != ver ||
-                    should_yield_for_dyn_hook()) {
-                    executed += (size_t)(i + 1);
-                    prev_bb = NULL;
-                    has_hint = false;
-                    exited_early = true;
-                    break;
-                }
-                continue;
-            }
-            } // switch
-
-            if (exited_early) {
-                break;
-            }
-        } // for ops
-
-        if (!exited_early) {
-            executed += n;
-            if (!bb->ends_with_branch) {
-                ctx->rip = bb->end_rip;
-                has_hint = bb->has_next != 0;
-                hint_idx = bb->next_idx;
-                prev_bb = has_hint ? NULL : bb;
-                prev_taken = false;
-            }
-            else {
-                prev_bb = NULL;
-                has_hint = false;
-            }
-        }
-
-        // If a memory hook callback dynamically installed a code/fetch hook
-        // or escape during the block, yield back to the outer loop immediately.
-        if (should_yield_for_dyn_hook()) {
-            *io_executed = executed;
-            return CPU_STEP_OK;
-        }
-    }
-#endif // _M_X64
 }
 
 int cpu_step(CPU_CONTEXT* ctx) {
