@@ -8,7 +8,7 @@
 
 `Cpueaxh` is a lightweight, fully dependency-free `x86-64` CPU emulation library with innovative support for emulating execution directly inside the current process memory space.
 
-***This project is under active development. It currently supports common x64 instructions, SSE, SSE2, AVX, AVX2, and a small subset of other instruction sets. The goal is to eventually support the full x86-64 instruction set, including Heaven's Gate transitions. Stay tuned, and issues and contributions are very welcome.***
+***This project is under active development. It currently supports 64-bit x86-64 and 32-bit compatibility mode (including Heaven's Gate transitions), x87 FPU, MMX, SSE through SSE4.2, AVX/AVX2/FMA3, AVX-512 (F/BW/DQ/VL), BMI1/BMI2/ADX/AES-NI/VAES/PCLMULQDQ/SHA-NI, as well as optional 4-level paging and privileged system-mode execution capable of booting a real 64-bit Linux kernel. Issues and contributions are very welcome.***
 
 The project is designed to provide:
 - a core execution engine that can be embedded directly in user-mode or kernel/driver-side projects.
@@ -37,7 +37,7 @@ All exported APIs use the `cpueaxh_*` naming convention and can be called direct
 ### 2. Static library form
 The core project [cpueaxh/cpueaxh.vcxproj](cpueaxh/cpueaxh.vcxproj) builds as a static library, making integration straightforward.
 
-### 3. Two memory modes
+### 3. Three memory modes
 - `CPUEAXH_MEMORY_MODE_GUEST`
   - memory must be mapped explicitly by the user.
   - usage is intentionally close to Unicorn.
@@ -123,25 +123,22 @@ The escape mechanism currently supports dispatch for these instruction classes:
 
 Multiple escape callbacks may be registered per instruction class with independent address ranges and are dispatched in registration order (supporting chained `PASSTHROUGH` and dynamic add/delete inside callbacks).
 
-### 8. Pure-interpreter BasicBlock cache, DFE & memory efficiency
-- **Zero-JIT / HVCI & kernel safe**: allocates no executable memory or shellcode; works identically in user mode (`cpueaxh`) and Windows kernel mode (`kcpueaxh`).
-- **BasicBlock cache + Dead-Flag Elimination (DFE)**: compiles straight-line hot x86-64 sequences into compact micro-ops packed in a shared Arena pool, with intra-block DFE, direct block chaining, and a register-resident L0 Micro-TLB.
-- **Demand-zero paged Guest memory**: `cpueaxh_mem_map()` allocates 4KB pages lazily on first write and transfers page ownership with zero memcpy on `cpueaxh_mem_protect()` / `cpueaxh_mem_unmap()` splits.
+### 8. Zero-JIT BasicBlock engine, FastTLB & memory efficiency
+- **Zero-JIT / HVCI & kernel safe**: allocates no executable memory or shellcode; works identically in Windows user mode (`cpueaxh`), Windows kernel mode (`kcpueaxh`), and Linux/POSIX user mode.
+- **Dual-backend BasicBlock dispatcher**: compiles straight-line hot x86-64 sequences into compact micro-ops packed in a shared Arena pool with intra-block Dead-Flag Elimination (DFE), 8 fused `CMP/TEST/DEC + JCC` macro-ops, forward-`JMP` superblock chaining, and physical-tagged code cache + `MOV CR3` Global-page TLB retention. Uses a static MASM64 direct-threaded dispatcher (`bb_dispatch.asm`) on MSVC x64 and a unified portable pure-C++ dispatcher (`cpueaxh_bb_exec_cpp`) on Linux/GCC/Clang/non-x64 platforms.
+- **64-entry Addend FastTLB & bulk string ops**: register-resident read/write FastTLB (`fast_tlb_r` / `fast_tlb_w`) for single-addend host page access, plus page-bulk `REP MOVS/STOS` acceleration with exact overlap and SMC handling.
+- **Demand-zero paged Guest memory**: `cpueaxh_mem_map()` allocates 4 KB pages lazily on first write and transfers page ownership with zero `memcpy` on `cpueaxh_mem_protect()` / `cpueaxh_mem_unmap()` splits.
 - **Configurable cache profiles & lazy allocation**: `cpueaxh_open()` stays ~35 KB until first execution; callers can select `CPUEAXH_CACHE_PROFILE_TINY` (~133 KB), `DEFAULT` (~427 KB), `PERF` (~819 KB), or `NONE`, reclaim cache pools via `cpueaxh_cache_trim()`, and inspect live usage with `cpueaxh_mem_stats()`.
 - **Optional kernel PagedPool**: define `CPUEAXH_KERNEL_PAGED_POOL` for `PASSIVE_LEVEL` kernel callers (defaults to `NonPagedPoolNx`).
 
 ### 9. Full public x86 context structure
 The public `cpueaxh_x86_context` includes:
-- GPRs
-- `RIP`
-- `RFLAGS`
-- `XMM` and upper `YMM` state
-- `MMX`
-- `MXCSR`
-- segment registers
-- `GDTR/LDTR`
-- `CPL`
-- current exception state
+- GPRs, `RIP`, `RFLAGS`
+- `XMM`, upper `YMM`, upper `ZMM` (AVX-512), and `opmask` (`k0`-`k7`)
+- `MMX`, `MXCSR`, and x87 FPU state
+- segment registers, `GDTR`/`LDTR`/`IDTR`/`TR`
+- control, debug, and system MSRs (`CR0`/`CR2`/`CR3`/`CR4`/`CR8`, `DR0`-`DR7`, `EFER`/`STAR`/`LSTAR`/`CSTAR`/`SFMASK`/`FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE`)
+- `CPL` and current exception state
 
 This is useful for host mode, escape callbacks, debugging, and state synchronization.
 
@@ -157,102 +154,48 @@ Implemented components include:
 - hook and escape dispatch
 
 ### Major implemented instruction groups
-The project already contains a large set of commonly used integer, control-flow, string, bit-manipulation, SSE, AVX, and AVX2 instructions under [cpueaxh/instructions](cpueaxh/instructions).
+The project contains a broad set of integer, bit-manipulation, control-flow, string, x87, SIMD, cryptographic, and privileged x86-64 instructions under [cpueaxh/instructions](cpueaxh/instructions) and [cpueaxh/cpu](cpueaxh/cpu).
 
 Major coverage includes:
 
-- Data movement
-  - `mov`
-  - `movsx`
-  - `movzx`
-  - `movsxd`
-  - `lea`
-  - `xchg`
-  - `xadd`
-  - `cmpxchg`
-  - `cmpxchg8b/16b`
+- Data movement & 32-bit compatibility
+  - `mov`, `movsx`, `movzx`, `movsxd`, `movbe`, `lea`, `xchg`, `xadd`, `cmpxchg`, `cmpxchg8b/16b`
+  - 32-bit compatibility mode (`CPUEAXH_MODE_COMPAT32`) and Heaven's Gate far jumps / far returns
 
-- Integer arithmetic and logic
-  - `add`
-  - `adc`
-  - `sub`
-  - `sbb`
-  - `imul`
-  - `mul`
-  - `idiv`
-  - `div`
-  - `inc`
-  - `dec`
-  - `neg`
-  - `not`
-  - `and`
-  - `or`
-  - `xor`
-  - `test`
-  - `cmp`
+- Integer arithmetic, logic & bit manipulation
+  - `add`, `adc`, `sub`, `sbb`, `imul`, `mul`, `idiv`, `div`, `inc`, `dec`, `neg`, `not`, `and`, `or`, `xor`, `test`, `cmp`
+  - `shl`, `shr`, `sar`, `shld`, `shrd`, `rol`, `ror`, `rcl`, `rcr`
+  - `bt`, `bts`, `btr`, `btc`, `bsf`, `bsr`, `bswap`, `popcnt`, `lzcnt`, `tzcnt`, `crc32`
+  - `BMI1` (`andn`, `bextr`, `blsi`, `blsmsk`, `blsr`), `BMI2` (`bzhi`, `mulx`, `pdep`, `pext`, `rorx`, `sarx`, `shlx`, `shrx`), `ADX` (`adcx`, `adox`)
 
-- Shifts and bit test operations
-  - `shl`
-  - `shr`
-  - `sar`
-  - `rol`
-  - `ror`
-  - `bt`
-  - `bsf`
-  - `bswap`
-
-- Control flow
-  - `jmp`
-  - `jcc`
-  - `call`
-  - `ret`
-  - `setcc`
-  - `cmovcc`
-
-- Stack and flags
-  - `push`
-  - `pop`
-  - `pushf`
-  - `lahf`
-  - `enter`
-  - `leave`
+- Control flow, stack & flags
+  - `jmp`, `jcc`, `call`, `ret`, `setcc`, `cmovcc`, `loop`/`loope`/`loopne`, `jrcxz`
+  - `push`, `pop`, `pushf`/`popf`, `lahf`/`sahf`, `enter`, `leave`
 
 - String instructions
-  - `movs`
-  - `stos`
-  - `lods`
-  - `cmps`
-  - `scas`
-  - `rep`
+  - `movs`, `stos`, `lods`, `cmps`, `scas`, `rep`/`repe`/`repne`
 
-- System, timing, and processor information
-  - `cpuid`
-  - `rdtsc`
-  - `rdtscp`
-  - `xgetbv`
-  - `rdrand`
+- x87 FPU & MMX
+  - common x87 stack/arithmetic/comparison/conversion instructions (`fld`/`fst`/`fstp`, `fadd`/`fsub`/`fmul`/`fdiv`, `fcom`/`fucom`, `fxsave`/`fxrstor`, `fnstcw`/`fldcw`/`fnstsw`, etc.)
+  - `MMX` integer and conversion instructions
 
-- SSE / SSE2 / AVX / partial AVX2
-  - `movups`
-  - `movaps`
-  - `movss`
-  - `movd`
-  - `movq`
-  - `movdq`
-  - `pshufd`
-  - `vinsertf128`
-  - multiple `sse_*` groups
-  - multiple `sse2_*` groups
-  - `punpcklbw`
-  - `punpcklwd`
-  - `punpckldq`
-  - `punpcklqdq`
-  - `pcmpistrm`
-  - `pcmpistri`
-  - `pcmpestrm`
-  - `pcmpestri`
-  - multiple VEX-encoded `AVX` groups
-  - part of `AVX2`
+- SSE / SSE2 / SSE3 / SSSE3 / SSE4.1 / SSE4.2
+  - scalar and packed single/double movement, arithmetic, math, shuffle, unpack, convert, compare, blend, and rounding (`roundss`/`roundsd`/`roundps`/`roundpd`)
+  - string comparison (`pcmpistrm`, `pcmpistri`, `pcmpestrm`, `pcmpestri`) and integer/dot-product extensions
+
+- AVX / AVX2 / FMA3 / AVX-512
+  - VEX-encoded 128-bit and 256-bit `AVX` & `AVX2` arithmetic, logic, shuffle, permute, broadcast, blend, gather, and masked load/store
+  - `FMA3` fused multiply-add instructions
+  - EVEX-encoded `AVX-512F/BW/DQ/VL` (512-bit `ZMM0`-`ZMM31` and `k0`-`k7` opmask operations)
+
+- Crypto & hash extensions
+  - `AES-NI` and `VAES` (`aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aesimc`, `aeskeygenassist` and VEX 128/256-bit variants)
+  - `PCLMULQDQ` / `VPCLMULQDQ`
+  - `SHA-NI` (`sha1*`, `sha256*`)
+
+- System, timing & privileged instructions
+  - `cpuid`, `rdtsc`, `rdtscp`, `xgetbv`, `rdrand`, `rdseed`
+  - `mov crx/drx`, `rdmsr`, `wrmsr`, `lgdt`, `lidt`, `lldt`, `ltr`, `sgdt`, `sidt`, `swapgs`, `cli`, `sti`, `invlpg`, `syscall`, `sysretq`, `iretq`, `hlt`, `in`/`out`/`ins`/`outs`
 
 ## Repository layout
 
@@ -275,12 +218,12 @@ Major coverage includes:
 
 ## Public API overview
 
-### Engine lifecycle
-- `cpueaxh_open()`
+### Engine lifecycle & modes
+- `cpueaxh_open()` (`CPUEAXH_MODE_64`, `CPUEAXH_MODE_COMPAT32`)
 - `cpueaxh_close()`
-
-### Memory mode
-- `cpueaxh_set_memory_mode()`
+- `cpueaxh_set_memory_mode()` (`CPUEAXH_MEMORY_MODE_GUEST`, `CPUEAXH_MEMORY_MODE_HOST`, `CPUEAXH_MEMORY_MODE_PAGING`)
+- `cpueaxh_set_system_mode()`
+- `cpueaxh_irq_inject()`
 
 ### Memory management
 - `cpueaxh_mem_map()`
@@ -329,9 +272,10 @@ Major coverage includes:
 - `cpueaxh_cache_trim()`
 - `cpueaxh_mem_stats()`
 
-### Exception query
+### Exception query & injection
 - `cpueaxh_code_exception()`
 - `cpueaxh_error_code_exception()`
+- `cpueaxh_exception_raise()`
 
 ## Quick example
 
@@ -384,23 +328,29 @@ The kernel sample is located in [kexample/main.cpp](kexample/main.cpp). It demon
 
 ## Build
 
-Recommended environment:
-- Windows
-- Visual Studio 2022
-- MSVC v143
-- x64
-- WDK / KMDF if you want to build [kexample](kexample)
+### Windows (User Mode & Kernel Mode)
+- Visual Studio 2022 / 2026 (`v143` / `v145`), x64
+- WDK / KMDF if you want to build [kcpueaxh](kcpueaxh) and [kexample](kexample)
 
 Open [cpueaxh.sln](cpueaxh.sln) and build the solution.
 
+### Linux / POSIX (GCC / Clang)
+The core library builds natively on Linux with zero external dependencies, zero `<intrin.h>` shim, and no mandatory `-maes`/`-mfma` compiler flags:
+
+```bash
+g++ -std=c++20 -O2 -Icpueaxh cpueaxh/cpueaxh.cpp cpueaxh/cpueaxh_core.cpp your_app.cpp -o your_app
+```
+
+On non-MSVC platforms (or when `-DCPUEAXH_USE_MASM_BB_DISPATCH=0` is defined), the engine automatically uses the unified pure-C++ BasicBlock + FastTLB dispatcher (`cpueaxh_bb_exec_cpp`).
+
 ## Verification & testing
 
-The [test](test) project implements a multi-suite adversarial verification framework combining real-silicon 3-way differential testing (native x86-64 CPU vs single-step interpreter vs BasicBlock+DFE) with 58,752 legacy ISA differential cases:
+The [test](test) project implements a multi-suite adversarial verification framework combining real-silicon 3-way differential testing (native x86-64 CPU vs single-step interpreter vs BasicBlock+DFE) with 58,752 legacy ISA differential cases (**115,062 total test cases** passing on Windows MSVC, plus Linux GCC 15 `ASan + UBSan + LSan` verification on `engine_runtime`):
 - `isa_boundaries`: sign/carry/overflow/NaN/shift/zero-extension corner cases
 - `decoder_limits`: 15-byte boundary, redundant prefixes, `LOCK` `#UD` rules, cross-page fetch
 - `fault_atomicity`: `#PF`/`#DE`/`#GP`/`#UD` rollback atomicity and split-page atomics
 - `bb_dfe_adversarial`: 3-way Silicon vs Single-Step vs BB+DFE differential fuzzer (`--fuzz-iters=N`)
-- `engine_runtime`: SMC, hook state machine, Host+Patch overlay, Escape chaining, demand-zero & cache trim
+- `engine_runtime`: SMC, hook state machine, Host+Patch overlay, Escape chaining, demand-zero & FastTLB coherency, null-page unmapped hooks, VAES/VPADDUSB decode, and cache trim
 
 Run `test.exe` (or filter with `--suite=<name> --skip-legacy --fuzz-iters=5000`).
 
@@ -411,11 +361,11 @@ This project is licensed under the [MIT License](LICENSE).
 ## Current project position
 
 This project currently fits best as a:
-- research-oriented or experimental `x86-64` emulator
+- research-oriented or production-embeddable zero-JIT `x86-64` emulator (Windows user mode, Windows kernel driver, and Linux)
 - Windows host analysis and instrumentation core
-- lightweight execution engine with Unicorn-like API design
+- lightweight execution engine with Unicorn-like API design and optional 4-level paging / privileged system-mode support
 
-It is not a complete Unicorn replacement and not a full system virtualization solution, but it already provides substantial user-mode execution, memory permission control, exception modeling, and host escape capabilities.
+It is not a full hardware virtualization solution, but it already provides broad user-mode and system-mode x86-64 execution, memory permission and page-table control, exception/IRQ modeling, and host escape capabilities.
 
 ## Acknowledgements
 

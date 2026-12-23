@@ -8,7 +8,7 @@
 
 `Cpueaxh` 是一个轻量、完全无依赖的 `x86-64` CPU 模拟库，支持直接在当前进程真实内存空间中进行执行模拟。
 
-***该项目仍在积极开发中。目前已支持 x64 下的常规指令、SSE、SSE2、AVX、AVX2，以及少量其他指令集。项目目标是最终支持完整的 x86-64 指令集，并支持 Heaven's Gate 跳转。敬请期待，也欢迎提交 issue 和贡献代码。***
+***该项目仍在积极开发中。目前已支持 64 位 x86-64 与 32 位兼容模式（含 Heaven's Gate 远跳转/返回）、x87 FPU、MMX、SSE 至 SSE4.2、AVX/AVX2/FMA3、AVX-512（F/BW/DQ/VL）、BMI1/BMI2/ADX/AES-NI/VAES/PCLMULQDQ/SHA-NI，以及可选的四级页表与系统模式（已可引导真实 64 位 Linux 内核进入串口 Shell）。欢迎提交 issue 和贡献代码。***
 
 该项目旨在提供：
 - 可直接嵌入用户态或内核/驱动侧项目的核心执行引擎。
@@ -37,7 +37,7 @@
 ### 2. 静态库形式
 核心项目 [cpueaxh/cpueaxh.vcxproj](cpueaxh/cpueaxh.vcxproj) 以静态库形式构建，便于集成。
 
-### 3. 两种内存模式
+### 3. 三种内存模式
 - `CPUEAXH_MEMORY_MODE_GUEST`
   - 需要由用户显式映射内存。
   - 使用方式有意设计为接近 Unicorn。
@@ -123,25 +123,22 @@ escape 的用途，是把模拟器中的特定指令转交给主机侧执行或�
 
 同一指令类别支持按不同地址区间注册多个 escape 回调，按注册顺序链式分发（支持 `PASSTHROUGH` 透传以及在回调中动态增删）。
 
-### 8. 纯解释器 BasicBlock 缓存、DFE 与内存优化
-- **零 JIT / 兼容 HVCI 与内核态**：不申请任何可执行内存或 shellcode，用户态（`cpueaxh`）与 Windows 内核态（`kcpueaxh`）共享同一套实现。
-- **BasicBlock 缓存 + 死标志消除（DFE）**：将热点直链 x86-64 指令编译为紧凑微指令并存入共享 Arena 池，配合块内 DFE、基本块直接链接与寄存器驻留 L0 Micro-TLB。
+### 8. 零 JIT BasicBlock 引擎、FastTLB 与内存优化
+- **零 JIT / 兼容 HVCI 与内核态**：不申请任何可执行内存或 shellcode，Windows 用户态（`cpueaxh`）、Windows 内核态（`kcpueaxh`）与 Linux/POSIX 用户态共享同一套核心实现。
+- **双后端 BasicBlock 分发器**：将热点直链 x86-64 指令编译为紧凑微指令并存入共享 Arena 池，配合块内死标志消除（DFE）、8 组 `CMP/TEST/DEC + JCC` 宏指令融合、正向 `JMP` 超级块合并，以及带物理页标签的代码缓存和 `MOV CR3` Global-Page TLB 保留。MSVC x64 下采用静态 MASM64 Direct-Threaded 分发器（`bb_dispatch.asm`），Linux/GCC/Clang 及非 x64 平台自动切换为统一纯 C++ 便携分发器（`cpueaxh_bb_exec_cpp`）。
+- **64 项 Addend FastTLB 与页批量字符串指令**：读/写分离的 64 项 FastTLB（`fast_tlb_r` / `fast_tlb_w`）单次加法直访宿主页，配合 `REP MOVS/STOS` 页批量快路径（保留精确重叠与 SMC 语义）。
 - **按 4KB 页延迟分配（Demand-Zero）**：`cpueaxh_mem_map()` 仅在首次写入时按页提交物理内存，`cpueaxh_mem_protect()` / `cpueaxh_mem_unmap()` 拆分区域时直接转移页指针所有权、零 `MEMCPY`。
 - **缓存懒分配与档位控制**：`cpueaxh_open()` 空闲占用仅 ~35 KB，首次执行时按需初始化；支持 `CPUEAXH_CACHE_PROFILE_TINY`（~133 KB）/ `DEFAULT`（~427 KB）/ `PERF`（~819 KB）/ `NONE`，可通过 `cpueaxh_cache_trim()` 主动回收缓存、通过 `cpueaxh_mem_stats()` 查询实时内存占用。
 - **内核可选 `PagedPool`**：默认使用 `NonPagedPoolNx`，`PASSIVE_LEVEL` 内核场景可定义 `CPUEAXH_KERNEL_PAGED_POOL` 切换至分页池。
 
 ### 9. 完整公开的 x86 上下文结构
 公共 `cpueaxh_x86_context` 包含：
-- GPR
-- `RIP`
-- `RFLAGS`
-- `XMM` 与高位 `YMM` 状态
-- `MMX`
-- `MXCSR`
-- 段寄存器
-- `GDTR/LDTR`
-- `CPL`
-- 当前异常状态
+- GPR、`RIP`、`RFLAGS`
+- `XMM`、高位 `YMM`、高位 `ZMM`（AVX-512）与 `opmask`（`k0`-`k7`）
+- `MMX`、`MXCSR` 与 x87 FPU 状态
+- 段寄存器、`GDTR`/`LDTR`/`IDTR`/`TR`
+- 控制/调试/系统 MSR 寄存器（`CR0`/`CR2`/`CR3`/`CR4`/`CR8`、`DR0`-`DR7`、`EFER`/`STAR`/`LSTAR`/`CSTAR`/`SFMASK`/`FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE`）
+- `CPL` 与当前异常状态
 
 这对于 host 模式、escape 回调、调试和状态同步都很有用。
 
@@ -157,102 +154,48 @@ escape 的用途，是把模拟器中的特定指令转交给主机侧执行或�
 - Hook 与 escape 分发
 
 ### 主要已实现指令组
-项目已经在 [cpueaxh/instructions](cpueaxh/instructions) 下实现了大量常用的整数、控制流、字符串、位操作、SSE、AVX 与 AVX2 指令。
+项目已经在 [cpueaxh/instructions](cpueaxh/instructions) 与 [cpueaxh/cpu](cpueaxh/cpu) 下实现了覆盖广泛的整数、位操作、控制流、字符串、x87、SIMD、密码学与特权指令。
 
 主要覆盖包括：
 
-- 数据传输
-  - `mov`
-  - `movsx`
-  - `movzx`
-  - `movsxd`
-  - `lea`
-  - `xchg`
-  - `xadd`
-  - `cmpxchg`
-  - `cmpxchg8b/16b`
+- 数据传输与 32 位兼容模式
+  - `mov`、`movsx`、`movzx`、`movsxd`、`movbe`、`lea`、`xchg`、`xadd`、`cmpxchg`、`cmpxchg8b/16b`
+  - 32 位兼容模式（`CPUEAXH_MODE_COMPAT32`）与 Heaven's Gate 远跳转/远返回
 
-- 整数算术与逻辑
-  - `add`
-  - `adc`
-  - `sub`
-  - `sbb`
-  - `imul`
-  - `mul`
-  - `idiv`
-  - `div`
-  - `inc`
-  - `dec`
-  - `neg`
-  - `not`
-  - `and`
-  - `or`
-  - `xor`
-  - `test`
-  - `cmp`
+- 整数算术、逻辑与位操作
+  - `add`、`adc`、`sub`、`sbb`、`imul`、`mul`、`idiv`、`div`、`inc`、`dec`、`neg`、`not`、`and`、`or`、`xor`、`test`、`cmp`
+  - `shl`、`shr`、`sar`、`shld`、`shrd`、`rol`、`ror`、`rcl`、`rcr`
+  - `bt`、`bts`、`btr`、`btc`、`bsf`、`bsr`、`bswap`、`popcnt`、`lzcnt`、`tzcnt`、`crc32`
+  - `BMI1`（`andn`、`bextr`、`blsi`、`blsmsk`、`blsr`）、`BMI2`（`bzhi`、`mulx`、`pdep`、`pext`、`rorx`、`sarx`、`shlx`、`shrx`）、`ADX`（`adcx`、`adox`）
 
-- 移位与位测试操作
-  - `shl`
-  - `shr`
-  - `sar`
-  - `rol`
-  - `ror`
-  - `bt`
-  - `bsf`
-  - `bswap`
-
-- 控制流
-  - `jmp`
-  - `jcc`
-  - `call`
-  - `ret`
-  - `setcc`
-  - `cmovcc`
-
-- 栈与标志位
-  - `push`
-  - `pop`
-  - `pushf`
-  - `lahf`
-  - `enter`
-  - `leave`
+- 控制流、栈与标志位
+  - `jmp`、`jcc`、`call`、`ret`、`setcc`、`cmovcc`、`loop`/`loope`/`loopne`、`jrcxz`
+  - `push`、`pop`、`pushf`/`popf`、`lahf`/`sahf`、`enter`、`leave`
 
 - 字符串指令
-  - `movs`
-  - `stos`
-  - `lods`
-  - `cmps`
-  - `scas`
-  - `rep`
+  - `movs`、`stos`、`lods`、`cmps`、`scas`、`rep`/`repe`/`repne`
 
-- 系统、计时与处理器信息
-  - `cpuid`
-  - `rdtsc`
-  - `rdtscp`
-  - `xgetbv`
-  - `rdrand`
+- x87 FPU 与 MMX
+  - 常用 x87 浮点栈、算术、比较与转换指令（`fld`/`fst`/`fstp`、`fadd`/`fsub`/`fmul`/`fdiv`、`fcom`/`fucom`、`fxsave`/`fxrstor`、`fnstcw`/`fldcw`/`fnstsw` 等）
+  - `MMX` 整数与转换指令
 
-- SSE / SSE2 / AVX / 部分 AVX2
-  - `movups`
-  - `movaps`
-  - `movss`
-  - `movd`
-  - `movq`
-  - `movdq`
-  - `pshufd`
-  - `vinsertf128`
-  - 多个 `sse_*` 分组
-  - 多个 `sse2_*` 分组
-  - `punpcklbw`
-  - `punpcklwd`
-  - `punpckldq`
-  - `punpcklqdq`
-  - `pcmpistrm`
-  - `pcmpistri`
-  - `pcmpestrm`
-  - `pcmpestri`
-  - 多个 VEX 编码 `AVX` 分组
-  - 部分 `AVX2`
+- SSE / SSE2 / SSE3 / SSSE3 / SSE4.1 / SSE4.2
+  - 标量/打包单双精度浮点传输、算术、数学、重排、解包、转换、比较、混合与舍入（`roundss`/`roundsd`/`roundps`/`roundpd`）
+  - 字符串比较（`pcmpistrm`、`pcmpistri`、`pcmpestrm`、`pcmpestri`）及整数/点积扩展
+
+- AVX / AVX2 / FMA3 / AVX-512
+  - VEX 编码 128/256 位 `AVX` 与 `AVX2` 算术、逻辑、重排、置换、广播、混合、gather 与掩码读写
+  - `FMA3` 融合乘加指令
+  - EVEX 编码 `AVX-512F/BW/DQ/VL`（512 位 `ZMM0`-`ZMM31` 与 `k0`-`k7` 掩码运算）
+
+- 密码学与哈希扩展
+  - `AES-NI` 与 `VAES`（`aesenc`、`aesenclast`、`aesdec`、`aesdeclast`、`aesimc`、`aeskeygenassist` 及 VEX 128/256 位版本）
+  - `PCLMULQDQ` / `VPCLMULQDQ`
+  - `SHA-NI`（`sha1*`、`sha256*`）
+
+- 系统、计时与特权指令
+  - `cpuid`、`rdtsc`、`rdtscp`、`xgetbv`、`rdrand`、`rdseed`
+  - `mov crx/drx`、`rdmsr`、`wrmsr`、`lgdt`、`lidt`、`lldt`、`ltr`、`sgdt`、`sidt`、`swapgs`、`cli`、`sti`、`invlpg`、`syscall`、`sysretq`、`iretq`、`hlt`、`in`/`out`/`ins`/`outs`
 
 ## 仓库结构
 
@@ -275,12 +218,12 @@ escape 的用途，是把模拟器中的特定指令转交给主机侧执行或�
 
 ## 公共 API 概览
 
-### 引擎生命周期
-- `cpueaxh_open()`
+### 引擎生命周期与模式
+- `cpueaxh_open()`（`CPUEAXH_MODE_64`、`CPUEAXH_MODE_COMPAT32`）
 - `cpueaxh_close()`
-
-### 内存模式
-- `cpueaxh_set_memory_mode()`
+- `cpueaxh_set_memory_mode()`（`CPUEAXH_MEMORY_MODE_GUEST`、`CPUEAXH_MEMORY_MODE_HOST`、`CPUEAXH_MEMORY_MODE_PAGING`）
+- `cpueaxh_set_system_mode()`
+- `cpueaxh_irq_inject()`
 
 ### 内存管理
 - `cpueaxh_mem_map()`
@@ -329,9 +272,10 @@ escape 的用途，是把模拟器中的特定指令转交给主机侧执行或�
 - `cpueaxh_cache_trim()`
 - `cpueaxh_mem_stats()`
 
-### 异常查询
+### 异常查询与注入
 - `cpueaxh_code_exception()`
 - `cpueaxh_error_code_exception()`
+- `cpueaxh_exception_raise()`
 
 ## 快速示例
 
@@ -384,23 +328,29 @@ if (cpueaxh_mem_regions(engine, &regions, &count) == CPUEAXH_ERR_OK) {
 
 ## 构建
 
-推荐环境：
-- Windows
-- Visual Studio 2022
-- MSVC v143
-- x64
-- 如果需要构建 [kexample](kexample)，还需要安装 WDK / KMDF
+### Windows（用户态与内核态）
+- Visual Studio 2022 / 2026（`v143` / `v145`），x64
+- 如需构建 [kcpueaxh](kcpueaxh) 与 [kexample](kexample)，需安装 WDK / KMDF
 
 打开 [cpueaxh.sln](cpueaxh.sln) 并构建解决方案。
 
+### Linux / POSIX（GCC / Clang）
+核心库可在 Linux 下原生零依赖编译，无需任何 `<intrin.h>` shim，也无需强制传 `-maes`/`-mfma` 等编译参数：
+
+```bash
+g++ -std=c++20 -O2 -Icpueaxh cpueaxh/cpueaxh.cpp cpueaxh/cpueaxh_core.cpp your_app.cpp -o your_app
+```
+
+在非 MSVC 平台（或定义了 `-DCPUEAXH_USE_MASM_BB_DISPATCH=0`）下，引擎会自动启用统一的纯 C++ BasicBlock + FastTLB 分发器（`cpueaxh_bb_exec_cpp`）。
+
 ## 验证与测试
 
-[test](test) 项目内置多套件对抗验证框架，结合真机 x86-64 三路差分测试（真机 Silicon vs 单步解释器 vs BasicBlock+DFE）与 58,752 条基线差分语料：
+[test](test) 项目内置多套件对抗验证框架，结合真机 x86-64 三路差分测试（真机 Silicon vs 单步解释器 vs BasicBlock+DFE）与 58,752 条基线差分语料（Windows MSVC 下共 **115,062 条用例全通过**，并在 Linux GCC 15 下通过 `ASan + UBSan + LSan` 验证）：
 - `isa_boundaries`：符号/进位/溢出/NaN/移位/32位零扩展等架构边界
 - `decoder_limits`：15 字节上限、冗余前缀、`LOCK` `#UD` 规则、跨页取指
 - `fault_atomicity`：`#PF`/`#DE`/`#GP`/`#UD` 异常回滚原子性与跨页原子指令
 - `bb_dfe_adversarial`：真机 vs 单步 vs BB+DFE 三路差分 Fuzzer（支持 `--fuzz-iters=N`）
-- `engine_runtime`：自修改代码（SMC）、Hook 状态机、Host+Patch 覆盖、Escape 链式分发、按需提交与缓存裁剪
+- `engine_runtime`：自修改代码（SMC）、Hook 状态机、Host+Patch 覆盖、Escape 链式分发、按需提交与 FastTLB 一致性、空页缺页钩子、VAES/VPADDUSB 解码与缓存裁剪
 
 直接运行 `test.exe`（也支持 `--suite=<name> --skip-legacy --fuzz-iters=5000` 按需筛选）。
 
@@ -410,12 +360,12 @@ if (cpueaxh_mem_regions(engine, &regions, &count) == CPUEAXH_ERR_OK) {
 
 ## 当前项目定位
 
-该项目当前更适合作为：
-- 面向研究或实验的 `x86-64` 模拟器
+该项目当前适合作为：
+- 面向研究或可直接嵌入的零 JIT `x86-64` 模拟器（支持 Windows 用户态、Windows 内核驱动与 Linux）
 - Windows 主机侧分析与插桩核心
-- 具有 Unicorn 风格 API 设计的轻量执行引擎
+- 具有 Unicorn 风格 API 设计、并可选开启四级页表与系统级特权模拟的轻量执行引擎
 
-它还不是完整的 Unicorn 替代品，也不是完整的系统虚拟化方案，但目前已经具备较完整的用户态执行、内存权限控制、异常建模与 host escape 能力。
+它不是完整的硬件虚拟化方案，但目前已经具备较完整的用户态与系统级 x86-64 执行、内存权限与页表控制、异常/中断建模以及 host escape 能力。
 
 ## 致谢
 
