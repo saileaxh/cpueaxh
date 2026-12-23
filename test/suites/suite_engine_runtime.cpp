@@ -271,9 +271,12 @@ bool test_host_patch_atomic_and_timeout(TestContext& tctx) {
         cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_HOST);
 
         alignas(16) static std::uint64_t host_qword = 0x1111111122222222ULL;
-        static std::uint8_t host_code[] = {
+        static std::uint8_t host_code[24] = {
             0x48, 0x8B, 0x02,       // mov rax, [rdx]
-            0x48, 0x83, 0xC0, 0x01  // add rax, 1  <-- patch byte [6] from 1 -> 0x10!
+            0x48, 0x83, 0xC0, 0x01, // add rax, 1  <-- patch byte [6] from 1 -> 0x10!
+            0xC3,                   // ret (terminates BB compilation cleanly at until)
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
         };
 
         const std::uint32_t low_patch = 0x99999999u;
@@ -286,7 +289,7 @@ bool test_host_patch_atomic_and_timeout(TestContext& tctx) {
         cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDX, &rdx);
         cpueaxh_err err = cpueaxh_emu_start(
             eng, reinterpret_cast<std::uint64_t>(host_code),
-            reinterpret_cast<std::uint64_t>(host_code) + sizeof(host_code), 0, 0);
+            reinterpret_cast<std::uint64_t>(host_code) + 7, 0, 0);
         cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &rax);
         cpueaxh_close(eng);
 

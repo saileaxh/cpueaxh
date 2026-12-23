@@ -1846,7 +1846,6 @@ static XMMRegister apply_avx_permilps_var128(XMMRegister source, XMMRegister con
 static AVXRegister256 apply_avx_permilps_var256(AVXRegister256 source, AVXRegister256 control) {
     AVXRegister256 result = {};
     for (int lane = 0; lane < 8; lane++) {
-        int lane_in_half = lane & 0x03;
         int half_base = lane < 4 ? 0 : 4;
         int selector = (int)(get_ymm_lane_bits(control, lane) & 0x03U);
         set_ymm_lane_bits(&result, lane, get_ymm_lane_bits(source, half_base + selector));
@@ -3402,7 +3401,6 @@ static AVXRegister256 apply_avx_mpsadbw256(AVXRegister256 lhs, AVXRegister256 rh
     sse2_int_arith_xmm_to_bytes(rhs.high, rhs_bytes + 16);
 
     for (int lane = 0; lane < 2; lane++) {
-        int lane_base = lane * 16;
         int rhs_offset = lane == 0
             ? (int)(imm8 & 0x03) * 4
             : 16 + (int)((imm8 >> 3) & 0x03) * 4;

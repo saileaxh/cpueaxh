@@ -301,32 +301,27 @@ inline void mm_notify_guest_write(MEMORY_MANAGER* mgr, uint64_t address, size_t 
     }
     const uint64_t code_addr = mm_translate_to_code_addr(mgr, address);
     if (mm_is_page_executed(mgr, code_addr)) {
-        if (mgr->paging_enabled && (code_addr & (CPUEAXH_PAGE_SIZE - 1)) < 15u) {
-            mm_bump_code_version(mgr);
-            return;
-        }
         mm_bump_page_code_version(mgr, code_addr);
-        // If write lands in the first 15 bytes of a page, a cross-page
-        // instruction starting near the end of the previous page may span here.
-        if (!mgr->paging_enabled && (code_addr & (CPUEAXH_PAGE_SIZE - 1)) < 15u && code_addr >= CPUEAXH_PAGE_SIZE) {
-            if (mm_is_page_executed(mgr, code_addr - CPUEAXH_PAGE_SIZE)) {
-                mm_bump_page_code_version(mgr, code_addr - CPUEAXH_PAGE_SIZE);
-            }
+    }
+    // If write lands in the first 15 bytes of a page, a cross-page instruction
+    // starting near the end of the previous page may span here even if this page
+    // itself was never executed as an instruction start.
+    if ((code_addr & (CPUEAXH_PAGE_SIZE - 1)) < 15u && address >= CPUEAXH_PAGE_SIZE) {
+        const uint64_t prev_code_addr = mm_translate_to_code_addr(mgr, address - CPUEAXH_PAGE_SIZE);
+        if (mm_is_page_executed(mgr, prev_code_addr)) {
+            mm_bump_page_code_version(mgr, prev_code_addr);
         }
     }
     const uint64_t last_address = address + (uint64_t)(size - 1);
     if ((address ^ last_address) >= CPUEAXH_PAGE_SIZE) {
         const uint64_t last_code_addr = mm_translate_to_code_addr(mgr, last_address);
         if (mm_is_page_executed(mgr, last_code_addr)) {
-            if (mgr->paging_enabled && (last_code_addr & (CPUEAXH_PAGE_SIZE - 1)) < 15u) {
-                mm_bump_code_version(mgr);
-                return;
-            }
             mm_bump_page_code_version(mgr, last_code_addr);
-            if (!mgr->paging_enabled && (last_code_addr & (CPUEAXH_PAGE_SIZE - 1)) < 15u && last_code_addr >= CPUEAXH_PAGE_SIZE) {
-                if (mm_is_page_executed(mgr, last_code_addr - CPUEAXH_PAGE_SIZE)) {
-                    mm_bump_page_code_version(mgr, last_code_addr - CPUEAXH_PAGE_SIZE);
-                }
+        }
+        if ((last_code_addr & (CPUEAXH_PAGE_SIZE - 1)) < 15u && last_address >= CPUEAXH_PAGE_SIZE) {
+            const uint64_t prev_last_code = mm_translate_to_code_addr(mgr, last_address - CPUEAXH_PAGE_SIZE);
+            if (mm_is_page_executed(mgr, prev_last_code)) {
+                mm_bump_page_code_version(mgr, prev_last_code);
             }
         }
     }

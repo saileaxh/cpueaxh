@@ -292,7 +292,13 @@ inline void cpu_try_execute_rep_bulk64(
             break;
         }
         const size_t chunk_bytes = (size_t)chunk_bytes64;
-        CPUEAXH_MEMCPY(dst_host, src_host, chunk_bytes);
+        // Also reject physical-alias forward RLE overlap (e.g. paging aliases).
+        if (dst_host > src_host && (size_t)(dst_host - src_host) < chunk_bytes) {
+            break;
+        }
+        // Use memmove because backward-overlapping (dst < src) REP MOVS is valid
+        // x86 and would be UB under memcpy (e.g. glibc AVX2 backward copy).
+        CPUEAXH_MEMMOVE(dst_host, src_host, chunk_bytes);
         mm_notify_guest_write(ctx->mem_mgr, dst_addr, chunk_bytes);
         rsi += chunk_bytes64;
         rdi += chunk_bytes64;

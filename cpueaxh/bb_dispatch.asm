@@ -386,8 +386,11 @@ asm_finish_direct_branch:
     shl   r8, 4
     add   r8, qword ptr [r14 + FRM_BB_SLOTS]
 
-    ; Verify start_rip, version, mode_bits, count != 0
+    ; Verify start_rip, phys_tag, version, mode_bits, count != 0
     cmp   qword ptr [r8 + BB_START_RIP], rax
+    jne asm_ret_chain_miss
+    mov   r10, qword ptr [rcx + BB_PHYS_TAG]
+    cmp   qword ptr [r8 + BB_PHYS_TAG], r10
     jne asm_ret_chain_miss
     mov   r10, qword ptr [rcx + BB_VERSION]
     cmp   qword ptr [r8 + BB_VERSION], r10

@@ -2179,6 +2179,7 @@ static int cpueaxh_bb_exec_cpp(BBAsmExecFrame* frame) {
         const uint16_t next_idx = taken ? cur_bb->target_idx : cur_bb->next_idx;
         BasicBlock* const next_bb = &bb_slots[next_idx];
         if (next_bb->start_rip != dst_rip ||
+            next_bb->phys_tag != cur_bb->phys_tag ||
             next_bb->version != cur_bb->version ||
             next_bb->mode_bits != cur_bb->mode_bits ||
             next_bb->count == 0) {
