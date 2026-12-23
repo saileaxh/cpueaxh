@@ -96,6 +96,7 @@ struct cpueaxh_engine {
     cpueaxh_hook next_hook;
     uint32_t memory_mode;
     uint32_t cache_profile;
+    uint32_t hook_state_ver;
     int stop_requested;
     uint8_t host_has_avx;
     cpueaxh_err last_error;
@@ -524,6 +525,7 @@ static void cpueaxh_rebuild_escape_index(cpueaxh_engine* engine) {
     else {
         engine->context.active_hook_mask &= ~CPU_ACTIVE_ESCAPE_BIT;
     }
+    engine->hook_state_ver++;
 }
 
 static inline bool cpueaxh_has_escape_for_id(const cpueaxh_engine* engine, uint32_t instruction_id) {
@@ -552,6 +554,7 @@ static void cpueaxh_adjust_hook_type_count(cpueaxh_engine* engine, uint32_t type
     else {
         engine->context.active_hook_mask &= ~(1u << type);
     }
+    engine->hook_state_ver++;
 }
 
 void cpu_notify_memory_hook(CPU_CONTEXT* ctx, uint32_t type, uint64_t address, size_t size, uint64_t value) {
@@ -1248,6 +1251,7 @@ extern "C" cpueaxh_err cpueaxh_phys_write(cpueaxh_engine* engine, uint64_t phys_
     }
     if (size != 0) {
         mm_invalidate_cache(&engine->memory_manager);
+        engine->hook_state_ver++;
     }
     return CPUEAXH_ERR_OK;
 }
@@ -1520,6 +1524,7 @@ extern "C" cpueaxh_err cpueaxh_mem_write(cpueaxh_engine* engine, uint64_t addres
     // without needlessly flushing unrelated code pages.
     if (size != 0) {
         mm_notify_external_write(&engine->memory_manager, address, size);
+        engine->hook_state_ver++;
     }
     return result;
 }
@@ -1541,6 +1546,7 @@ extern "C" cpueaxh_err cpueaxh_mem_patch_add(cpueaxh_engine* engine, cpueaxh_mem
         return CPUEAXH_ERR_MODE;
     }
 
+    engine->hook_state_ver++;
     return cpueaxh_translate_patch_error(mm_add_patch(&engine->memory_manager, out_patch, address, bytes, (uint64_t)size));
 }
 
@@ -1550,6 +1556,7 @@ extern "C" cpueaxh_err cpueaxh_mem_patch_del(cpueaxh_engine* engine, cpueaxh_mem
         return error;
     }
 
+    engine->hook_state_ver++;
     return cpueaxh_translate_patch_error(mm_del_patch(&engine->memory_manager, patch));
 }
 
@@ -1557,6 +1564,9 @@ extern "C" cpueaxh_err cpueaxh_reg_write(cpueaxh_engine* engine, int regid, cons
     cpueaxh_err error = cpueaxh_validate_engine(engine);
     if (error != CPUEAXH_ERR_OK) {
         return error;
+    }
+    if (regid == CPUEAXH_X86_REG_CPL || regid >= CPUEAXH_X86_REG_CR0) {
+        engine->hook_state_ver++;
     }
     return cpueaxh_reg_write_raw(&engine->context, regid, value);
 }
@@ -1710,6 +1720,64 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
                 engine->stop_requested ||
                 (deadline_us != 0 && cpueaxh_platform_now_us() >= deadline_us)) {
                 break;
+            }
+        }
+
+        // Dedicated ASM traced BasicBlock loop when a single CODE_PRE hook is
+        // active (and no CODE_POST / MEM_FETCH / escapes). Keeps zero overhead
+        // on the unhooked BB fast path while accelerating hooked tracing 2-3x.
+        if (engine->hook_type_counts[CPUEAXH_HOOK_CODE_PRE] == 1 &&
+            engine->hook_type_counts[CPUEAXH_HOOK_CODE_POST] == 0 &&
+            engine->hook_type_counts[CPUEAXH_HOOK_MEM_FETCH] == 0 &&
+            engine->escape_count == 0) {
+            CPUEAXH_HOOK_ENTRY* single_hook = NULL;
+            for (int hi = 0; hi < CPUEAXH_MAX_HOOKS; hi++) {
+                if (engine->hooks[hi].used &&
+                    engine->hooks[hi].type == CPUEAXH_HOOK_CODE_PRE &&
+                    engine->hooks[hi].code_callback) {
+                    single_hook = &engine->hooks[hi];
+                    break;
+                }
+            }
+            if (single_hook) {
+                const uint32_t init_ver = engine->hook_state_ver;
+                int trace_status = cpu_run_code_pre_bb_loop(
+                    &engine->context,
+                    engine,
+                    reinterpret_cast<void*>(single_hook->code_callback),
+                    single_hook->user_data,
+                    single_hook->begin,
+                    single_hook->end,
+                    &engine->hook_state_ver,
+                    init_ver,
+                    until,
+                    count,
+                    &engine->stop_requested,
+                    &executed,
+                    deadline_us);
+                if (trace_status == CPU_STEP_HALT) {
+                    engine->last_error = CPUEAXH_ERR_OK;
+                    goto cpueaxh_emu_start_finish;
+                }
+                if ((trace_status == CPU_STEP_EXCEPTION || trace_status == CPU_STEP_UD) &&
+                    cpu_try_deliver_exception_via_idt(&engine->context)) {
+                    continue;
+                }
+                if (trace_status != CPU_STEP_OK) {
+                    error = cpueaxh_translate_step_error(engine, trace_status);
+                    engine->last_error = error;
+                    result = error;
+                    goto cpueaxh_emu_start_finish;
+                }
+                if ((count != 0 && executed >= count) ||
+                    (until != 0 && engine->context.rip == until) ||
+                    engine->stop_requested ||
+                    (deadline_us != 0 && cpueaxh_platform_now_us() >= deadline_us)) {
+                    break;
+                }
+                if (engine->hook_state_ver != init_ver) {
+                    continue;
+                }
             }
         }
 

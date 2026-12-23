@@ -98,6 +98,11 @@ struct MEMORY_MANAGER {
     // Global monotonic epoch (upper 48 bits of composite page version) bumped
     // on structural memory changes (map/unmap/protect/patch/passthrough).
     uint64_t code_version;
+    // Exact byte-range of the most recent single-page SMC write, allowing
+    // non-overlapping InstCache entries on the same page to survive without re-decode.
+    uint64_t smc_last_phys_start;
+    uint64_t smc_last_phys_end;
+    uint64_t smc_last_new_ver;
     // Number of 4KB internal guest pages currently committed (allocated).
     size_t committed_page_count;
 };
@@ -229,6 +234,7 @@ inline void mm_bump_code_version(MEMORY_MANAGER* mgr) {
         return;
     }
     mgr->code_version++;
+    mgr->smc_last_new_ver = 0;
     if ((mgr->code_version & 0xFFFFFFFFFFFFULL) == 0) {
         mgr->code_version = 1;
     }
@@ -299,9 +305,20 @@ inline void mm_notify_guest_write(MEMORY_MANAGER* mgr, uint64_t address, size_t 
     if (!mgr || !mgr->has_exec_pages || size == 0) {
         return;
     }
+    const uint64_t last_address = address + (uint64_t)(size - 1);
+    const bool cross_page = ((address ^ last_address) >= CPUEAXH_PAGE_SIZE);
     const uint64_t code_addr = mm_translate_to_code_addr(mgr, address);
+    bool bumped_prev = false;
     if (mm_is_page_executed(mgr, code_addr)) {
         mm_bump_page_code_version(mgr, code_addr);
+        if (!cross_page) {
+            mgr->smc_last_phys_start = code_addr;
+            mgr->smc_last_phys_end   = code_addr + (uint64_t)size;
+            mgr->smc_last_new_ver    = mm_get_page_code_version(mgr, code_addr);
+        }
+        else {
+            mgr->smc_last_new_ver = 0;
+        }
     }
     // If write lands in the first 15 bytes of a page, a cross-page instruction
     // starting near the end of the previous page may span here even if this page
@@ -310,20 +327,25 @@ inline void mm_notify_guest_write(MEMORY_MANAGER* mgr, uint64_t address, size_t 
         const uint64_t prev_code_addr = mm_translate_to_code_addr(mgr, address - CPUEAXH_PAGE_SIZE);
         if (mm_is_page_executed(mgr, prev_code_addr)) {
             mm_bump_page_code_version(mgr, prev_code_addr);
+            bumped_prev = true;
         }
     }
-    const uint64_t last_address = address + (uint64_t)(size - 1);
-    if ((address ^ last_address) >= CPUEAXH_PAGE_SIZE) {
+    if (cross_page) {
         const uint64_t last_code_addr = mm_translate_to_code_addr(mgr, last_address);
         if (mm_is_page_executed(mgr, last_code_addr)) {
             mm_bump_page_code_version(mgr, last_code_addr);
+            mgr->smc_last_new_ver = 0;
         }
         if ((last_code_addr & (CPUEAXH_PAGE_SIZE - 1)) < 15u && last_address >= CPUEAXH_PAGE_SIZE) {
             const uint64_t prev_last_code = mm_translate_to_code_addr(mgr, last_address - CPUEAXH_PAGE_SIZE);
             if (mm_is_page_executed(mgr, prev_last_code)) {
                 mm_bump_page_code_version(mgr, prev_last_code);
+                bumped_prev = true;
             }
         }
+    }
+    if (bumped_prev) {
+        mgr->smc_last_new_ver = 0;
     }
 }
 
@@ -331,6 +353,7 @@ inline void mm_notify_external_write(MEMORY_MANAGER* mgr, uint64_t address, size
     if (!mgr || size == 0) {
         return;
     }
+    mgr->smc_last_new_ver = 0;
     if (size > CPUEAXH_PAGE_SIZE) {
         mm_bump_code_version(mgr);
         return;

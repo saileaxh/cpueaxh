@@ -29,6 +29,34 @@ inline void* cpueaxh_platform_memmove(void* dst, const void* src, size_t size) {
 #define CPUEAXH_MEMMOVE cpueaxh_platform_memmove
 #endif
 
+#ifndef CPUEAXH_ALLOC
+inline void* cpueaxh_platform_alloc(size_t size) {
+    if (size == 0) {
+        return nullptr;
+    }
+#if defined(CPUEAXH_KERNEL_PAGED_POOL)
+#if defined(POOL_FLAG_PAGED) && defined(POOL_FLAG_UNINITIALIZED)
+    return ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED, size, 'haxE');
+#elif defined(POOL_FLAG_PAGED)
+    return ExAllocatePool2(POOL_FLAG_PAGED, size, 'haxE');
+#else
+    return ExAllocatePoolWithTag(PagedPool, size, 'haxE');
+#endif
+#else
+#if defined(POOL_FLAG_NON_PAGED) && defined(POOL_FLAG_UNINITIALIZED)
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, size, 'haxE');
+#elif defined(POOL_FLAG_NON_PAGED)
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED, size, 'haxE');
+#elif defined(NonPagedPoolNx)
+    return ExAllocatePoolWithTag(NonPagedPoolNx, size, 'haxE');
+#else
+    return ExAllocatePoolWithTag(NonPagedPool, size, 'haxE');
+#endif
+#endif
+}
+#define CPUEAXH_ALLOC(size) cpueaxh_platform_alloc(size)
+#endif
+
 #ifndef CPUEAXH_ALLOC_ZEROED
 inline void* cpueaxh_platform_alloc_zeroed(size_t size) {
     if (size == 0) {
@@ -106,6 +134,10 @@ inline uint64_t cpueaxh_platform_now_us() {
 
 #ifndef CPUEAXH_MEMMOVE
 #define CPUEAXH_MEMMOVE memmove
+#endif
+
+#ifndef CPUEAXH_ALLOC
+#define CPUEAXH_ALLOC(size) malloc((size))
 #endif
 
 #ifndef CPUEAXH_ALLOC_ZEROED

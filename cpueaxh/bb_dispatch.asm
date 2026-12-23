@@ -32,6 +32,32 @@ FRM_SLOW_ADDR    EQU 120
 FRM_SLOW_KIND    EQU 128
 FRM_RESUME_IDX   EQU 132
 FRM_START_OP     EQU 136
+FRM_BB_SLOT_MASK EQU 144
+
+; --- BBTraceExecFrame offsets ---
+TFRM_REGS          EQU 0
+TFRM_P_RIP         EQU 8
+TFRM_P_RFLAGS      EQU 16
+TFRM_P_LAST_SIZE   EQU 24
+TFRM_OP_POOL       EQU 32
+TFRM_CUR_BB        EQU 40
+TFRM_BUDGET        EQU 48
+TFRM_UNTIL_RIP     EQU 56
+TFRM_STOP_REQ      EQU 64
+TFRM_PENDING_IRQ   EQU 72
+TFRM_EXECUTED_ADD  EQU 80
+TFRM_P_HOOK_VER    EQU 88
+TFRM_ENGINE        EQU 96
+TFRM_CODE_PRE_CB   EQU 104
+TFRM_USER_DATA     EQU 112
+TFRM_HOOK_BEGIN    EQU 120
+TFRM_HOOK_END      EQU 128
+TFRM_BB_SLOTS      EQU 136
+TFRM_INIT_HOOK_VER EQU 144
+TFRM_OUT_OP_IDX    EQU 148
+TFRM_BB_SLOT_MASK  EQU 152
+TFRM_RESUME_IDX    EQU 156
+TFRM_START_OP      EQU 160
 
 ; --- BBMicroOp offsets (sizeof = 16) ---
 OP_KIND          EQU 0
@@ -362,6 +388,8 @@ asm_finish_direct_branch:
 @no_until_eq:
 
     ; Check chained slot availability on cur_bb (RCX)
+    cmp   edx, 2
+    je @chain_indirect
     test  edx, edx
     jz @chain_fallthrough
     cmp   byte ptr [rcx + BB_HAS_TARGET], 0
@@ -372,6 +400,18 @@ asm_finish_direct_branch:
     cmp   byte ptr [rcx + BB_HAS_NEXT], 0
     je asm_ret_chain_miss
     movzx edx, word ptr [rcx + BB_NEXT_IDX]
+    jmp @chain_have_idx
+@chain_indirect:
+    ; Direct in-ASM BB cache lookup for RET / JMP r64 / CALL r64:
+    ; idx = (dst_rip ^ (dst_rip >> 11) ^ (dst_rip >> 23)) & bb_slot_mask
+    mov   rdx, rax
+    mov   r8, rax
+    shr   r8, 11
+    xor   rdx, r8
+    mov   r8, rax
+    shr   r8, 23
+    xor   rdx, r8
+    and   edx, dword ptr [r14 + FRM_BB_SLOT_MASK]
 
 @chain_have_idx:
     ; Fast same-page guard: (dst_rip ^ start_rip) < 4096 guarantees identical
@@ -1423,17 +1463,8 @@ h_jmp_r64::
     movzx ecx, byte ptr [r13 + OP_LENGTH]
     mov   r8, qword ptr [r14 + FRM_P_LAST_SIZE]
     mov   dword ptr [r8], ecx
-    mov   rcx, qword ptr [r14 + FRM_P_RIP]
-    mov   qword ptr [rcx], rax
-    mov   rcx, qword ptr [r14 + FRM_CUR_BB]
-    movzx eax, byte ptr [rcx + BB_INST_COUNT]
-    mov   edx, dword ptr [r14 + FRM_RESUME_IDX]
-    sub   rax, rdx
-    mov   dword ptr [r14 + FRM_RESUME_IDX], 0
-    add   qword ptr [r14 + FRM_EXECUTED_ADD], rax
-    sub   qword ptr [r14 + FRM_BUDGET], rax
-    mov   dword ptr [r14 + FRM_OUT_TAKEN], 2
-    jmp   asm_ret_ok
+    mov   edx, 2
+    jmp   asm_finish_direct_branch
 
 h_call_rel32::
     movzx eax, word ptr [r13 + OP_RIP_OFF]
@@ -1502,17 +1533,9 @@ h_call_r64::
     mov   qword ptr [r12 + 4*8], r8
     mov   r8, qword ptr [r14 + FRM_P_LAST_SIZE]
     mov   dword ptr [r8], ecx
-    mov   rcx, qword ptr [r14 + FRM_P_RIP]
-    mov   qword ptr [rcx], rdx
-    mov   rcx, qword ptr [r14 + FRM_CUR_BB]
-    movzx eax, byte ptr [rcx + BB_INST_COUNT]
-    mov   edx, dword ptr [r14 + FRM_RESUME_IDX]
-    sub   rax, rdx
-    mov   dword ptr [r14 + FRM_RESUME_IDX], 0
-    add   qword ptr [r14 + FRM_EXECUTED_ADD], rax
-    sub   qword ptr [r14 + FRM_BUDGET], rax
-    mov   dword ptr [r14 + FRM_OUT_TAKEN], 2
-    jmp   asm_ret_ok
+    mov   rax, rdx
+    mov   edx, 2
+    jmp   asm_finish_direct_branch
 
 h_ret_near64::
     mov   rax, qword ptr [r12 + 4*8]
@@ -1540,17 +1563,9 @@ h_ret_near64::
     movzx ecx, byte ptr [r13 + OP_LENGTH]
     mov   r8, qword ptr [r14 + FRM_P_LAST_SIZE]
     mov   dword ptr [r8], ecx
-    mov   rcx, qword ptr [r14 + FRM_P_RIP]
-    mov   qword ptr [rcx], rdx
-    mov   rcx, qword ptr [r14 + FRM_CUR_BB]
-    movzx eax, byte ptr [rcx + BB_INST_COUNT]
-    mov   edx, dword ptr [r14 + FRM_RESUME_IDX]
-    sub   rax, rdx
-    mov   dword ptr [r14 + FRM_RESUME_IDX], 0
-    add   qword ptr [r14 + FRM_EXECUTED_ADD], rax
-    sub   qword ptr [r14 + FRM_BUDGET], rax
-    mov   dword ptr [r14 + FRM_OUT_TAKEN], 2
-    jmp   asm_ret_ok
+    mov   rax, rdx
+    mov   edx, 2
+    jmp   asm_finish_direct_branch
 
 ; --- Macro-Op Fused CMP/TEST + JCC Superinstructions ---
 ; Layout:
@@ -1715,6 +1730,517 @@ h_end_block::
     jmp   asm_finish_direct_branch
 
 cpueaxh_bb_exec_asm ENDP
+
+; ============================================================================
+; Dedicated Traced BasicBlock Executor (single active CPUEAXH_HOOK_CODE_PRE)
+; Keeps zero overhead on the unhooked cpueaxh_bb_exec_asm fast path while
+; giving hooked execution hardware LAHF+SETO flags & direct callback dispatch!
+; Pinned callee-saved regs (both Win64 & SysV): R12=regs, R13=op, R14=frame,
+; R15=start_rip, RBX=p_rflags, RBP=budget.
+; ============================================================================
+ALIGN 16
+cpueaxh_trace_exec_asm PROC FRAME
+    push  rbx
+    .pushreg rbx
+    push  rbp
+    .pushreg rbp
+    push  r12
+    .pushreg r12
+    push  r13
+    .pushreg r13
+    push  r14
+    .pushreg r14
+    push  r15
+    .pushreg r15
+    sub   rsp, 40
+    .allocstack 40
+    .endprolog
+
+    mov   r14, rcx
+    mov   r12, qword ptr [r14 + TFRM_REGS]
+    mov   rbx, qword ptr [r14 + TFRM_P_RFLAGS]
+    mov   rbp, qword ptr [r14 + TFRM_BUDGET]
+    mov   rcx, qword ptr [r14 + TFRM_CUR_BB]
+    mov   r15, qword ptr [rcx + BB_START_RIP]
+    mov   rax, qword ptr [r14 + TFRM_START_OP]
+    test  rax, rax
+    jnz   @tr_have_start
+    mov   eax, dword ptr [rcx + BB_OP_OFFSET]
+    shl   rax, 4
+    add   rax, qword ptr [r14 + TFRM_OP_POOL]
+@tr_have_start:
+    mov   qword ptr [r14 + TFRM_START_OP], 0
+    mov   r13, rax
+
+ALIGN 16
+@tr_loop:
+    test  rbp, rbp
+    jz    @tr_ret_ok
+    movzx eax, byte ptr [r13 + OP_KIND]
+    cmp   eax, 94
+    je    @tr_end_block
+
+    ; cur_rip = start_rip + op->rip_off
+    movzx r8d, word ptr [r13 + OP_RIP_OFF]
+    add   r8, r15
+    mov   r9, qword ptr [r14 + TFRM_P_RIP]
+    mov   qword ptr [r9], r8
+    mov   r9, qword ptr [r14 + TFRM_UNTIL_RIP]
+    test  r9, r9
+    jz    @tr_no_until
+    cmp   r8, r9
+    je    @tr_ret_ok
+@tr_no_until:
+
+    ; Range check: begin > end => wildcard match-all
+    mov   r9, qword ptr [r14 + TFRM_HOOK_BEGIN]
+    mov   r10, qword ptr [r14 + TFRM_HOOK_END]
+    cmp   r9, r10
+    ja    @tr_fire_cb
+    cmp   r8, r9
+    jb    @tr_exec_op
+    cmp   r8, r10
+    ja    @tr_exec_op
+
+@tr_fire_cb:
+    mov   rcx, qword ptr [r14 + TFRM_ENGINE]
+    mov   rdx, r8
+    mov   r8, qword ptr [r14 + TFRM_USER_DATA]
+    call  qword ptr [r14 + TFRM_CODE_PRE_CB]
+
+    ; Check stop_req, hook_ver mutation, or RIP modified by callback
+    mov   rcx, qword ptr [r14 + TFRM_STOP_REQ]
+    test  rcx, rcx
+    jz    @tr_chk_ver
+    cmp   dword ptr [rcx], 0
+    jne   @tr_ret_ok
+@tr_chk_ver:
+    mov   rcx, qword ptr [r14 + TFRM_P_HOOK_VER]
+    mov   eax, dword ptr [rcx]
+    cmp   eax, dword ptr [r14 + TFRM_INIT_HOOK_VER]
+    jne   @tr_ret_ok
+    movzx eax, word ptr [r13 + OP_RIP_OFF]
+    add   rax, r15
+    mov   rcx, qword ptr [r14 + TFRM_P_RIP]
+    cmp   qword ptr [rcx], rax
+    jne   @tr_ret_rip_changed
+
+@tr_exec_op:
+    movzx eax, byte ptr [r13 + OP_KIND]
+    cmp   eax, 34
+    je    @tr_alu64_rr
+    cmp   eax, 35
+    je    @tr_alu64_ri
+    cmp   eax, 36
+    je    @tr_alu32_rr
+    cmp   eax, 37
+    je    @tr_alu32_ri
+    cmp   eax, 38
+    je    @tr_inc64
+    cmp   eax, 39
+    je    @tr_dec64
+    cmp   eax, 40
+    je    @tr_inc32
+    cmp   eax, 41
+    je    @tr_dec32
+    cmp   eax, 46
+    je    @tr_test64
+    cmp   eax, 47
+    je    @tr_test32
+    cmp   eax, 49
+    je    @tr_mov64_rr
+    cmp   eax, 50
+    je    @tr_mov32_rr
+    cmp   eax, 51
+    je    @tr_mov32_ri
+    cmp   eax, 52
+    je    @tr_mov64_ri32
+    cmp   eax, 79
+    je    @tr_jcc_long
+    cmp   eax, 80
+    je    @tr_jmp_long
+    jmp   @tr_slowpath
+
+@tr_alu64_rr:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    movzx r9d, byte ptr [r13 + OP_U_SRC]
+    mov   r10, qword ptr [r12 + r9*8]
+    movzx ecx, byte ptr [r13 + OP_U_OP]
+    cmp   ecx, 0
+    je    @tr_a64rr_add
+    cmp   ecx, 1
+    je    @tr_a64rr_sub
+    cmp   ecx, 2
+    je    @tr_a64rr_xor
+    cmp   ecx, 3
+    je    @tr_a64rr_and
+    cmp   ecx, 4
+    je    @tr_a64rr_or
+    cmp   ecx, 5
+    jne   @tr_slowpath
+    cmp   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_ALL
+    jmp   @tr_next_op
+@tr_a64rr_add:
+    add   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_ALL
+    jmp   @tr_next_op
+@tr_a64rr_sub:
+    sub   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_ALL
+    jmp   @tr_next_op
+@tr_a64rr_xor:
+    xor   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_LOGIC
+    jmp   @tr_next_op
+@tr_a64rr_and:
+    and   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_LOGIC
+    jmp   @tr_next_op
+@tr_a64rr_or:
+    or    qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_LOGIC
+    jmp   @tr_next_op
+
+@tr_alu64_ri:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    movsxd r10, dword ptr [r13 + OP_IMM32]
+    movzx ecx, byte ptr [r13 + OP_U_OP]
+    cmp   ecx, 0
+    je    @tr_a64ri_add
+    cmp   ecx, 1
+    je    @tr_a64ri_sub
+    cmp   ecx, 2
+    je    @tr_a64ri_xor
+    cmp   ecx, 3
+    je    @tr_a64ri_and
+    cmp   ecx, 4
+    je    @tr_a64ri_or
+    cmp   ecx, 5
+    jne   @tr_slowpath
+    cmp   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_ALL
+    jmp   @tr_next_op
+@tr_a64ri_add:
+    add   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_ALL
+    jmp   @tr_next_op
+@tr_a64ri_sub:
+    sub   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_ALL
+    jmp   @tr_next_op
+@tr_a64ri_xor:
+    xor   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_LOGIC
+    jmp   @tr_next_op
+@tr_a64ri_and:
+    and   qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_LOGIC
+    jmp   @tr_next_op
+@tr_a64ri_or:
+    or    qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_LOGIC
+    jmp   @tr_next_op
+
+@tr_alu32_rr:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    movzx r9d, byte ptr [r13 + OP_U_SRC]
+    mov   r10d, dword ptr [r12 + r9*8]
+    mov   r11d, dword ptr [r12 + r8*8]
+    movzx ecx, byte ptr [r13 + OP_U_OP]
+    cmp   ecx, 0
+    je    @tr_a32rr_add
+    cmp   ecx, 1
+    je    @tr_a32rr_sub
+    cmp   ecx, 2
+    je    @tr_a32rr_xor
+    cmp   ecx, 3
+    je    @tr_a32rr_and
+    cmp   ecx, 4
+    je    @tr_a32rr_or
+    cmp   ecx, 5
+    jne   @tr_slowpath
+    cmp   r11d, r10d
+    HARVEST_FLAGS_ALL
+    jmp   @tr_next_op
+@tr_a32rr_add:
+    add   r11d, r10d
+    HARVEST_FLAGS_ALL
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+@tr_a32rr_sub:
+    sub   r11d, r10d
+    HARVEST_FLAGS_ALL
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+@tr_a32rr_xor:
+    xor   r11d, r10d
+    HARVEST_FLAGS_LOGIC
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+@tr_a32rr_and:
+    and   r11d, r10d
+    HARVEST_FLAGS_LOGIC
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+@tr_a32rr_or:
+    or    r11d, r10d
+    HARVEST_FLAGS_LOGIC
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+
+@tr_alu32_ri:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    mov   r10d, dword ptr [r13 + OP_IMM32]
+    mov   r11d, dword ptr [r12 + r8*8]
+    movzx ecx, byte ptr [r13 + OP_U_OP]
+    cmp   ecx, 0
+    je    @tr_a32ri_add
+    cmp   ecx, 1
+    je    @tr_a32ri_sub
+    cmp   ecx, 2
+    je    @tr_a32ri_xor
+    cmp   ecx, 3
+    je    @tr_a32ri_and
+    cmp   ecx, 4
+    je    @tr_a32ri_or
+    cmp   ecx, 5
+    jne   @tr_slowpath
+    cmp   r11d, r10d
+    HARVEST_FLAGS_ALL
+    jmp   @tr_next_op
+@tr_a32ri_add:
+    add   r11d, r10d
+    HARVEST_FLAGS_ALL
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+@tr_a32ri_sub:
+    sub   r11d, r10d
+    HARVEST_FLAGS_ALL
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+@tr_a32ri_xor:
+    xor   r11d, r10d
+    HARVEST_FLAGS_LOGIC
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+@tr_a32ri_and:
+    and   r11d, r10d
+    HARVEST_FLAGS_LOGIC
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+@tr_a32ri_or:
+    or    r11d, r10d
+    HARVEST_FLAGS_LOGIC
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+
+@tr_inc64:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    inc   qword ptr [r12 + r8*8]
+    HARVEST_FLAGS_INCDEC
+    jmp   @tr_next_op
+
+@tr_dec64:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    dec   qword ptr [r12 + r8*8]
+    HARVEST_FLAGS_INCDEC
+    jmp   @tr_next_op
+
+@tr_inc32:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    mov   r11d, dword ptr [r12 + r8*8]
+    inc   r11d
+    HARVEST_FLAGS_INCDEC
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+
+@tr_dec32:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    mov   r11d, dword ptr [r12 + r8*8]
+    dec   r11d
+    HARVEST_FLAGS_INCDEC
+    mov   qword ptr [r12 + r8*8], r11
+    jmp   @tr_next_op
+
+@tr_test64:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    movzx r9d, byte ptr [r13 + OP_U_SRC]
+    mov   r10, qword ptr [r12 + r9*8]
+    test  qword ptr [r12 + r8*8], r10
+    HARVEST_FLAGS_LOGIC
+    jmp   @tr_next_op
+
+@tr_test32:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    movzx r9d, byte ptr [r13 + OP_U_SRC]
+    mov   r10d, dword ptr [r12 + r9*8]
+    test  dword ptr [r12 + r8*8], r10d
+    HARVEST_FLAGS_LOGIC
+    jmp   @tr_next_op
+
+@tr_mov64_rr:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    movzx r9d, byte ptr [r13 + OP_U_SRC]
+    mov   rax, qword ptr [r12 + r9*8]
+    mov   qword ptr [r12 + r8*8], rax
+    jmp   @tr_next_op
+
+@tr_mov32_rr:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    movzx r9d, byte ptr [r13 + OP_U_SRC]
+    mov   eax, dword ptr [r12 + r9*8]
+    mov   qword ptr [r12 + r8*8], rax
+    jmp   @tr_next_op
+
+@tr_mov32_ri:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    mov   eax, dword ptr [r13 + OP_IMM32]
+    mov   qword ptr [r12 + r8*8], rax
+    jmp   @tr_next_op
+
+@tr_mov64_ri32:
+    movzx r8d, byte ptr [r13 + OP_U_DST]
+    movsxd rax, dword ptr [r13 + OP_IMM32]
+    mov   qword ptr [r12 + r8*8], rax
+    jmp   @tr_next_op
+
+@tr_jcc_long:
+    mov   r9, qword ptr [rbx]
+    EVAL_JCC_R9_TO_EDX
+    movzx eax, word ptr [r13 + OP_RIP_OFF]
+    movzx ecx, byte ptr [r13 + OP_LENGTH]
+    add   rax, rcx
+    add   rax, r15                      ; rax = fallthrough RIP
+    test  edx, edx
+    jz    @tr_branch_have_dst
+    movsxd r8, dword ptr [r13 + OP_IMM32]
+    add   rax, r8
+    jmp   @tr_branch_have_dst
+
+@tr_jmp_long:
+    movzx eax, word ptr [r13 + OP_RIP_OFF]
+    movzx ecx, byte ptr [r13 + OP_LENGTH]
+    add   rax, rcx
+    add   rax, r15
+    movsxd r8, dword ptr [r13 + OP_IMM32]
+    add   rax, r8
+
+@tr_branch_have_dst:
+    mov   r8, rax
+    shl   r8, 16
+    sar   r8, 16
+    cmp   r8, rax
+    jne   @tr_slowpath
+    mov   r8, qword ptr [r14 + TFRM_P_LAST_SIZE]
+    mov   dword ptr [r8], ecx
+    mov   r8, qword ptr [r14 + TFRM_P_RIP]
+    mov   qword ptr [r8], rax
+    inc   qword ptr [r14 + TFRM_EXECUTED_ADD]
+    dec   rbp
+    mov   rcx, qword ptr [r14 + TFRM_PENDING_IRQ]
+    cmp   byte ptr [rcx], 0
+    jne   @tr_ret_ok
+    jmp   @tr_chain_to_rax
+
+@tr_next_op:
+    inc   qword ptr [r14 + TFRM_EXECUTED_ADD]
+    dec   rbp
+    jz    @tr_ret_ok_adv
+    mov   rcx, qword ptr [r14 + TFRM_PENDING_IRQ]
+    cmp   byte ptr [rcx], 0
+    jne   @tr_ret_ok_adv
+    add   r13, SIZEOF_OP
+    jmp   @tr_loop
+
+@tr_ret_ok_adv:
+    movzx eax, word ptr [r13 + OP_RIP_OFF]
+    movzx ecx, byte ptr [r13 + OP_LENGTH]
+    mov   r8, qword ptr [r14 + TFRM_P_LAST_SIZE]
+    mov   dword ptr [r8], ecx
+    add   rax, rcx
+    add   rax, r15
+    mov   rcx, qword ptr [r14 + TFRM_P_RIP]
+    mov   qword ptr [rcx], rax
+    jmp   @tr_ret_ok
+
+@tr_end_block:
+    mov   rcx, qword ptr [r14 + TFRM_CUR_BB]
+    mov   rax, qword ptr [rcx + BB_END_RIP]
+    mov   r8, qword ptr [r14 + TFRM_P_RIP]
+    mov   qword ptr [r8], rax
+
+@tr_chain_to_rax:
+    ; Same-page direct lookup in bb_slots for traced BB (mode_bits already has 0x80)
+    mov   r8, rax
+    xor   r8, r15
+    cmp   r8, 1000h
+    jae   @tr_ret_ok
+    mov   rdx, rax
+    mov   r8, rax
+    shr   r8, 11
+    xor   rdx, r8
+    mov   r8, rax
+    shr   r8, 23
+    xor   rdx, r8
+    and   edx, dword ptr [r14 + TFRM_BB_SLOT_MASK]
+    lea   r8, [rdx + rdx*2]
+    shl   r8, 4
+    add   r8, qword ptr [r14 + TFRM_BB_SLOTS]
+    mov   rcx, qword ptr [r14 + TFRM_CUR_BB]
+    cmp   qword ptr [r8 + BB_START_RIP], rax
+    jne   @tr_ret_ok
+    mov   r10, qword ptr [rcx + BB_PHYS_TAG]
+    cmp   qword ptr [r8 + BB_PHYS_TAG], r10
+    jne   @tr_ret_ok
+    mov   r10, qword ptr [rcx + BB_VERSION]
+    cmp   qword ptr [r8 + BB_VERSION], r10
+    jne   @tr_ret_ok
+    mov   r10b, byte ptr [rcx + BB_MODE_BITS]
+    cmp   byte ptr [r8 + BB_MODE_BITS], r10b
+    jne   @tr_ret_ok
+    cmp   byte ptr [r8 + BB_COUNT], 0
+    je    @tr_ret_ok
+    mov   qword ptr [r14 + TFRM_CUR_BB], r8
+    mov   r15, rax
+    mov   eax, dword ptr [r8 + BB_OP_OFFSET]
+    shl   rax, 4
+    add   rax, qword ptr [r14 + TFRM_OP_POOL]
+    mov   r13, rax
+    jmp   @tr_loop
+
+@tr_slowpath:
+    ; Callback ALREADY fired for r13; tell C++ to execute op_idx directly and resume!
+    mov   rcx, qword ptr [r14 + TFRM_CUR_BB]
+    mov   eax, dword ptr [rcx + BB_OP_OFFSET]
+    shl   rax, 4
+    add   rax, qword ptr [r14 + TFRM_OP_POOL]
+    mov   rdx, r13
+    sub   rdx, rax
+    shr   rdx, 4
+    mov   dword ptr [r14 + TFRM_OUT_OP_IDX], edx
+    mov   eax, BB_ASM_RET_SLOWPATH
+    jmp   @tr_epilogue
+
+@tr_ret_rip_changed:
+    mov   eax, BB_ASM_RET_CHAIN_MISS
+    jmp   @tr_epilogue
+
+@tr_ret_ok:
+    xor   eax, eax
+
+@tr_epilogue:
+    mov   qword ptr [r14 + TFRM_BUDGET], rbp
+    add   rsp, 40
+    pop   r15
+    pop   r14
+    pop   r13
+    pop   r12
+    pop   rbp
+    pop   rbx
+    ret
+
+cpueaxh_trace_exec_asm ENDP
 
 ; ============================================================================
 ; Direct-Threaded Dispatch Table (must match BBOpKind 0..92 one-for-one)

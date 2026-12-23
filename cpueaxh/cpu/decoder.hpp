@@ -1194,7 +1194,8 @@ inline void cpu_decode_instruction(
     // Only set the flag when no other side-channel forces us to keep the
     // scalar snapshot (UD / BP / vector dispatch handle their own state).
     if ((dec->flags & (DECODED_FLAG_UD | DECODED_FLAG_BP | DECODED_FLAG_TOUCHES_VECTOR | DECODED_FLAG_INLINE_RET)) == 0) {
-        if (cpu_decoder_classify_no_fault(buf, fetched, prefix_len, opc,
+        if (handler == execute_inc ||
+            cpu_decoder_classify_no_fault(buf, fetched, prefix_len, opc,
                 group_reg, group3_reg, fe_reg, ff_reg, group2_reg)) {
             dec->flags |= DECODED_FLAG_NO_FAULT;
         }

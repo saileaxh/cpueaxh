@@ -88,9 +88,15 @@ void inc_rm8(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_
         return;
     }
     uint8_t src = (uint8_t)read_inc_rm_operand(ctx, modrm, mem_addr, 8);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     uint8_t result = (uint8_t)(src + 1);
-    update_flags_inc8(ctx, src, result);
     write_inc_rm_operand(ctx, modrm, mem_addr, 8, result);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    update_flags_inc8(ctx, src, result);
 }
 
 // FF /0 - INC r/m16
@@ -101,9 +107,15 @@ void inc_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint16_t src = (uint16_t)read_inc_rm_operand(ctx, modrm, mem_addr, 16);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     uint16_t result = (uint16_t)(src + 1);
-    update_flags_inc16(ctx, src, result);
     write_inc_rm_operand(ctx, modrm, mem_addr, 16, result);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    update_flags_inc16(ctx, src, result);
 }
 
 // FF /0 - INC r/m32
@@ -114,9 +126,15 @@ void inc_rm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint32_t src = (uint32_t)read_inc_rm_operand(ctx, modrm, mem_addr, 32);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     uint32_t result = (uint32_t)(src + 1);
-    update_flags_inc32(ctx, src, result);
     write_inc_rm_operand(ctx, modrm, mem_addr, 32, result);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    update_flags_inc32(ctx, src, result);
 }
 
 // REX.W + FF /0 - INC r/m64
@@ -127,9 +145,15 @@ void inc_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint64_t src = read_inc_rm_operand(ctx, modrm, mem_addr, 64);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     uint64_t result = src + 1;
-    update_flags_inc64(ctx, src, result);
     write_inc_rm_operand(ctx, modrm, mem_addr, 64, result);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    update_flags_inc64(ctx, src, result);
 }
 
 // --- INC decode helpers ---

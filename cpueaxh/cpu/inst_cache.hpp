@@ -136,11 +136,15 @@ inline bool cpu_inst_cache_init(InstCache* cache, uint32_t slot_bits = CPU_INST_
     }
     const uint32_t count = 1u << slot_bits;
     cache->slots = reinterpret_cast<InstCacheEntry*>(
-        CPUEAXH_ALLOC_ZEROED(sizeof(InstCacheEntry) * count));
+        CPUEAXH_ALLOC(sizeof(InstCacheEntry) * count));
     if (!cache->slots) {
         cache->slot_count = 0;
         cache->slot_mask = 0;
         return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        cache->slots[i].tag = 0;
+        cache->slots[i].version = 0;
     }
     cache->slot_count = count;
     cache->slot_mask = count - 1u;
@@ -255,11 +259,32 @@ inline InstCacheEntry* cpu_inst_cache_lookup(
         return NULL;
     }
     InstCacheEntry* slot = &cache->slots[cpu_inst_cache_index(cache, rip)];
-    if (slot->tag != rip || slot->phys_tag != phys_tag || slot->version != ver || slot->mode.bits != mode.bits) {
+    if (slot->tag != rip || slot->phys_tag != phys_tag || slot->mode.bits != mode.bits) {
 #if defined(CPUEAXH_INST_CACHE_STATS)
         cache->misses++;
 #endif
         return NULL;
+    }
+    if (slot->version != ver) {
+        // Selective SMC survival: if exactly one single-page write bumped this
+        // page's version to `ver`, and this instruction's physical byte range is
+        // strictly disjoint from [smc_last_phys_start, smc_last_phys_end), the
+        // decoded entry is still 100% valid -- refresh its version and avoid re-decode.
+        const uint64_t len = (uint64_t)slot->decoded.length;
+        const bool survived = (ver != 0 &&
+            slot->version + 1ULL == ver &&
+            ver == mgr->smc_last_new_ver &&
+            len != 0 &&
+            ((phys_tag & (1ULL << 63)) == 0) &&
+            (((phys_tag ^ (phys_tag + len - 1ULL)) & CPUEAXH_PAGE_MASK) == 0) &&
+            (phys_tag + len <= mgr->smc_last_phys_start || phys_tag >= mgr->smc_last_phys_end));
+        if (!survived) {
+#if defined(CPUEAXH_INST_CACHE_STATS)
+            cache->misses++;
+#endif
+            return NULL;
+        }
+        slot->version = ver;
     }
 #if defined(CPUEAXH_INST_CACHE_STATS)
     cache->hits++;

@@ -222,7 +222,7 @@ inline bool cpu_bb_cache_init(BasicBlockCache* cache, uint32_t slot_bits = CPU_B
     const uint32_t count = 1u << slot_bits;
     const uint32_t op_cap = count * 6u; // avg ~6 ops per real x86-64 basic block
     cache->slots = reinterpret_cast<BasicBlock*>(
-        CPUEAXH_ALLOC_ZEROED(sizeof(BasicBlock) * count));
+        CPUEAXH_ALLOC(sizeof(BasicBlock) * count));
     if (!cache->slots) {
         cache->op_pool = NULL;
         cache->slot_count = 0;
@@ -232,7 +232,7 @@ inline bool cpu_bb_cache_init(BasicBlockCache* cache, uint32_t slot_bits = CPU_B
         return false;
     }
     cache->op_pool = reinterpret_cast<BBMicroOp*>(
-        CPUEAXH_ALLOC_ZEROED(sizeof(BBMicroOp) * op_cap));
+        CPUEAXH_ALLOC(sizeof(BBMicroOp) * op_cap));
     if (!cache->op_pool) {
         CPUEAXH_FREE(cache->slots);
         cache->slots = NULL;
@@ -241,6 +241,9 @@ inline bool cpu_bb_cache_init(BasicBlockCache* cache, uint32_t slot_bits = CPU_B
         cache->op_pool_used = 0;
         cache->op_pool_capacity = 0;
         return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        cache->slots[i].count = 0;
     }
     cache->slot_count = count;
     cache->slot_mask = count - 1u;

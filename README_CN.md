@@ -125,7 +125,7 @@ escape 的用途，是把模拟器中的特定指令转交给主机侧执行或�
 
 ### 8. 零 JIT BasicBlock 引擎、FastTLB 与内存优化
 - **零 JIT / 兼容 HVCI 与内核态**：不申请任何可执行内存或 shellcode，Windows 用户态（`cpueaxh`）、Windows 内核态（`kcpueaxh`）与 Linux/POSIX 用户态共享同一套核心实现。
-- **双后端 BasicBlock 分发器**：将热点直链 x86-64 指令编译为紧凑微指令并存入共享 Arena 池，配合块内死标志消除（DFE）、8 组 `CMP/TEST/DEC + JCC` 宏指令融合、正向 `JMP` 超级块合并，以及带物理页标签的代码缓存和 `MOV CR3` Global-Page TLB 保留。MSVC x64 下采用静态 MASM64 Direct-Threaded 分发器（`bb_dispatch.asm`），Linux/GCC/Clang 及非 x64 平台自动切换为统一纯 C++ 便携分发器（`cpueaxh_bb_exec_cpp`）。
+- **静态 x86-64 Direct-Threaded BasicBlock 引擎**：将热点直链 x86-64 指令编译为紧凑微指令并存入共享 Arena 池，配合块内死标志消除（DFE）、8 组 `CMP/TEST/DEC + JCC` 宏指令融合、正向 `JMP` 超级块合并、汇编内间接跳转直链（`RET`/`JMP r64`/`CALL r64`）、独立 `CODE_PRE` 纯汇编跟踪分发路径（`cpueaxh_trace_exec_asm`）、精确字节区间 SMC 增量失效与高频 SMC 自适应降级，以及带物理页标签的代码缓存和 `MOV CR3` Global-Page TLB 保留。Windows MSVC/WDK（`bb_dispatch.asm`）与 Linux/macOS GCC/Clang x86-64（`bb_dispatch_sysv.hpp`，32 位 PIC/PIE 相对跳转表）默认均启用静态纯汇编 Direct-Threaded 分发器。
 - **64 项 Addend FastTLB 与页批量字符串指令**：读/写分离的 64 项 FastTLB（`fast_tlb_r` / `fast_tlb_w`）单次加法直访宿主页，配合 `REP MOVS/STOS` 页批量快路径（保留精确重叠与 SMC 语义）。
 - **按 4KB 页延迟分配（Demand-Zero）**：`cpueaxh_mem_map()` 仅在首次写入时按页提交物理内存，`cpueaxh_mem_protect()` / `cpueaxh_mem_unmap()` 拆分区域时直接转移页指针所有权、零 `MEMCPY`。
 - **缓存懒分配与档位控制**：`cpueaxh_open()` 空闲占用仅 ~35 KB，首次执行时按需初始化；支持 `CPUEAXH_CACHE_PROFILE_TINY`（~133 KB）/ `DEFAULT`（~427 KB）/ `PERF`（~819 KB）/ `NONE`，可通过 `cpueaxh_cache_trim()` 主动回收缓存、通过 `cpueaxh_mem_stats()` 查询实时内存占用。
@@ -341,7 +341,25 @@ if (cpueaxh_mem_regions(engine, &regions, &count) == CPUEAXH_ERR_OK) {
 g++ -std=c++20 -O2 -Icpueaxh cpueaxh/cpueaxh.cpp cpueaxh/cpueaxh_core.cpp your_app.cpp -o your_app
 ```
 
-在非 MSVC 平台（或定义了 `-DCPUEAXH_USE_MASM_BB_DISPATCH=0`）下，引擎会自动启用统一的纯 C++ BasicBlock + FastTLB 分发器（`cpueaxh_bb_exec_cpp`）。
+在 Linux/macOS x86-64（GCC/Clang）下会自动启用内置 System V 纯汇编 Direct-Threaded 分发器（`bb_dispatch_sysv.hpp`），无需额外传入 `.S` 文件。
+
+## 性能基准
+
+在 **Intel Core i5-14600KF**（Windows x64，单线程，Release 构建）上使用完全相同的 6 组 x86-64 机器码对 4 个引擎实测对比：
+
+![x86-64 模拟器性能对比](assets/benchmark.png)
+
+| 基准项 | `cpueaxh` (Zero-JIT) | `Unicorn 2.1.4` (TCG JIT) | `Bochs 3.x` (`bochscpu`) | `mwemu 1.0.2` (Rust) |
+|---|---:|---:|---:|---:|
+| **1. Tight ALU Loop (50M insts)** | **839.0 MIPS** | **2,389.9 MIPS** | 153.9 MIPS | 31.8 MIPS |
+| **2. Mem + Stack + Call/Ret (26M insts)** | **370.9 MIPS** | 116.4 MIPS | 111.7 MIPS | 27.1 MIPS |
+| **3. Bulk `REP MOVSB` (64 MB)** | **50.23 GB/s** | 0.030 GB/s | 0.087 GB/s | 6.45 GB/s |
+| **4. Self-Modifying Code (10K hits)** | **2.76 ms** | 65.59 ms | **2.48 ms** | 4.02 ms |
+| **5. Cold-Start Lifecycle (500×)** | **49.2 ms** | 133.2 ms | 289.1 ms | 156.5 ms |
+| **6. Code-Hooked Trace (1M insts)** | **210.3 MIPS** | 163.7 MIPS | 138.1 MIPS | 30.2 MIPS |
+
+- 对比零 JIT 解释器（**Bochs 3.x** / **mwemu 1.0.2**）：`cpueaxh` 在纯计算循环上快 **5.5× / 26.4×**，在内存 + 栈 + Call/Ret 负载上快 **3.3× / 13.7×**，冷启动生命周期快 **5.9× / 3.2×**，逐条 Code Hook 跟踪快 **1.5× / 7.0×**。
+- 对比 **Unicorn 2.1.4（QEMU TCG JIT）**：纯寄存器紧循环仍是 JIT 占优，但在**内存 + 栈 + Call/Ret**（**3.2×**）、**自修改代码 SMC**（**23.8×**）、**短生命周期冷启动**（**2.7×**）、**逐条 `CODE_PRE` 跟踪**（**1.28×**）及 **`REP MOVSB` 批量拷贝**（**1,674×**）上，零 JIT 的 `cpueaxh` 全面领先，且不申请任何可执行内存、原生兼容内核态与 HVCI。
 
 ## 验证与测试
 

@@ -125,7 +125,7 @@ Multiple escape callbacks may be registered per instruction class with independe
 
 ### 8. Zero-JIT BasicBlock engine, FastTLB & memory efficiency
 - **Zero-JIT / HVCI & kernel safe**: allocates no executable memory or shellcode; works identically in Windows user mode (`cpueaxh`), Windows kernel mode (`kcpueaxh`), and Linux/POSIX user mode.
-- **Dual-backend BasicBlock dispatcher**: compiles straight-line hot x86-64 sequences into compact micro-ops packed in a shared Arena pool with intra-block Dead-Flag Elimination (DFE), 8 fused `CMP/TEST/DEC + JCC` macro-ops, forward-`JMP` superblock chaining, and physical-tagged code cache + `MOV CR3` Global-page TLB retention. Uses a static MASM64 direct-threaded dispatcher (`bb_dispatch.asm`) on MSVC x64 and a unified portable pure-C++ dispatcher (`cpueaxh_bb_exec_cpp`) on Linux/GCC/Clang/non-x64 platforms.
+- **Static x86-64 direct-threaded BasicBlock engine**: compiles straight-line hot x86-64 sequences into compact micro-ops packed in a shared Arena pool with intra-block Dead-Flag Elimination (DFE), 8 fused `CMP/TEST/DEC + JCC` macro-ops, forward-`JMP` superblock chaining, in-ASM indirect branch chaining (`RET`/`JMP r64`/`CALL r64`), dedicated ASM `CODE_PRE` traced BasicBlock dispatch (`cpueaxh_trace_exec_asm`), byte-range selective SMC invalidation + adaptive high-SMC bypass, and physical-tagged code cache + `MOV CR3` Global-page TLB retention. Uses a static direct-threaded x86-64 assembly dispatcher on both Windows MSVC/WDK (`bb_dispatch.asm`) and Linux/macOS GCC/Clang (`bb_dispatch_sysv.hpp`, 32-bit PIC/PIE-safe relative jump table).
 - **64-entry Addend FastTLB & bulk string ops**: register-resident read/write FastTLB (`fast_tlb_r` / `fast_tlb_w`) for single-addend host page access, plus page-bulk `REP MOVS/STOS` acceleration with exact overlap and SMC handling.
 - **Demand-zero paged Guest memory**: `cpueaxh_mem_map()` allocates 4 KB pages lazily on first write and transfers page ownership with zero `memcpy` on `cpueaxh_mem_protect()` / `cpueaxh_mem_unmap()` splits.
 - **Configurable cache profiles & lazy allocation**: `cpueaxh_open()` stays ~35 KB until first execution; callers can select `CPUEAXH_CACHE_PROFILE_TINY` (~133 KB), `DEFAULT` (~427 KB), `PERF` (~819 KB), or `NONE`, reclaim cache pools via `cpueaxh_cache_trim()`, and inspect live usage with `cpueaxh_mem_stats()`.
@@ -341,7 +341,25 @@ The core library builds natively on Linux with zero external dependencies, zero 
 g++ -std=c++20 -O2 -Icpueaxh cpueaxh/cpueaxh.cpp cpueaxh/cpueaxh_core.cpp your_app.cpp -o your_app
 ```
 
-On non-MSVC platforms (or when `-DCPUEAXH_USE_MASM_BB_DISPATCH=0` is defined), the engine automatically uses the unified pure-C++ BasicBlock + FastTLB dispatcher (`cpueaxh_bb_exec_cpp`).
+On x86-64 Linux/macOS (GCC/Clang), the embedded System V direct-threaded assembly dispatcher (`bb_dispatch_sysv.hpp`) is enabled automatically with no extra `.S` files required.
+
+## Benchmark
+
+Measured on **Intel Core i5-14600KF** (Windows x64, single-threaded, Release builds) running identical x86-64 machine code across all 4 engines:
+
+![x86-64 emulator benchmark](assets/benchmark.png)
+
+| Benchmark | `cpueaxh` (Zero-JIT) | `Unicorn 2.1.4` (TCG JIT) | `Bochs 3.x` (`bochscpu`) | `mwemu 1.0.2` (Rust) |
+|---|---:|---:|---:|---:|
+| **1. Tight ALU Loop (50M insts)** | **839.0 MIPS** | **2,389.9 MIPS** | 153.9 MIPS | 31.8 MIPS |
+| **2. Mem + Stack + Call/Ret (26M insts)** | **370.9 MIPS** | 116.4 MIPS | 111.7 MIPS | 27.1 MIPS |
+| **3. Bulk `REP MOVSB` (64 MB)** | **50.23 GB/s** | 0.030 GB/s | 0.087 GB/s | 6.45 GB/s |
+| **4. Self-Modifying Code (10K hits)** | **2.76 ms** | 65.59 ms | **2.48 ms** | 4.02 ms |
+| **5. Cold-Start Lifecycle (500×)** | **49.2 ms** | 133.2 ms | 289.1 ms | 156.5 ms |
+| **6. Code-Hooked Trace (1M insts)** | **210.3 MIPS** | 163.7 MIPS | 138.1 MIPS | 30.2 MIPS |
+
+- Compared with zero-JIT interpreters (**Bochs 3.x** / **mwemu 1.0.2**), `cpueaxh` is **5.5× / 26.4×** faster on tight ALU loops, **3.3× / 13.7×** faster on memory + stack + call/ret workloads, **5.9× / 3.2×** faster on cold-start lifecycle, and **1.5× / 7.0×** faster on per-instruction hooked traces.
+- Compared with **Unicorn 2.1.4 (QEMU TCG JIT)**, TCG JIT leads on pure-register tight loops, while zero-JIT `cpueaxh` is **3.2×** faster on memory + stack + call/ret, **23.8×** faster on self-modifying code, **2.7×** faster on cold-start lifecycle, **1.28×** faster on per-instruction `CODE_PRE` traces, and **1,674×** faster on bulk `REP MOVSB` — without allocating any executable memory.
 
 ## Verification & testing
 
