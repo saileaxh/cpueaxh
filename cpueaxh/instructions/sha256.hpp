@@ -6,6 +6,34 @@ static inline bool cpu_has_sha_feature() {
     return (cpu_info[1] & (1 << 29)) != 0;
 }
 
+static inline bool is_sha1nexte_instruction(const uint8_t* code, int len, int prefix_len) {
+    if (!code || prefix_len + 3 >= len) {
+        return false;
+    }
+    return code[prefix_len] == 0x0F && code[prefix_len + 1] == 0x38 && code[prefix_len + 2] == 0xC8;
+}
+
+static inline bool is_sha1msg1_instruction(const uint8_t* code, int len, int prefix_len) {
+    if (!code || prefix_len + 3 >= len) {
+        return false;
+    }
+    return code[prefix_len] == 0x0F && code[prefix_len + 1] == 0x38 && code[prefix_len + 2] == 0xC9;
+}
+
+static inline bool is_sha1msg2_instruction(const uint8_t* code, int len, int prefix_len) {
+    if (!code || prefix_len + 3 >= len) {
+        return false;
+    }
+    return code[prefix_len] == 0x0F && code[prefix_len + 1] == 0x38 && code[prefix_len + 2] == 0xCA;
+}
+
+static inline bool is_sha1rnds4_instruction(const uint8_t* code, int len, int prefix_len) {
+    if (!code || prefix_len + 4 >= len) {
+        return false;
+    }
+    return code[prefix_len] == 0x0F && code[prefix_len + 1] == 0x3A && code[prefix_len + 2] == 0xCC;
+}
+
 static inline bool is_sha256rnds2_instruction(const uint8_t* code, int len, int prefix_len) {
     if (!code || prefix_len + 3 >= len) {
         return false;
@@ -295,4 +323,149 @@ static inline void execute_sha256msg2(CPU_CONTEXT* ctx, uint8_t* code, size_t co
         return;
     }
     set_xmm128(ctx, dest, apply_sha256msg2(src1, src2));
+}
+
+static inline uint32_t sha1_rol32(uint32_t value, int shift) {
+    return (value << shift) | (value >> (32 - shift));
+}
+
+static inline void execute_sha1nexte(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    const DecodedInstruction inst = decode_sha256_instruction(ctx, code, code_size, 0xC8);
+    if (cpu_has_exception(ctx)) return;
+    if (!cpu_has_sha_feature()) { raise_ud_ctx(ctx); return; }
+
+    const int dest = decode_movdq_xmm_reg_index(ctx, inst.modrm);
+    const XMMRegister src1 = get_xmm128(ctx, dest);
+    const XMMRegister src2 = read_sha256_source_operand(ctx, &inst);
+    if (cpu_has_exception(ctx)) return;
+
+    XMMRegister result = src2;
+    sha256_set_dword(&result, 3, sha256_get_dword(src2, 3) + sha1_rol32(sha256_get_dword(src1, 3), 30));
+    set_xmm128(ctx, dest, result);
+}
+
+static inline void execute_sha1msg1(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    const DecodedInstruction inst = decode_sha256_instruction(ctx, code, code_size, 0xC9);
+    if (cpu_has_exception(ctx)) return;
+    if (!cpu_has_sha_feature()) { raise_ud_ctx(ctx); return; }
+
+    const int dest = decode_movdq_xmm_reg_index(ctx, inst.modrm);
+    const XMMRegister src1 = get_xmm128(ctx, dest);
+    const XMMRegister src2 = read_sha256_source_operand(ctx, &inst);
+    if (cpu_has_exception(ctx)) return;
+
+    const uint32_t w0 = sha256_get_dword(src1, 3);
+    const uint32_t w1 = sha256_get_dword(src1, 2);
+    const uint32_t w2 = sha256_get_dword(src1, 1);
+    const uint32_t w3 = sha256_get_dword(src1, 0);
+    const uint32_t w4 = sha256_get_dword(src2, 3);
+    const uint32_t w5 = sha256_get_dword(src2, 2);
+    XMMRegister result = {};
+    sha256_set_dword(&result, 3, w2 ^ w0);
+    sha256_set_dword(&result, 2, w3 ^ w1);
+    sha256_set_dword(&result, 1, w4 ^ w2);
+    sha256_set_dword(&result, 0, w5 ^ w3);
+    set_xmm128(ctx, dest, result);
+}
+
+static inline void execute_sha1msg2(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    const DecodedInstruction inst = decode_sha256_instruction(ctx, code, code_size, 0xCA);
+    if (cpu_has_exception(ctx)) return;
+    if (!cpu_has_sha_feature()) { raise_ud_ctx(ctx); return; }
+
+    const int dest = decode_movdq_xmm_reg_index(ctx, inst.modrm);
+    const XMMRegister src1 = get_xmm128(ctx, dest);
+    const XMMRegister src2 = read_sha256_source_operand(ctx, &inst);
+    if (cpu_has_exception(ctx)) return;
+
+    const uint32_t w13 = sha256_get_dword(src2, 2);
+    const uint32_t w14 = sha256_get_dword(src2, 1);
+    const uint32_t w15 = sha256_get_dword(src2, 0);
+    const uint32_t w16 = sha1_rol32(sha256_get_dword(src1, 3) ^ w13, 1);
+    const uint32_t w17 = sha1_rol32(sha256_get_dword(src1, 2) ^ w14, 1);
+    const uint32_t w18 = sha1_rol32(sha256_get_dword(src1, 1) ^ w15, 1);
+    const uint32_t w19 = sha1_rol32(sha256_get_dword(src1, 0) ^ w16, 1);
+    XMMRegister result = {};
+    sha256_set_dword(&result, 3, w16);
+    sha256_set_dword(&result, 2, w17);
+    sha256_set_dword(&result, 1, w18);
+    sha256_set_dword(&result, 0, w19);
+    set_xmm128(ctx, dest, result);
+}
+
+static inline void execute_sha1rnds4(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    DecodedInstruction inst = {};
+    size_t offset = 0;
+    bool has_lock = false;
+    bool has_simd_pfx = false;
+
+    ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false;
+    ctx->operand_size_override = ctx->address_size_override = false;
+    while (offset < code_size) {
+        const uint8_t p = code[offset];
+        if (p == 0x66 || p == 0xF2 || p == 0xF3) { has_simd_pfx = true; offset++; }
+        else if (p == 0x67) { ctx->address_size_override = true; offset++; }
+        else if (cpu_try_apply_rex_prefix(ctx, p)) { offset++; }
+        else if (p == 0xF0) { has_lock = true; offset++; }
+        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) { offset++; }
+        else break;
+    }
+    if (has_lock || has_simd_pfx) { raise_ud_ctx(ctx); return; }
+    if (offset + 5 > code_size) { raise_gp_ctx(ctx, 0); return; }
+    if (code[offset++] != 0x0F || code[offset++] != 0x3A || code[offset++] != 0xCC) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    inst.opcode = 0xCC;
+    inst.address_size = ctx->cs.descriptor.long_mode ? (ctx->address_size_override ? 32 : 64)
+                                                     : (ctx->address_size_override ? 16 : 32);
+    decode_modrm_movdq(ctx, &inst, code, code_size, &offset, false);
+    if (cpu_has_exception(ctx)) return;
+    if (offset >= code_size) { raise_gp_ctx(ctx, 0); return; }
+    inst.immediate = code[offset++];
+    inst.imm_size = 1;
+    inst.inst_size = (int)offset;
+    finalize_rip_relative_address(ctx, &inst, inst.inst_size);
+    ctx->last_inst_size = inst.inst_size;
+
+    if (!cpu_has_sha_feature()) { raise_ud_ctx(ctx); return; }
+
+    const int dest = decode_movdq_xmm_reg_index(ctx, inst.modrm);
+    const XMMRegister src1 = get_xmm128(ctx, dest);
+    const XMMRegister src2 = read_sha256_source_operand(ctx, &inst);
+    if (cpu_has_exception(ctx)) return;
+
+    const uint32_t fn_sel = (uint32_t)(inst.immediate & 3u);
+    const uint32_t k = (fn_sel == 0u) ? 0x5A827999u
+                     : (fn_sel == 1u) ? 0x6ED9EBA1u
+                     : (fn_sel == 2u) ? 0x8F1BBCDCu
+                                      : 0xCA62C1D6u;
+    auto sha1_f = [fn_sel](uint32_t b, uint32_t c, uint32_t d) -> uint32_t {
+        if (fn_sel == 0u) return (b & c) ^ ((~b) & d);
+        if (fn_sel == 2u) return (b & c) ^ (b & d) ^ (c & d);
+        return b ^ c ^ d;
+    };
+
+    uint32_t a = sha256_get_dword(src1, 3);
+    uint32_t b = sha256_get_dword(src1, 2);
+    uint32_t c = sha256_get_dword(src1, 1);
+    uint32_t d = sha256_get_dword(src1, 0);
+    uint32_t e = 0;
+
+    for (int r = 0; r < 4; ++r) {
+        const uint32_t w_in = sha256_get_dword(src2, 3 - r) + ((r == 0) ? 0u : e);
+        const uint32_t next_a = sha1_f(b, c, d) + sha1_rol32(a, 5) + w_in + k;
+        e = d;
+        d = c;
+        c = sha1_rol32(b, 30);
+        b = a;
+        a = next_a;
+    }
+
+    XMMRegister result = {};
+    sha256_set_dword(&result, 3, a);
+    sha256_set_dword(&result, 2, b);
+    sha256_set_dword(&result, 1, c);
+    sha256_set_dword(&result, 0, d);
+    set_xmm128(ctx, dest, result);
 }

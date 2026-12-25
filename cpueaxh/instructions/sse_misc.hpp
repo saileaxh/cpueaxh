@@ -127,7 +127,7 @@ return inst;
         raise_ud_ctx(ctx);
     }
 
-    if (has_unsupported_prefix) {
+    if (inst.opcode == 0x2B && has_unsupported_prefix) {
         raise_ud_ctx(ctx);
     }
 
@@ -139,18 +139,8 @@ return inst;
     }
 
     decode_modrm_sse_misc(ctx, &inst, code, code_size, &offset, has_lock_prefix);
-
-    uint8_t reg = (inst.modrm >> 3) & 0x07;
-    if (inst.opcode == 0x18) {
-        if (reg > 3) {
-            raise_ud_ctx(ctx);
-        }
-    }
-    else if (inst.opcode == 0x0D) {
-        if (reg > 1) {
-            raise_ud_ctx(ctx);
-        }
-    }
+    // Per Intel SDM, all 0F 0D /0..7 (PREFETCH/PREFETCHW/PREFETCHWT1/hint) and
+    // 0F 18 /0..7 (PREFETCHh/reserved hint NOPs) with mod != 3 are valid hint NOPs.
 
     inst.inst_size = (int)offset;
     finalize_rip_relative_address(ctx, &inst, (int)offset);

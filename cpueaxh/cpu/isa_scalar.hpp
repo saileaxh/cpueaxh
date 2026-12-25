@@ -1063,6 +1063,22 @@ inline void execute_fsgsbase(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) 
         raise_ud_ctx(ctx);
         return;
     }
+    if ((ctx->control_regs[REG_CR4] & (1ULL << 16)) == 0) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    int leaf0[4] = {};
+    cpueaxh_host_cpuidex(leaf0, 0, 0);
+    if (leaf0[0] < 7) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    int leaf7[4] = {};
+    cpueaxh_host_cpuidex(leaf7, 7, 0);
+    if ((leaf7[1] & (1 << 0)) == 0) {
+        raise_ud_ctx(ctx);
+        return;
+    }
     const uint8_t modrm = code[offset + 2];
     if (((modrm >> 6) & 3u) != 3u) {
         raise_ud_ctx(ctx);

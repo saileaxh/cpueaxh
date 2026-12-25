@@ -654,7 +654,8 @@ static cpueaxh_err cpueaxh_apply_memory_mode(cpueaxh_engine* engine, uint32_t me
     const bool enable_paging = (memory_mode == CPUEAXH_MEMORY_MODE_PAGING);
     const bool nxe = (engine->context.msr_efer & (1ULL << 11)) != 0;
     const bool wp  = (engine->context.control_regs[REG_CR0] & (1ULL << 16)) != 0;
-    mm_set_paging_state(&engine->memory_manager, enable_paging, engine->context.control_regs[REG_CR3], nxe, wp);
+    const bool pge = (engine->context.control_regs[REG_CR4] & (1ULL << 7)) != 0;
+    mm_set_paging_state(&engine->memory_manager, enable_paging, engine->context.control_regs[REG_CR3], nxe, wp, pge);
     return CPUEAXH_ERR_OK;
 }
 
@@ -873,10 +874,11 @@ static cpueaxh_err cpueaxh_reg_write_raw(CPU_CONTEXT* context, int regid, const 
     if (control_reg_index >= 0) {
         context->control_regs[control_reg_index] = *reinterpret_cast<const uint64_t*>(value);
         if (context->mem_mgr && context->mem_mgr->paging_enabled &&
-            (control_reg_index == REG_CR3 || control_reg_index == REG_CR0)) {
+            (control_reg_index == REG_CR3 || control_reg_index == REG_CR0 || control_reg_index == REG_CR4)) {
             const bool nxe = (context->msr_efer & (1ULL << 11)) != 0;
             const bool wp  = (context->control_regs[REG_CR0] & (1ULL << 16)) != 0;
-            mm_set_paging_state(context->mem_mgr, true, context->control_regs[REG_CR3], nxe, wp);
+            const bool pge = (context->control_regs[REG_CR4] & (1ULL << 7)) != 0;
+            mm_set_paging_state(context->mem_mgr, true, context->control_regs[REG_CR3], nxe, wp, pge);
         }
         return CPUEAXH_ERR_OK;
     }
@@ -1311,7 +1313,8 @@ extern "C" cpueaxh_err cpueaxh_msr_write(cpueaxh_engine* engine, uint32_t msr, u
         if (engine->memory_manager.paging_enabled) {
             mm_set_paging_state(&engine->memory_manager, true, ctx->control_regs[REG_CR3],
                                 (value & (1ULL << 11)) != 0,
-                                (ctx->control_regs[REG_CR0] & (1ULL << 16)) != 0);
+                                (ctx->control_regs[REG_CR0] & (1ULL << 16)) != 0,
+                                (ctx->control_regs[REG_CR4] & (1ULL << 7)) != 0);
         }
         return CPUEAXH_ERR_OK;
     case 0xC0000081u: ctx->msr_star = value; return CPUEAXH_ERR_OK;
@@ -1952,18 +1955,14 @@ extern "C" cpueaxh_err cpueaxh_exception_clear(cpueaxh_engine* engine) {
 }
 
 static bool cpueaxh_host_supports_avx() {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     int regs[4] = {};
-    __cpuid(regs, 1);
+    cpueaxh_host_cpuidex(regs, 1, 0);
     const int needed = (1 << 27) | (1 << 28); // OSXSAVE | AVX
     if ((regs[2] & needed) != needed) {
         return false;
     }
-    const unsigned long long xcr0 = _xgetbv(0);
+    const uint64_t xcr0 = cpueaxh_host_xgetbv(0);
     return (xcr0 & 0x6ULL) == 0x6ULL;
-#else
-    return false;
-#endif
 }
 
 extern "C" cpueaxh_err cpueaxh_host_call(cpueaxh_engine* engine, cpueaxh_cb_host_bridge_t bridge) {

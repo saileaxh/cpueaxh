@@ -1200,5 +1200,148 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
         return true;
     }
 
+    // --- F16C: VCVTPH2PS (VEX.128/256.66.0F38.W0 13 /r) ---
+    if (is_c4 && map == 2u && pp == 1u && opc == 0x13) {
+        if (W || vvvv != 0) {
+            raise_ud_ctx(ctx);
+            return true;
+        }
+        setup_vex_rex();
+        DecodedInstruction inst = {};
+        inst.opcode = opc;
+        inst.address_size = cpu_decode_default_address_size(ctx);
+        if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return true;
+        isa_finalize_ea(ctx, &inst, offset);
+
+        const size_t lanes = L ? 8u : 4u;
+        const int dst_bits = L ? 256 : 128;
+        uint8_t src_buf[64] = {};
+        uint8_t dst_buf[64] = {};
+        if (((inst.modrm >> 6) & 0x03u) == 3u) {
+            isa_vec_read_reg(ctx, isa_rm_index(ctx, inst.modrm), 128, src_buf);
+        }
+        else {
+            if (!isa_vec_read_mem(ctx, inst.mem_address, lanes * 2u, src_buf)) return true;
+        }
+        for (size_t i = 0; i < lanes; ++i) {
+            uint16_t h = 0;
+            CPUEAXH_MEMCPY(&h, src_buf + i * 2u, 2u);
+            const uint32_t sign = ((uint32_t)(h >> 15)) << 31;
+            const uint32_t exp  = (h >> 10) & 0x1Fu;
+            uint32_t mant       = h & 0x3FFu;
+            uint32_t f32 = 0;
+            if (exp == 0u) {
+                if (mant == 0u) {
+                    f32 = sign;
+                }
+                else {
+                    int32_t e = -14;
+                    while ((mant & 0x400u) == 0u) {
+                        mant <<= 1;
+                        --e;
+                    }
+                    mant &= 0x3FFu;
+                    f32 = sign | ((uint32_t)(e + 127) << 23) | (mant << 13);
+                }
+            }
+            else if (exp == 31u) {
+                f32 = (mant == 0u) ? (sign | 0x7F800000u) : (sign | 0x7FC00000u | (mant << 13));
+            }
+            else {
+                f32 = sign | ((exp + 112u) << 23) | (mant << 13);
+            }
+            CPUEAXH_MEMCPY(dst_buf + i * 4u, &f32, 4u);
+        }
+        isa_vec_write_reg(ctx, isa_reg_index(ctx, inst.modrm), dst_bits, dst_buf, true);
+        return true;
+    }
+
+    // --- F16C: VCVTPS2PH (VEX.128/256.66.0F3A.W0 1D /r ib) ---
+    if (is_c4 && map == 3u && pp == 1u && opc == 0x1D) {
+        if (W || vvvv != 0) {
+            raise_ud_ctx(ctx);
+            return true;
+        }
+        setup_vex_rex();
+        DecodedInstruction inst = {};
+        inst.opcode = opc;
+        inst.address_size = cpu_decode_default_address_size(ctx);
+        if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return true;
+        if (!isa_parse_imm(ctx, code, code_size, &offset, 1, false, &inst)) return true;
+        isa_finalize_ea(ctx, &inst, offset);
+
+        const uint8_t imm = (uint8_t)inst.immediate;
+        const uint32_t rc = (imm & 0x04u) ? ((ctx->mxcsr >> 13) & 3u) : (uint32_t)(imm & 3u);
+        const size_t lanes = L ? 8u : 4u;
+        const int src_bits = L ? 256 : 128;
+        uint8_t src_buf[64] = {};
+        uint8_t dst_buf[64] = {};
+        isa_vec_read_reg(ctx, isa_reg_index(ctx, inst.modrm), src_bits, src_buf);
+
+        for (size_t i = 0; i < lanes; ++i) {
+            uint32_t f = 0;
+            CPUEAXH_MEMCPY(&f, src_buf + i * 4u, 4u);
+            const uint16_t sign = (uint16_t)((f >> 16) & 0x8000u);
+            const uint32_t exp  = (f >> 23) & 0xFFu;
+            const uint32_t mant = f & 0x7FFFFFu;
+            uint16_t h = 0;
+            if (exp == 0xFFu) {
+                h = (mant == 0u) ? (uint16_t)(sign | 0x7C00u)
+                                 : (uint16_t)(sign | 0x7E00u | (uint16_t)(mant >> 13));
+            }
+            else if (exp == 0u && mant == 0u) {
+                h = sign;
+            }
+            else {
+                const uint32_t sig = (exp == 0u) ? mant : (0x800000u | mant);
+                const int32_t e = (exp == 0u) ? -126 : ((int32_t)exp - 127);
+                const int32_t h_exp = e + 15;
+                if (h_exp >= 31) {
+                    if (rc == 0u)      h = (uint16_t)(sign | 0x7C00u);
+                    else if (rc == 3u) h = (uint16_t)(sign | 0x7BFFu);
+                    else if (rc == 1u) h = (sign != 0u) ? (uint16_t)0xFC00u : (uint16_t)0x7BFFu;
+                    else               h = (sign == 0u) ? (uint16_t)0x7C00u : (uint16_t)0xFBFFu;
+                }
+                else if (h_exp >= 1) {
+                    const uint32_t q   = (sig >> 13) & 0x3FFu;
+                    const uint32_t rem = sig & 0x1FFFu;
+                    bool inc = false;
+                    if (rc == 0u)      inc = (rem > 0x1000u) || (rem == 0x1000u && (q & 1u) != 0u);
+                    else if (rc == 1u) inc = (rem != 0u && sign != 0u);
+                    else if (rc == 2u) inc = (rem != 0u && sign == 0u);
+                    const uint32_t res = (((uint32_t)h_exp << 10) | q) + (inc ? 1u : 0u);
+                    h = (uint16_t)(sign | (uint16_t)res);
+                }
+                else {
+                    const int32_t shift = 14 - h_exp;
+                    if (shift <= 24) {
+                        const uint32_t q    = sig >> shift;
+                        const uint32_t half = 1u << (shift - 1);
+                        const uint32_t rem  = sig & ((1u << shift) - 1u);
+                        bool inc = false;
+                        if (rc == 0u)      inc = (rem > half) || (rem == half && (q & 1u) != 0u);
+                        else if (rc == 1u) inc = (rem != 0u && sign != 0u);
+                        else if (rc == 2u) inc = (rem != 0u && sign == 0u);
+                        h = (uint16_t)(sign | (uint16_t)(q + (inc ? 1u : 0u)));
+                    }
+                    else {
+                        if (rc == 1u && sign != 0u && sig != 0u)      h = (uint16_t)(sign | 1u);
+                        else if (rc == 2u && sign == 0u && sig != 0u) h = (uint16_t)(sign | 1u);
+                        else                                          h = sign;
+                    }
+                }
+            }
+            CPUEAXH_MEMCPY(dst_buf + i * 2u, &h, 2u);
+        }
+
+        if (((inst.modrm >> 6) & 0x03u) == 3u) {
+            isa_vec_write_reg(ctx, isa_rm_index(ctx, inst.modrm), 128, dst_buf, true);
+        }
+        else {
+            if (!isa_vec_write_mem(ctx, inst.mem_address, lanes * 2u, dst_buf)) return true;
+        }
+        return true;
+    }
+
     return false;
 }

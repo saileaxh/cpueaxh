@@ -106,6 +106,15 @@ return inst;
     return inst;
 }
 
+inline uint64_t cpu_guest_supported_xcr0() {
+    int leaf1[4] = {};
+    cpu_query_cpuid(leaf1, 1, 0);
+    if ((leaf1[2] & ((1 << 26) | (1 << 27))) != ((1 << 26) | (1 << 27))) {
+        return 0x3ULL;
+    }
+    return cpueaxh_host_xgetbv(0) & 0x7ULL;
+}
+
 inline void execute_cpuid_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction* /*inst_ptr*/) {
     int cpu_info[4] = {};
     const uint32_t leaf = get_reg32(ctx, REG_RAX);
@@ -113,12 +122,90 @@ inline void execute_cpuid_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructio
     cpu_query_cpuid(cpu_info, leaf, subleaf);
 
     if (leaf == 1u) {
+        // Hide VMX (bit 5) and SMX (bit 6); mirror CR4.OSXSAVE into ECX[27].
+        cpu_info[2] &= ~((1 << 5) | (1 << 6));
         if ((cpu_info[2] & (1 << 26)) != 0 && (ctx->control_regs[REG_CR4] & (1ULL << 18)) != 0) {
             cpu_info[2] |= (1 << 27);
         }
         else {
             cpu_info[2] &= ~(1 << 27);
         }
+    }
+    else if (leaf == 7u) {
+        if (subleaf == 0u) {
+            // Expose only extensions fully implemented in cpueaxh so guest CRT/libc/crypto
+            // auto-dispatchers never branch into unimplemented AVX-512 ZMM16..31, AVX-VNNI,
+            // AMX, PKU/OSPKE, TSX, GFNI, or CET-SS instructions.
+            const uint32_t kLeaf7EbxMask =
+                (1u << 0)  | // FSGSBASE
+                (1u << 3)  | // BMI1
+                (1u << 5)  | // AVX2
+                (1u << 7)  | // SMEP
+                (1u << 8)  | // BMI2
+                (1u << 9)  | // ERMS
+                (1u << 13) | // FPU CS/DS deprecated
+                (1u << 18) | // RDSEED
+                (1u << 19) | // ADX
+                (1u << 23) | // CLFLUSHOPT
+                (1u << 24) | // CLWB
+                (1u << 29);  // SHA (SHA-1 & SHA-256)
+            const uint32_t kLeaf7EcxMask =
+                (1u << 0)  | // PREFETCHWT1
+                (1u << 9)  | // VAES (128/256-bit VEX)
+                (1u << 10) | // VPCLMULQDQ (128/256-bit VEX)
+                (1u << 22);  // RDPID
+            const uint32_t kLeaf7EdxMask =
+                (1u << 4)  | // FSRM
+                (1u << 20);  // CET_IBT (ENDBR32/ENDBR64)
+            cpu_info[0] = 0; // max subleaf = 0 (hides 7.1 AVX-VNNI / AVX10 / AMX-FP16 / SHA512)
+            cpu_info[1] = (int)((uint32_t)cpu_info[1] & kLeaf7EbxMask);
+            if ((ctx->control_regs[REG_CR4] & (1ULL << 16)) == 0) {
+                cpu_info[1] &= ~(1 << 0);
+            }
+            cpu_info[2] = (int)((uint32_t)cpu_info[2] & kLeaf7EcxMask);
+            cpu_info[3] = (int)((uint32_t)cpu_info[3] & kLeaf7EdxMask);
+        }
+        else {
+            cpu_info[0] = cpu_info[1] = cpu_info[2] = cpu_info[3] = 0;
+        }
+    }
+    else if (leaf == 0x0Du) {
+        const uint64_t supp_xcr0 = cpu_guest_supported_xcr0();
+        const bool osxsave = (ctx->control_regs[REG_CR4] & (1ULL << 18)) != 0;
+        const int active_bytes = (osxsave && (supp_xcr0 & 0x4ULL) != 0) ? 0x340 : 0x240;
+        const int max_bytes    = ((supp_xcr0 & 0x4ULL) != 0) ? 0x340 : 0x240;
+        if (subleaf == 0u) {
+            cpu_info[0] = (int)(supp_xcr0 & 0x7ULL);
+            cpu_info[1] = active_bytes;
+            cpu_info[2] = max_bytes;
+            cpu_info[3] = 0;
+        }
+        else if (subleaf == 1u) {
+            // Expose XSAVEOPT (bit 0), XSAVEC (bit 1), XGETBV_ECX1 (bit 2); hide XSAVES/XFD.
+            cpu_info[0] &= 0x7;
+            cpu_info[1] = ((cpu_info[0] & 0x2) != 0) ? active_bytes : 0;
+            cpu_info[2] = 0;
+            cpu_info[3] = 0;
+        }
+        else if (subleaf == 2u && (supp_xcr0 & 0x4ULL) != 0) {
+            cpu_info[0] = 0x100; // YMM_Hi128 size = 256B
+            cpu_info[1] = 0x240; // YMM_Hi128 standard offset = 576B
+            cpu_info[2] = 0;
+            cpu_info[3] = 0;
+        }
+        else {
+            cpu_info[0] = cpu_info[1] = cpu_info[2] = cpu_info[3] = 0;
+        }
+    }
+    else if (leaf == 0x1Du || leaf == 0x1Eu || leaf == 0x24u) {
+        // Hide AMX Tile/TMUL and AVX10 leaves
+        cpu_info[0] = cpu_info[1] = cpu_info[2] = cpu_info[3] = 0;
+    }
+    else if (leaf == 0x80000001u) {
+        // Keep LAHF_LM (0), ABM/LZCNT (5), 3DNOWPREFETCH/PREFETCHW (8); hide AMD SSE4a/XOP/FMA4/TBM/SVM.
+        const uint32_t kExt1EcxMask = (1u << 0) | (1u << 5) | (1u << 8);
+        cpu_info[2] = (int)((uint32_t)cpu_info[2] & kExt1EcxMask);
+        cpu_info[3] = (int)((uint32_t)cpu_info[3] & ~0xC0000000u); // hide 3DNow!
     }
 
     set_reg32(ctx, REG_RAX, (uint32_t)cpu_info[0]);

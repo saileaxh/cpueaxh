@@ -512,3 +512,83 @@ inline void execute_sse_0f3a_ext(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
 
     isa_vec_write_reg(ctx, dst_reg, 128, r, false);
 }
+
+// ============================================================================
+// 5. Core MMX & EMMS (NP 0F 77 EMMS, NP 0F 6F/7F MOVQ, NP 0F DB/DF/EB/EF)
+// ============================================================================
+
+inline void execute_mmx_core(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    size_t offset = 0;
+    bool has_lock = false;
+    bool has_rep = false;
+    const bool allow_rex = cpu_allows_rex_prefix(ctx);
+
+    ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false;
+    ctx->operand_size_override = ctx->address_size_override = false;
+    while (offset < code_size) {
+        const uint8_t p = code[offset];
+        if (p == 0x66) { ctx->operand_size_override = true; offset++; }
+        else if (p == 0x67) { ctx->address_size_override = true; offset++; }
+        else if (p == 0xF2 || p == 0xF3) { has_rep = true; offset++; }
+        else if (p == 0xF0) { has_lock = true; offset++; }
+        else if (allow_rex && p >= 0x40 && p <= 0x4F) {
+            ctx->rex_present = true;
+            ctx->rex_w = ((p >> 3) & 1) != 0;
+            ctx->rex_r = ((p >> 2) & 1) != 0;
+            ctx->rex_x = ((p >> 1) & 1) != 0;
+            ctx->rex_b = (p & 1) != 0;
+            offset++;
+        }
+        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) { offset++; }
+        else break;
+    }
+
+    if (has_lock || has_rep || ctx->operand_size_override || offset + 2 > code_size || code[offset] != 0x0F) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    const uint8_t op2 = code[offset + 1];
+    offset += 2;
+
+    if (op2 == 0x77) { // EMMS
+        ctx->last_inst_size = (int)offset;
+        ctx->x87_tag_word = 0xFFFFu;
+        return;
+    }
+
+    DecodedInstruction inst = {};
+    inst.opcode = op2;
+    inst.address_size = cpu_decode_default_address_size(ctx);
+    if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return;
+    isa_finalize_ea(ctx, &inst, offset);
+
+    const int mm_reg = (inst.modrm >> 3) & 0x07;
+    const int mm_rm  = inst.modrm & 0x07;
+    const bool is_mem = ((inst.modrm >> 6) & 0x03u) != 3u;
+
+    if (op2 == 0x7F) { // MOVQ mm/m64, mm
+        const uint64_t val = ctx->mm[mm_reg];
+        if (is_mem) {
+            write_memory_qword(ctx, inst.mem_address, val);
+            if (cpu_has_exception(ctx)) return;
+        }
+        else {
+            ctx->mm[mm_rm] = val;
+        }
+        ctx->x87_tag_word = 0u;
+        return;
+    }
+
+    const uint64_t src = is_mem ? read_memory_qword(ctx, inst.mem_address) : ctx->mm[mm_rm];
+    if (cpu_has_exception(ctx)) return;
+
+    switch (op2) {
+    case 0x6F: ctx->mm[mm_reg] = src; break;                       // MOVQ mm, mm/m64
+    case 0xDB: ctx->mm[mm_reg] = ctx->mm[mm_reg] & src; break;     // PAND
+    case 0xDF: ctx->mm[mm_reg] = (~ctx->mm[mm_reg]) & src; break;  // PANDN
+    case 0xEB: ctx->mm[mm_reg] = ctx->mm[mm_reg] | src; break;     // POR
+    case 0xEF: ctx->mm[mm_reg] = ctx->mm[mm_reg] ^ src; break;     // PXOR
+    default: raise_ud_ctx(ctx); return;
+    }
+    ctx->x87_tag_word = 0u;
+}

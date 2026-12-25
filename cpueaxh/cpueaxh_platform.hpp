@@ -353,6 +353,87 @@ inline bool cpueaxh_host_rdrand16(uint16_t* out_val) {
 #endif
 }
 
+inline bool cpueaxh_host_rdseed64(uint64_t* out_val) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    unsigned __int64 v = 0;
+    for (int tries = 0; tries < 16; ++tries) {
+        if (_rdseed64_step(&v) != 0) {
+            *out_val = (uint64_t)v;
+            return true;
+        }
+    }
+    return cpueaxh_host_rdrand64(out_val);
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    uint64_t v = 0;
+    unsigned char ok = 0;
+    for (int tries = 0; tries < 16; ++tries) {
+        __asm__ __volatile__("rdseed %0; setc %1" : "=r"(v), "=qm"(ok));
+        if (ok != 0) {
+            *out_val = v;
+            return true;
+        }
+    }
+    return cpueaxh_host_rdrand64(out_val);
+#else
+    *out_val = 0;
+    return false;
+#endif
+}
+
+inline bool cpueaxh_host_rdseed32(uint32_t* out_val) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    unsigned int v = 0;
+    for (int tries = 0; tries < 16; ++tries) {
+        if (_rdseed32_step(&v) != 0) {
+            *out_val = (uint32_t)v;
+            return true;
+        }
+    }
+    return cpueaxh_host_rdrand32(out_val);
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    uint32_t v = 0;
+    unsigned char ok = 0;
+    for (int tries = 0; tries < 16; ++tries) {
+        __asm__ __volatile__("rdseed %0; setc %1" : "=r"(v), "=qm"(ok));
+        if (ok != 0) {
+            *out_val = v;
+            return true;
+        }
+    }
+    return cpueaxh_host_rdrand32(out_val);
+#else
+    *out_val = 0;
+    return false;
+#endif
+}
+
+inline bool cpueaxh_host_rdseed16(uint16_t* out_val) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    unsigned short v = 0;
+    for (int tries = 0; tries < 16; ++tries) {
+        if (_rdseed16_step(&v) != 0) {
+            *out_val = (uint16_t)v;
+            return true;
+        }
+    }
+    return cpueaxh_host_rdrand16(out_val);
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    uint16_t v = 0;
+    unsigned char ok = 0;
+    for (int tries = 0; tries < 16; ++tries) {
+        __asm__ __volatile__("rdseed %0; setc %1" : "=r"(v), "=qm"(ok));
+        if (ok != 0) {
+            *out_val = v;
+            return true;
+        }
+    }
+    return cpueaxh_host_rdrand16(out_val);
+#else
+    *out_val = 0;
+    return false;
+#endif
+}
+
 // ============================================================================
 // Portable Atomic CAS / XOR / BTS / BTR helpers
 // ============================================================================

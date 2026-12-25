@@ -11,13 +11,23 @@ void init_cpu_context(CPU_CONTEXT* ctx, MEMORY_MANAGER* mem_mgr, bool start_in_c
     ctx->control_regs[REG_CR0] = 0x80000011ull;
     {
         uint64_t cr4 = 0x00000620ull; // PAE | OSFXSR | OSXMMEXCPT
+        int leaf0[4] = {};
         int leaf1[4] = {};
+        cpueaxh_host_cpuidex(leaf0, 0, 0);
         cpueaxh_host_cpuidex(leaf1, 1, 0);
         if ((leaf1[2] & ((1 << 26) | (1 << 27))) == ((1 << 26) | (1 << 27))) {
-            cr4 |= (1ull << 18); // OSXSAVE (so out-of-the-box XGETBV matches CPUID.OSXSAVE)
+            cr4 |= (1ull << 18); // OSXSAVE (so out-of-the-box XGETBV/XSAVE match CPUID.OSXSAVE)
+        }
+        if (leaf0[0] >= 7) {
+            int leaf7[4] = {};
+            cpueaxh_host_cpuidex(leaf7, 7, 0);
+            if ((leaf7[1] & (1 << 0)) != 0) {
+                cr4 |= (1ull << 16); // FSGSBASE (matches modern Win10+/Linux5.9+ user-mode CR4)
+            }
         }
         ctx->control_regs[REG_CR4] = cr4;
     }
+    ctx->msr_efer = 0x00000D01ull; // SCE | LME | LMA | NXE (consistent with long_mode_active = true)
 
     ctx->cs.selector = 0x08;
     ctx->cs.descriptor.base = 0;

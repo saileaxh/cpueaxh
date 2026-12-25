@@ -421,8 +421,11 @@ inline DecodedExecuteFn cpu_decoder_resolve_two_byte_misc(
     if (opc == 0x0FC7 && is_rdpid_instruction(buf, fetched, prefix_len)) return execute_rdpid;
     if (opc == 0x0FC7 && (prefix_len + 2) < (int)fetched) {
         const uint8_t modrm = buf[prefix_len + 2];
-        if ((((modrm >> 3) & 0x07) == 7) && (((modrm >> 6) & 0x03) == 3)) { *out_ud = true; return NULL; }
-        if ((((modrm >> 3) & 0x07) == 6) && (((modrm >> 6) & 0x03) == 3)) return execute_rdrand;
+        const uint8_t mod = (uint8_t)((modrm >> 6) & 0x03);
+        const uint8_t reg = (uint8_t)((modrm >> 3) & 0x07);
+        if (mod == 3 && reg == 7) return execute_rdseed;
+        if (mod == 3 && reg == 6) return execute_rdrand;
+        if (mod != 3 && reg == 4) return execute_xsavec;
         return execute_cmpxchg8b16b;
     }
     if (opc == 0x0FC7) {
@@ -867,6 +870,9 @@ inline void cpu_decode_instruction(
     else if ((opc == 0x0FDB || opc == 0x0FDF || opc == 0x0FEB || opc == 0x0FEF) && mandatory_prefix == 0x66) {
         handler = execute_sse2_int_logic;
     }
+    else if ((opc == 0x0F77 || opc == 0x0FDB || opc == 0x0FDF || opc == 0x0FEB || opc == 0x0FEF) && mandatory_prefix == 0x00) {
+        handler = execute_mmx_core;
+    }
     else if (opc == 0x0F38 && is_pshufb_instruction(buf, fetched, prefix_len)) {
         handler = execute_pshufb;
     }
@@ -876,7 +882,10 @@ inline void cpu_decode_instruction(
         handler = execute_crc32_movbe;
     }
     else if (opc == 0x0F38 && mandatory_prefix == 0) {
-        if (is_sha256rnds2_instruction(buf, fetched, prefix_len)) handler = execute_sha256rnds2;
+        if (is_sha1nexte_instruction(buf, fetched, prefix_len)) handler = execute_sha1nexte;
+        else if (is_sha1msg1_instruction(buf, fetched, prefix_len)) handler = execute_sha1msg1;
+        else if (is_sha1msg2_instruction(buf, fetched, prefix_len)) handler = execute_sha1msg2;
+        else if (is_sha256rnds2_instruction(buf, fetched, prefix_len)) handler = execute_sha256rnds2;
         else if (is_sha256msg1_instruction(buf, fetched, prefix_len)) handler = execute_sha256msg1;
         else if (is_sha256msg2_instruction(buf, fetched, prefix_len)) handler = execute_sha256msg2;
         else { dec->flags |= DECODED_FLAG_UD; return; }
@@ -923,6 +932,9 @@ inline void cpu_decode_instruction(
     }
     else if ((opc == 0x0F6F || opc == 0x0F7F || opc == 0x0FD7) && (mandatory_prefix == 0x66 || mandatory_prefix == 0xF3)) {
         handler = execute_sse2_mov_int;
+    }
+    else if ((opc == 0x0F6F || opc == 0x0F7F) && mandatory_prefix == 0x00) {
+        handler = execute_mmx_core;
     }
     else if (opc == 0x0FF0 || opc == 0x0FF7) {
         handler = execute_sse2_misc;
@@ -993,6 +1005,9 @@ inline void cpu_decode_instruction(
         }
         else if (opc == 0x0F3A && is_palignr_instruction(buf, fetched, prefix_len)) {
             handler = execute_palignr;
+        }
+        else if (opc == 0x0F3A && mandatory_prefix == 0 && is_sha1rnds4_instruction(buf, fetched, prefix_len)) {
+            handler = execute_sha1rnds4;
         }
         else if (opc == 0x0F3A && mandatory_prefix == 0x66) {
             bool g_ud = false;

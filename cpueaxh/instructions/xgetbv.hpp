@@ -90,7 +90,11 @@ inline void execute_xgetbv_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructi
         }
     }
 
-    uint64_t value = cpueaxh_host_xgetbv(xcr_index);
+    // Only expose XCR0 state components modeled consistently across CPU_CONTEXT
+    // and XSAVE/XRSTOR/CPUID(0xD): X87 (bit 0) | SSE (bit 1) | AVX YMM_Hi128 (bit 2).
+    // Masking out host AVX-512 (bits 5..7), PKRU (bit 9), CET, and AMX prevents
+    // guest CRT/libc dispatchers from selecting ZMM16..ZMM31 or RDPKRU paths.
+    uint64_t value = cpueaxh_host_xgetbv(xcr_index) & 0x7ULL;
     set_reg32(ctx, REG_RAX, (uint32_t)value);
     set_reg32(ctx, REG_RDX, (uint32_t)(value >> 32));
 }

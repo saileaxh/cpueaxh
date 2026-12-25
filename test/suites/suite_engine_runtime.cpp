@@ -1283,6 +1283,346 @@ bool test_default_cpuid_and_xgetbv_out_of_box(TestContext& tctx) {
     return tctx.check(ok, "default_cpuid_and_xgetbv_out_of_box", ok ? "ok" : "failed");
 }
 
+bool test_cpuid_xcr0_cr4_feature_consistency(TestContext& tctx) {
+    if (!tctx.should_run_case("cpuid_xcr0_cr4_feature_consistency")) return true;
+
+    cpueaxh_engine* eng = nullptr;
+    if (cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng) != CPUEAXH_ERR_OK) return false;
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+    const std::uint64_t kCode = 0x100000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x2000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    // 1. Default IA32_EFER must have SCE | LME | LMA | NXE (0xD01)
+    std::uint64_t efer = 0;
+    cpueaxh_msr_read(eng, 0xC0000080u, &efer);
+
+    // 2. Query CPUID(7,0), CPUID(7,1), CPUID(0xD,0), XGETBV(0), and WRFSBASE/RDFSBASE out-of-box:
+    const std::uint8_t probe_code[] = {
+        // CPUID(7, 0) -> store EBX in R8D, ECX in R9D, EDX in R10D
+        0xB8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+        0x31, 0xC9,                   // xor ecx, ecx
+        0x0F, 0xA2,                   // cpuid
+        0x41, 0x89, 0xD8,             // mov r8d, ebx
+        0x41, 0x89, 0xC9,             // mov r9d, ecx
+        0x41, 0x89, 0xD2,             // mov r10d, edx
+        // CPUID(7, 1) -> store EAX in R11D
+        0xB8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+        0xB9, 0x01, 0x00, 0x00, 0x00, // mov ecx, 1
+        0x0F, 0xA2,                   // cpuid
+        0x41, 0x89, 0xC3,             // mov r11d, eax
+        // CPUID(0xD, 0) -> store EAX in R12D, EBX in R13D
+        0xB8, 0x0D, 0x00, 0x00, 0x00, // mov eax, 0xD
+        0x31, 0xC9,                   // xor ecx, ecx
+        0x0F, 0xA2,                   // cpuid
+        0x41, 0x89, 0xC4,             // mov r12d, eax
+        0x41, 0x89, 0xDD,             // mov r13d, ebx
+        // XGETBV(0) -> store EAX in R14D
+        0x31, 0xC9,                   // xor ecx, ecx
+        0x0F, 0x01, 0xD0,             // xgetbv
+        0x41, 0x89, 0xC6,             // mov r14d, eax
+        // WRFSBASE rdi; RDFSBASE r15
+        0xF3, 0x48, 0x0F, 0xAE, 0xD7, // wrfsbase rdi
+        0xF3, 0x49, 0x0F, 0xAE, 0xC7  // rdfsbase r15
+    };
+    const std::uint64_t kFsTest = 0x00007FF712345000ULL;
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &kFsTest);
+    cpueaxh_mem_write(eng, kCode, probe_code, sizeof(probe_code));
+    cpueaxh_err e_probe = cpueaxh_emu_start(eng, kCode, kCode + sizeof(probe_code), 0, 0);
+
+    std::uint64_t r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0, cr4 = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R8,  &r8);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R9,  &r9);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R10, &r10);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R11, &r11);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R12, &r12);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R13, &r13);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R14, &r14);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R15, &r15);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_CR4, &cr4);
+
+    // 3. Clearing CR4.FSGSBASE must clear CPUID(7,0).EBX[0] and make RDFSBASE raise #UD!
+    std::uint64_t cr4_no_fsgs = cr4 & ~(1ULL << 16);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_CR4, &cr4_no_fsgs);
+    const std::uint8_t rdfs_ud_code[] = { 0xF3, 0x48, 0x0F, 0xAE, 0xC0 }; // rdfsbase rax
+    cpueaxh_mem_write(eng, kCode + 0x100, rdfs_ud_code, sizeof(rdfs_ud_code));
+    cpueaxh_err e_fs_ud = cpueaxh_emu_start(eng, kCode + 0x100, kCode + 0x100 + sizeof(rdfs_ud_code), 0, 0);
+    std::uint32_t exc_fs = cpueaxh_code_exception(eng);
+    cpueaxh_close(eng);
+
+    // AVX512F (bit 16), PKU/OSPKE (ECX bits 3,4), AVX-VNNI (7.1 EAX), and XCR0 bits > 2 must be masked 0.
+    const bool no_avx512_leak = ((r8 & (1ULL << 16)) == 0) && ((r9 & ((1ULL << 3) | (1ULL << 4))) == 0) &&
+                                (r11 == 0) && ((r14 & ~0x7ULL) == 0) && ((r12 & ~0x7ULL) == 0);
+    const bool xsave_size_ok  = (r13 == ((r14 & 0x4ULL) ? 0x340ULL : 0x240ULL));
+    bool ok = (e_probe == CPUEAXH_ERR_OK &&
+               (efer & 0xD01ULL) == 0xD01ULL &&
+               no_avx512_leak && xsave_size_ok &&
+               r15 == kFsTest &&
+               e_fs_ud == CPUEAXH_ERR_EXCEPTION && exc_fs == CPUEAXH_EXCEPTION_UD);
+    return tctx.check(ok, "cpuid_xcr0_cr4_feature_consistency",
+        "efer=" + to_hex64(efer) + " l7_ebx=" + to_hex64(r8) + " l7_ecx=" + to_hex64(r9) +
+        " ld_ebx=" + to_hex64(r13) + " xcr0=" + to_hex64(r14) + " fs=" + to_hex64(r15));
+}
+
+bool test_rdseed_and_f16c_roundtrip(TestContext& tctx) {
+    if (!tctx.should_run_case("rdseed_and_f16c_roundtrip")) return true;
+
+    cpueaxh_engine* eng = nullptr;
+    if (cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng) != CPUEAXH_ERR_OK) return false;
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kData = 0x101000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x2000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    // 8 float32 inputs for 256-bit F16C roundtrip:
+    const float in_f32[8] = {
+        0.0f, -0.0f, 1.0f, -1.5f,
+        65504.0f, -0.00006103515625f /* 2^-14 */, 3.5f, 100000.0f /* -> +Inf in RNE, +65504 in RZ */
+    };
+    cpueaxh_mem_write(eng, kData, in_f32, sizeof(in_f32));
+
+    const std::uint8_t code[] = {
+        // rdseed rax; jnc fail; rdseed ecx; jnc fail; rdseed dx
+        0x48, 0x0F, 0xC7, 0xF8,                   // rdseed rax
+        0x0F, 0xC7, 0xF9,                         // rdseed ecx
+        0x66, 0x0F, 0xC7, 0xFA,                   // rdseed dx
+        // vmovups ymm1, [rdi]
+        0xC5, 0xFC, 0x10, 0x0F,
+        // vcvtps2ph xmm2, ymm1, 0x00 (RNE)
+        0xC4, 0xE3, 0x7D, 0x1D, 0xCA, 0x00,
+        // vcvtps2ph [rdi + 0x40], ymm1, 0x03 (RZ: 100000.0f -> 0x7BFF = 65504.0f)
+        0xC4, 0xE3, 0x7D, 0x1D, 0x4F, 0x40, 0x03,
+        // vcvtph2ps ymm3, xmm2
+        0xC4, 0xE2, 0x7D, 0x13, 0xDA,
+        // vcvtph2ps ymm4, [rdi + 0x40]
+        0xC4, 0xE2, 0x7D, 0x13, 0x67, 0x40,
+        // vmovups [rdi + 0x80], ymm3
+        0xC5, 0xFC, 0x11, 0x9F, 0x80, 0x00, 0x00, 0x00,
+        // vmovups [rdi + 0xA0], ymm4
+        0xC5, 0xFC, 0x11, 0xA7, 0xA0, 0x00, 0x00, 0x00
+    };
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &kData);
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+
+    std::uint64_t rflags = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_EFLAGS, &rflags);
+    float out_rne[8] = {}, out_rz[8] = {};
+    cpueaxh_mem_read(eng, kData + 0x80, out_rne, sizeof(out_rne));
+    cpueaxh_mem_read(eng, kData + 0xA0, out_rz,  sizeof(out_rz));
+
+    // Also verify F2 0F C7 F8 raises #UD
+    const std::uint8_t bad_rdseed[] = { 0xF2, 0x48, 0x0F, 0xC7, 0xF8 };
+    cpueaxh_mem_write(eng, kCode + 0x100, bad_rdseed, sizeof(bad_rdseed));
+    cpueaxh_err e_ud = cpueaxh_emu_start(eng, kCode + 0x100, kCode + 0x100 + sizeof(bad_rdseed), 0, 0);
+    std::uint32_t exc_ud = cpueaxh_code_exception(eng);
+    cpueaxh_close(eng);
+
+    std::uint32_t inf_bits = 0, neg0_bits = 0;
+    std::memcpy(&inf_bits, &out_rne[7], 4);
+    std::memcpy(&neg0_bits, &out_rne[1], 4);
+    bool ok = (err == CPUEAXH_ERR_OK && (rflags & 1ULL) != 0 &&
+               out_rne[0] == 0.0f && neg0_bits == 0x80000000u &&
+               out_rne[2] == 1.0f && out_rne[3] == -1.5f &&
+               out_rne[4] == 65504.0f && out_rne[5] == -0.00006103515625f &&
+               out_rne[6] == 3.5f && inf_bits == 0x7F800000u &&
+               out_rz[7] == 65504.0f &&
+               e_ud == CPUEAXH_ERR_EXCEPTION && exc_ud == CPUEAXH_EXCEPTION_UD);
+    return tctx.check(ok, "rdseed_and_f16c_roundtrip",
+        "err=" + std::to_string(err) + " rne7=" + to_hex32(inf_bits) + " rz7=" + std::to_string(out_rz[7]));
+}
+
+bool test_sha1_ni_nist_abc(TestContext& tctx) {
+    if (!tctx.should_run_case("sha1_ni_nist_abc")) return true;
+
+    cpueaxh_engine* eng = nullptr;
+    if (cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng) != CPUEAXH_ERR_OK) return false;
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kData = 0x101000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x2000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    // Probe CPUID(7, 0).EBX[29] (SHA-NI) via guest CPUID
+    const std::uint8_t sha_probe[] = { 0xB8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2 };
+    cpueaxh_mem_write(eng, kCode, sha_probe, sizeof(sha_probe));
+    if (cpueaxh_emu_start(eng, kCode, kCode + sizeof(sha_probe), 0, 0) != CPUEAXH_ERR_OK) {
+        cpueaxh_close(eng);
+        return false;
+    }
+    std::uint64_t rbx_feat = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RBX, &rbx_feat);
+    if ((rbx_feat & (1ULL << 29)) == 0) {
+        cpueaxh_close(eng);
+        return tctx.check(true, "sha1_ni_nist_abc", "skipped (host lacks SHA-NI)");
+    }
+
+    // Padded 64-byte SHA-1 block for "abc", pre-byte-swapped into Intel SHA-NI XMM layout
+    // (each 16B chunk has big-endian W[4k] in DWORD[3], W[4k+1] in DWORD[2], W[4k+2] in DWORD[1], W[4k+3] in DWORD[0]):
+    // "abc" -> W[0]=0x61626380, W[1..14]=0, W[15]=24 (0x00000018).
+    const std::uint32_t msg_xmm[16] = {
+        0u, 0u, 0u, 0x61626380u, // MSG0 (xmm4): W3, W2, W1, W0
+        0u, 0u, 0u, 0u,          // MSG1 (xmm5): W7..W4
+        0u, 0u, 0u, 0u,          // MSG2 (xmm6): W11..W8
+        0x00000018u, 0u, 0u, 0u  // MSG3 (xmm7): W15, W14, W13, W12
+    };
+    cpueaxh_mem_write(eng, kData, msg_xmm, sizeof(msg_xmm));
+
+    // Initial SHA-1 state: A=0x67452301, B=0xEFCDAB89, C=0x98BADCFE, D=0x10325476, E=0xC3D2E1F0
+    cpueaxh_x86_xmm abcd_init = {
+        (static_cast<std::uint64_t>(0x98BADCFEu) << 32) | 0x10325476ULL, // DWORD[1]=C, DWORD[0]=D
+        (static_cast<std::uint64_t>(0x67452301u) << 32) | 0xEFCDAB89ULL  // DWORD[3]=A, DWORD[2]=B
+    };
+    cpueaxh_x86_xmm e0_init = { 0ULL, static_cast<std::uint64_t>(0xC3D2E1F0u) << 32 }; // DWORD[3]=E
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM0, &abcd_init);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM1, &e0_init);
+
+    // Emit canonical 80-round Intel SHA-NI compression using SHA1RNDS4, SHA1NEXTE, SHA1MSG1, SHA1MSG2:
+    // xmm0 = ABCD, xmm1 = E0, xmm2 = E1, xmm3 = TMP, xmm4..xmm7 = MSG0..MSG3
+    std::vector<std::uint8_t> code;
+    auto emit = [&](std::initializer_list<std::uint8_t> b) { code.insert(code.end(), b.begin(), b.end()); };
+    // Load MSG0..MSG3 into xmm4..xmm7 from [rdi + 0..48]
+    emit({ 0xF3, 0x0F, 0x6F, 0x27 });       // movdqu xmm4, [rdi]
+    emit({ 0xF3, 0x0F, 0x6F, 0x6F, 0x10 }); // movdqu xmm5, [rdi+0x10]
+    emit({ 0xF3, 0x0F, 0x6F, 0x77, 0x20 }); // movdqu xmm6, [rdi+0x20]
+    emit({ 0xF3, 0x0F, 0x6F, 0x7F, 0x30 }); // movdqu xmm7, [rdi+0x30]
+
+    auto paddd    = [&](uint8_t dst, uint8_t src) { emit({ 0x66, 0x0F, 0xFE, (uint8_t)(0xC0 | (dst << 3) | src) }); };
+    auto movdqa   = [&](uint8_t dst, uint8_t src) { emit({ 0x66, 0x0F, 0x6F, (uint8_t)(0xC0 | (dst << 3) | src) }); };
+    auto pxor     = [&](uint8_t dst, uint8_t src) { emit({ 0x66, 0x0F, 0xEF, (uint8_t)(0xC0 | (dst << 3) | src) }); };
+    auto rnds4    = [&](uint8_t dst, uint8_t src, uint8_t imm) { emit({ 0x0F, 0x3A, 0xCC, (uint8_t)(0xC0 | (dst << 3) | src), imm }); };
+    auto nexte    = [&](uint8_t dst, uint8_t src) { emit({ 0x0F, 0x38, 0xC8, (uint8_t)(0xC0 | (dst << 3) | src) }); };
+    auto msg1     = [&](uint8_t dst, uint8_t src) { emit({ 0x0F, 0x38, 0xC9, (uint8_t)(0xC0 | (dst << 3) | src) }); };
+    auto msg2     = [&](uint8_t dst, uint8_t src) { emit({ 0x0F, 0x38, 0xCA, (uint8_t)(0xC0 | (dst << 3) | src) }); };
+
+    // Rounds 0..3
+    paddd(1, 4);
+    movdqa(2, 0);
+    rnds4(0, 1, 0);
+    // Rounds 4..79 (19 groups of 4 rounds)
+    for (int grp = 1; grp < 20; ++grp) {
+        const uint8_t cur_e  = (grp & 1) ? 2 : 1;
+        const uint8_t prev_e = (grp & 1) ? 1 : 2;
+        const uint8_t m_cur  = (uint8_t)(4 + (grp & 3));
+        const uint8_t m_prev = (uint8_t)(4 + ((grp - 1) & 3));
+        const uint8_t m_m2   = (uint8_t)(4 + ((grp - 2) & 3));
+        const uint8_t m_m3   = (uint8_t)(4 + ((grp - 3) & 3));
+        const uint8_t fn_imm = (uint8_t)(grp / 5);
+
+        if (grp >= 4) {
+            pxor(m_cur, m_m2);
+            msg2(m_cur, m_prev);
+        }
+        nexte(cur_e, m_cur);
+        movdqa(prev_e, 0);
+        if (grp >= 3 && grp <= 18) {
+            msg1(m_m3, m_m2);
+        }
+        rnds4(0, cur_e, fn_imm);
+    }
+    // Final E = sha1nexte(E_last, zero) -> after grp=19 (cur_e=2, prev_e=1), prev_e=1 holds pre-round-76 ABCD!
+    pxor(3, 3);
+    nexte(1, 3);
+
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &kData);
+    cpueaxh_mem_write(eng, kCode, code.data(), code.size());
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + code.size(), 0, 0);
+
+    cpueaxh_x86_xmm abcd_out = {}, e_out = {};
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM0, &abcd_out);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM1, &e_out);
+    cpueaxh_close(eng);
+
+    const std::uint32_t h0 = 0x67452301u + static_cast<std::uint32_t>(abcd_out.high >> 32);
+    const std::uint32_t h1 = 0xEFCDAB89u + static_cast<std::uint32_t>(abcd_out.high & 0xFFFFFFFFu);
+    const std::uint32_t h2 = 0x98BADCFEu + static_cast<std::uint32_t>(abcd_out.low >> 32);
+    const std::uint32_t h3 = 0x10325476u + static_cast<std::uint32_t>(abcd_out.low & 0xFFFFFFFFu);
+    const std::uint32_t h4 = 0xC3D2E1F0u + static_cast<std::uint32_t>(e_out.high >> 32);
+
+    // NIST SHA-1("abc") = a9993e36 4706816a ba3e2571 7850c26c 9cd0d89d
+    bool ok = (err == CPUEAXH_ERR_OK &&
+               h0 == 0xA9993E36u && h1 == 0x4706816Au &&
+               h2 == 0xBA3E2571u && h3 == 0x7850C26Cu && h4 == 0x9CD0D89Du);
+    return tctx.check(ok, "sha1_ni_nist_abc",
+        to_hex32(h0) + " " + to_hex32(h1) + " " + to_hex32(h2) + " " + to_hex32(h3) + " " + to_hex32(h4));
+}
+
+bool test_xsave_family_and_cache_ops(TestContext& tctx) {
+    if (!tctx.should_run_case("xsave_family_and_cache_ops")) return true;
+
+    cpueaxh_engine* eng = nullptr;
+    if (cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng) != CPUEAXH_ERR_OK) return false;
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kBuf1 = 0x102000ULL; // 64-byte aligned standard XSAVE area
+    const std::uint64_t kBuf2 = 0x102800ULL; // 64-byte aligned compacted XSAVEC area
+    cpueaxh_mem_map(eng, kCode, 0x4000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    cpueaxh_x86_ymm y0_orig = { { 0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL },
+                                { 0xCAFEBABE12345678ULL, 0x0FEDCBA987654321ULL } };
+    cpueaxh_x86_ymm y15_orig = { { 0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL },
+                                 { 0x13579BDF2468ACE0ULL, 0xFDB97531ECA86420ULL } };
+    std::uint64_t mm3_orig = 0xDEADBEEFCAFE1234ULL;
+    std::uint32_t mxcsr_orig = 0x00005F80u; // RZ rounding mode
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_YMM0,  &y0_orig);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_YMM15, &y15_orig);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_MM3,   &mm3_orig);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_MXCSR, &mxcsr_orig);
+
+    const std::uint8_t code[] = {
+        // Cache/fence/prefetch instructions advertised by CPUID:
+        0x66, 0x0F, 0xAE, 0x3F,             // clflushopt [rdi]
+        0x66, 0x0F, 0xAE, 0x37,             // clwb [rdi]
+        0x0F, 0xAE, 0xE9,                   // lfence (rm=1)
+        0x0F, 0xAE, 0xF2,                   // mfence (rm=2)
+        0x0F, 0xAE, 0xFB,                   // sfence (rm=3)
+        0x0F, 0x0D, 0x0F,                   // prefetchw [rdi]
+        0x0F, 0x0D, 0x17,                   // prefetchwt1 [rdi]
+        0x0F, 0x18, 0x3F,                   // hint nop 0F 18 /7 [rdi]
+        // eax = 7, edx = 0
+        0xB8, 0x07, 0x00, 0x00, 0x00,
+        0x31, 0xD2,
+        // xsave64 [rdi]; xsaveopt64 [rdi]; xsavec64 [rsi]
+        0x48, 0x0F, 0xAE, 0x27,
+        0x48, 0x0F, 0xAE, 0x37,
+        0x48, 0x0F, 0xC7, 0x26,
+        // Clobber YMM0..15 (vzeroall), MM3 (pxor mm3, mm3 + emms)
+        0xC5, 0xFC, 0x77,                   // vzeroall
+        0x0F, 0xEF, 0xDB,                   // pxor mm3, mm3
+        0x0F, 0x77,                         // emms
+        // Restore from compacted XSAVEC buffer [rsi] first!
+        0x48, 0x0F, 0xAE, 0x2E
+    };
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &kBuf1);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RSI, &kBuf2);
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+
+    cpueaxh_x86_ymm y0_got = {}, y15_got = {};
+    std::uint64_t mm3_got = 0, xcomp_bv2 = 0;
+    std::uint32_t mxcsr_got = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_YMM0,  &y0_got);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_YMM15, &y15_got);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_MM3,   &mm3_got);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_MXCSR, &mxcsr_got);
+    cpueaxh_mem_read(eng, kBuf2 + 0x208ULL, &xcomp_bv2, sizeof(xcomp_bv2));
+
+    // Misaligned XSAVE ([rdi + 16]) must raise #GP(0)
+    const std::uint8_t misalign_code[] = { 0x48, 0x0F, 0xAE, 0x67, 0x10 }; // xsave64 [rdi+0x10]
+    cpueaxh_mem_write(eng, kCode + 0x100, misalign_code, sizeof(misalign_code));
+    cpueaxh_err e_gp = cpueaxh_emu_start(eng, kCode + 0x100, kCode + 0x100 + sizeof(misalign_code), 0, 0);
+    std::uint32_t exc_gp = cpueaxh_code_exception(eng);
+    cpueaxh_close(eng);
+
+    bool ok = (err == CPUEAXH_ERR_OK &&
+               std::memcmp(&y0_got,  &y0_orig,  sizeof(y0_orig))  == 0 &&
+               std::memcmp(&y15_got, &y15_orig, sizeof(y15_orig)) == 0 &&
+               mm3_got == mm3_orig && mxcsr_got == mxcsr_orig &&
+               xcomp_bv2 == (0x8000000000000007ULL) &&
+               e_gp == CPUEAXH_ERR_EXCEPTION && exc_gp == CPUEAXH_EXCEPTION_GP);
+    return tctx.check(ok, "xsave_family_and_cache_ops",
+        "err=" + std::to_string(err) + " xcomp=" + to_hex64(xcomp_bv2) +
+        " y0_hi=" + to_hex64(y0_got.upper.low) + " mxcsr=" + to_hex32(mxcsr_got));
+}
+
 } // namespace
 
 bool run_suite_engine_runtime(TestContext& ctx) {
@@ -1315,6 +1655,14 @@ bool run_suite_engine_runtime(TestContext& ctx) {
     ok = test_vex_prefixes_vmovsd_vpextrw_and_evex_r(ctx) && ok;
     if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
     ok = test_default_cpuid_and_xgetbv_out_of_box(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_cpuid_xcr0_cr4_feature_consistency(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_rdseed_and_f16c_roundtrip(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_sha1_ni_nist_abc(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_xsave_family_and_cache_ops(ctx) && ok;
     ctx.end_suite();
     return ok;
 }
