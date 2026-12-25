@@ -939,6 +939,12 @@ inline void cpu_decode_instruction(
     else if (opc == 0x0FF0 || opc == 0x0FF7) {
         handler = execute_sse2_misc;
     }
+    else if ((opc == 0x0F12 && (mandatory_prefix == 0xF2 || mandatory_prefix == 0xF3)) ||
+             (opc == 0x0F16 && mandatory_prefix == 0xF3) ||
+             ((opc == 0x0F7C || opc == 0x0F7D || opc == 0x0FD0) &&
+              (mandatory_prefix == 0x66 || mandatory_prefix == 0xF2))) {
+        handler = execute_sse3_legacy;
+    }
     else if ((opc == 0x0F12 || opc == 0x0F13 || opc == 0x0F16 || opc == 0x0F17 || opc == 0x0F50) && mandatory_prefix == 0x66) {
         handler = execute_sse2_mov_pd;
     }

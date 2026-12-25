@@ -122,8 +122,8 @@ inline void execute_cpuid_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructio
     cpu_query_cpuid(cpu_info, leaf, subleaf);
 
     if (leaf == 1u) {
-        // Hide VMX (bit 5) and SMX (bit 6); mirror CR4.OSXSAVE into ECX[27].
-        cpu_info[2] &= ~((1 << 5) | (1 << 6));
+        // Hide MONITOR/MWAIT (bit 3), VMX (bit 5), and SMX (bit 6); mirror CR4.OSXSAVE into ECX[27].
+        cpu_info[2] &= ~((1 << 3) | (1 << 5) | (1 << 6));
         if ((cpu_info[2] & (1 << 26)) != 0 && (ctx->control_regs[REG_CR4] & (1ULL << 18)) != 0) {
             cpu_info[2] |= (1 << 27);
         }

@@ -1623,6 +1623,188 @@ bool test_xsave_family_and_cache_ops(TestContext& tctx) {
         " y0_hi=" + to_hex64(y0_got.upper.low) + " mxcsr=" + to_hex32(mxcsr_got));
 }
 
+bool test_mandatory_prefix_precedence_and_tzcnt16(TestContext& tctx) {
+    if (!tctx.should_run_case("mandatory_prefix_precedence_and_tzcnt16")) return true;
+
+    cpueaxh_engine* eng = nullptr;
+    if (cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng) != CPUEAXH_ERR_OK) return false;
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+    const std::uint64_t kCode = 0x100000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    // Canonical assembler encoding puts F3 (Group 1) BEFORE 66 (Group 3):
+    //   F3 66 0F BC D1   tzcnt dx, cx  (cx=0 -> dx=16, CF=1, ZF=0; BSF would leave dx=0x7777!)
+    //   F3 66 0F BD F1   lzcnt si, cx  (cx=0 -> si=16, CF=1, ZF=0)
+    //   B8 01 00 00 00   mov eax, 1
+    //   0F A2            cpuid         (ECX[3] MONITOR must be masked 0)
+    const std::uint8_t code[] = {
+        0xF3, 0x66, 0x0F, 0xBC, 0xD1, // tzcnt dx, cx
+        0xF3, 0x66, 0x0F, 0xBD, 0xF1, // lzcnt si, cx
+        0x49, 0x89, 0xD0,             // mov r8, rdx (save before cpuid clobbers edx!)
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0x0F, 0xA2                    // cpuid
+    };
+    std::uint64_t rcx = 0xFFFF0000ULL; // low 16 bits == 0!
+    std::uint64_t rdx = 0x11117777ULL;
+    std::uint64_t rsi = 0x22228888ULL;
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RCX, &rcx);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDX, &rdx);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RSI, &rsi);
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+
+    std::uint64_t out_rdx = 0, out_rsi = 0, out_rcx = 0, out_fl = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_R8,  &out_rdx);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RSI, &out_rsi);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RCX, &out_rcx);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_EFLAGS, &out_fl);
+    cpueaxh_close(eng);
+
+    bool ok = (err == CPUEAXH_ERR_OK &&
+               out_rdx == 0x11110010ULL &&
+               out_rsi == 0x22220010ULL &&
+               (out_fl & 1ULL) == 1ULL && (out_fl & 0x40ULL) == 0ULL &&
+               (out_rcx & (1ULL << 3)) == 0ULL);
+    return tctx.check(ok, "mandatory_prefix_precedence_and_tzcnt16",
+        "rdx=" + to_hex64(out_rdx) + " rsi=" + to_hex64(out_rsi) + " fl=" + to_hex64(out_fl));
+}
+
+bool test_legacy_sse3_and_sse41_round_pextrw(TestContext& tctx) {
+    if (!tctx.should_run_case("legacy_sse3_and_sse41_round_pextrw")) return true;
+
+    cpueaxh_engine* eng = nullptr;
+    if (cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng) != CPUEAXH_ERR_OK) return false;
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kData = 0x101000ULL;
+    const std::uint64_t kFs   = 0x101800ULL;
+    cpueaxh_mem_map(eng, kCode, 0x2000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_FS_BASE, &kFs);
+
+    const double pd_a[2] = { 10.0, 3.0 };
+    const double pd_b[2] = { 4.5, -2.5 };
+    const float  ps_a[4] = { -0.3f, 2.5f, 3.5f, -1.2f };
+    const float  ps_b[4] = { 1.0f,  2.0f, 3.0f,  4.0f };
+    cpueaxh_mem_write(eng, kData + 0x00, pd_a, 16);
+    cpueaxh_mem_write(eng, kData + 0x10, pd_b, 16);
+    cpueaxh_mem_write(eng, kData + 0x20, ps_a, 16);
+    cpueaxh_mem_write(eng, kData + 0x30, ps_b, 16);
+
+    const std::uint8_t code[] = {
+        // MOVDDUP xmm0, [rdi + 0x05] -> intentionally unaligned m64 test (reads pd_a[0] if +0, let's read [rdi])
+        0xF2, 0x0F, 0x12, 0x07,                   // movddup xmm0, [rdi]       -> [10.0, 10.0]
+        0x66, 0x0F, 0x7C, 0x47, 0x10,             // haddpd  xmm0, [rdi+0x10]  -> [20.0, 2.0]
+        0x66, 0x0F, 0x7D, 0x47, 0x10,             // hsubpd  xmm0, [rdi+0x10]  -> [18.0, 7.0]
+        0x66, 0x0F, 0xD0, 0x07,                   // addsubpd xmm0, [rdi]      -> [8.0, 10.0]
+        0x66, 0x0F, 0x3A, 0x09, 0x4F, 0x10, 0x01, // roundpd xmm1, [rdi+0x10], 1 (floor) -> [4.0, -3.0]
+        // Float SSE3 + SSE4.1 ROUNDPS:
+        0xF3, 0x0F, 0x12, 0x57, 0x30,             // movsldup xmm2, [rdi+0x30] -> [1, 1, 3, 3]
+        0xF3, 0x0F, 0x16, 0x5F, 0x30,             // movshdup xmm3, [rdi+0x30] -> [2, 2, 4, 4]
+        0xF2, 0x0F, 0x7C, 0xD3,                   // haddps   xmm2, xmm3       -> [2, 6, 4, 8]
+        0xF2, 0x0F, 0x7D, 0xD3,                   // hsubps   xmm2, xmm3       -> [-4, -4, 0, 0]
+        0xF2, 0x0F, 0xD0, 0xD3,                   // addsubps xmm2, xmm3       -> [-6, -2, -4, 4]
+        0x66, 0x0F, 0x3A, 0x08, 0x67, 0x20, 0x00, // roundps  xmm4, [rdi+0x20], 0 (RNE: [-0.0, 2.0, 4.0, -1.0])
+        // SSE4.1 PEXTRW reg & m16 (66 0F 3A 15), VEXTRACTPS (C4 E3 79 17), + fs:-prefixed EVEX VPEXTRW m16:
+        0x66, 0x0F, 0x3A, 0x15, 0xE0, 0x06,       // pextrw eax, xmm4, 6
+        0x66, 0x0F, 0x3A, 0x15, 0x67, 0x50, 0x05, // pextrw word ptr [rdi+0x50], xmm4, 5
+        0xC4, 0xE3, 0x79, 0x17, 0xE1, 0x02,       // vextractps ecx, xmm4, 2 (real VEX vvvv=1111b!)
+        0x64, 0x62, 0xF3, 0x7D, 0x08, 0x15, 0x24, 0x25, 0x08, 0x00, 0x00, 0x00, 0x03 // vpextrw word ptr fs:[8], xmm4, 3
+    };
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &kData);
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+
+    cpueaxh_x86_xmm x0 = {}, x1 = {}, x2 = {}, x4 = {};
+    std::uint64_t rax = 0, rcx_vext = 0;
+    std::uint16_t w_mem = 0, w_fs = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM0, &x0);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM1, &x1);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM2, &x2);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM4, &x4);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX,  &rax);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RCX,  &rcx_vext);
+    cpueaxh_mem_read(eng, kData + 0x50, &w_mem, 2);
+    cpueaxh_mem_read(eng, kFs + 8,      &w_fs,  2);
+    cpueaxh_close(eng);
+
+    double r0[2] = {}, r1[2] = {};
+    float  r2[4] = {}, r4[4] = {};
+    std::uint32_t r4_b0 = 0, r4_b2 = 0;
+    std::memcpy(r0, &x0, 16); std::memcpy(r1, &x1, 16);
+    std::memcpy(r2, &x2, 16); std::memcpy(r4, &x4, 16);
+    std::memcpy(&r4_b0, &r4[0], 4);
+    std::memcpy(&r4_b2, &r4[2], 4);
+    std::uint16_t x4_words[8] = {};
+    std::memcpy(x4_words, &x4, 16);
+
+    bool ok = (err == CPUEAXH_ERR_OK &&
+               r0[0] == 8.0 && r0[1] == 10.0 &&
+               r1[0] == 4.0 && r1[1] == -3.0 &&
+               r2[0] == -6.0f && r2[1] == -2.0f && r2[2] == -4.0f && r2[3] == 4.0f &&
+               r4_b0 == 0x80000000u && r4[1] == 2.0f && r4[2] == 4.0f && r4[3] == -1.0f &&
+               rcx_vext == r4_b2 &&
+               rax == x4_words[6] && w_mem == x4_words[5] && w_fs == x4_words[3]);
+    return tctx.check(ok, "legacy_sse3_and_sse41_round_pextrw",
+        "err=" + std::to_string(err) + " r0=" + std::to_string(r0[0]) + "," + std::to_string(r0[1]) +
+        " r4_0=" + to_hex32(r4_b0));
+}
+
+bool test_x87_fisttp64_fsave_frstor_fbld_fbstp(TestContext& tctx) {
+    if (!tctx.should_run_case("x87_fisttp64_fsave_frstor_fbld_fbstp")) return true;
+
+    cpueaxh_engine* eng = nullptr;
+    if (cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng) != CPUEAXH_ERR_OK) return false;
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kData = 0x101000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x2000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    const double d_in1 = -1234567890123.89;
+    const double d_big = 1.0e30; // overflows int64 -> integer indefinite 0x8000000000000000
+    // Packed BCD for -987654321012345678:
+    const std::uint8_t bcd_in[10] = { 0x78, 0x56, 0x34, 0x12, 0x10, 0x32, 0x54, 0x76, 0x98, 0x80 };
+    cpueaxh_mem_write(eng, kData + 0x00, &d_in1, 8);
+    cpueaxh_mem_write(eng, kData + 0x08, &d_big, 8);
+    cpueaxh_mem_write(eng, kData + 0x10, bcd_in, 10);
+
+    const std::uint8_t code[] = {
+        0xDD, 0x07,                   // fld   qword ptr [rdi]       (-1234567890123.89)
+        0x9B, 0xDD, 0x37, 0x80, 0x00, 0x00, 0x00, // wait; ... wait: DD /6 disp32 is DD B7 80 00 00 00!
+    };
+    (void)code;
+    const std::uint8_t real_code[] = {
+        0xDD, 0x07,                               // fld    qword ptr [rdi]
+        0x9B, 0xDD, 0xB7, 0x80, 0x00, 0x00, 0x00, // fsave  [rdi + 0x80] (saves & resets FPU)
+        0xDD, 0x47, 0x08,                         // fld    qword ptr [rdi + 8] (1e30)
+        0xDD, 0x4F, 0x20,                         // fisttp qword ptr [rdi + 0x20] -> 0x8000000000000000
+        0xDD, 0xA7, 0x80, 0x00, 0x00, 0x00,       // frstor [rdi + 0x80] (restores -1234567890123.89)
+        0xDD, 0x4F, 0x28,                         // fisttp qword ptr [rdi + 0x28] -> -1234567890123
+        0xDF, 0x67, 0x10,                         // fbld   tbyte ptr [rdi + 0x10]
+        0xDF, 0x77, 0x30                          // fbstp  tbyte ptr [rdi + 0x30]
+    };
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &kData);
+    cpueaxh_mem_write(eng, kCode, real_code, sizeof(real_code));
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(real_code), 0, 0);
+
+    std::uint64_t out_indef = 0;
+    std::int64_t  out_trunc = 0;
+    std::uint8_t  bcd_out[10] = {};
+    cpueaxh_mem_read(eng, kData + 0x20, &out_indef, 8);
+    cpueaxh_mem_read(eng, kData + 0x28, &out_trunc, 8);
+    cpueaxh_mem_read(eng, kData + 0x30, bcd_out,   10);
+    cpueaxh_close(eng);
+
+    // Note: double has 53-bit significand (~9.007e15), so -987654321012345678 rounds in binary64,
+    // let's check both FISTTP64 results and BCD sign + high digits!
+    bool ok = (err == CPUEAXH_ERR_OK &&
+               out_indef == 0x8000000000000000ULL &&
+               out_trunc == -1234567890123LL &&
+               bcd_out[9] == 0x80u && bcd_out[8] == 0x98u && bcd_out[7] == 0x76u);
+    return tctx.check(ok, "x87_fisttp64_fsave_frstor_fbld_fbstp",
+        "err=" + std::to_string(err) + " indef=" + to_hex64(out_indef) +
+        " trunc=" + std::to_string(out_trunc));
+}
+
 } // namespace
 
 bool run_suite_engine_runtime(TestContext& ctx) {
@@ -1663,6 +1845,12 @@ bool run_suite_engine_runtime(TestContext& ctx) {
     ok = test_sha1_ni_nist_abc(ctx) && ok;
     if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
     ok = test_xsave_family_and_cache_ops(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_mandatory_prefix_precedence_and_tzcnt16(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_legacy_sse3_and_sse41_round_pextrw(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_x87_fisttp64_fsave_frstor_fbld_fbstp(ctx) && ok;
     ctx.end_suite();
     return ok;
 }

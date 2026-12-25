@@ -44,13 +44,21 @@ inline uint8_t peek_repeat_prefix(const uint8_t* buf, int prefix_len) {
 }
 
 inline uint8_t peek_mandatory_prefix(const uint8_t* buf, int prefix_len) {
-    uint8_t mandatory_prefix = 0;
+    // Per Intel SDM Vol. 2A 2.1.1, Group 1 F2H/F3H prefixes always take
+    // precedence over Group 3 66H as a mandatory SIMD/scalar prefix regardless
+    // of prefix byte order (e.g. F3 66 0F BC is 16-bit TZCNT, not BSF).
+    // Between F2H and F3H, the last one preceding the opcode wins.
+    uint8_t rep_prefix = 0;
+    bool has_66 = false;
     for (int i = 0; i < prefix_len; i++) {
-        if (buf[i] == 0x66 || buf[i] == 0xF2 || buf[i] == 0xF3) {
-            mandatory_prefix = buf[i];
+        if (buf[i] == 0xF2 || buf[i] == 0xF3) {
+            rep_prefix = buf[i];
+        }
+        else if (buf[i] == 0x66) {
+            has_66 = true;
         }
     }
-    return mandatory_prefix;
+    return rep_prefix ? rep_prefix : (has_66 ? 0x66 : 0x00);
 }
 
 inline int peek_segment_override(const uint8_t* buf, int prefix_len) {

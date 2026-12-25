@@ -385,8 +385,57 @@ inline void execute_sse_0f38_ext(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
 // ============================================================================
 
 inline bool is_sse_0f3a_ext_opcode(uint8_t op3) {
-    return op3 == 0x0C || op3 == 0x0D || op3 == 0x17 || op3 == 0x21 ||
-           op3 == 0x40 || op3 == 0x41 || op3 == 0x42 || op3 == 0x44;
+    return op3 == 0x08 || op3 == 0x09 || op3 == 0x0C || op3 == 0x0D ||
+           op3 == 0x17 || op3 == 0x21 || op3 == 0x40 || op3 == 0x41 ||
+           op3 == 0x42 || op3 == 0x44;
+}
+
+inline double isa_round_f64_lane(double x, uint32_t rc) {
+    uint64_t bits = 0;
+    CPUEAXH_MEMCPY(&bits, &x, 8);
+    const uint64_t sign = bits & 0x8000000000000000ULL;
+    const uint32_t exp  = (uint32_t)((bits >> 52) & 0x7FFu);
+    if (exp == 0x7FFu || (bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL || exp >= 1023u + 52u) {
+        return x;
+    }
+    const int64_t ti = (int64_t)x;
+    const double t = (double)ti;
+    const double diff = x - t;
+    double r = t;
+    if (rc == 1u) {
+        if (diff < 0.0) r = t - 1.0;
+    }
+    else if (rc == 2u) {
+        if (diff > 0.0) r = t + 1.0;
+    }
+    else if (rc == 0u) {
+        const double ad = (diff < 0.0) ? -diff : diff;
+        if (ad > 0.5 || (ad == 0.5 && (ti & 1LL) != 0)) {
+            r = (sign != 0ULL) ? (t - 1.0) : (t + 1.0);
+        }
+    }
+    if (r == 0.0) {
+        double z = 0.0;
+        CPUEAXH_MEMCPY(&z, &sign, 8);
+        return z;
+    }
+    return r;
+}
+
+inline float isa_round_f32_lane(float x, uint32_t rc) {
+    uint32_t bits = 0;
+    CPUEAXH_MEMCPY(&bits, &x, 4);
+    const uint32_t sign = bits & 0x80000000u;
+    const uint32_t exp  = (bits >> 23) & 0xFFu;
+    if (exp == 0xFFu || (bits & 0x7FFFFFFFu) == 0u || exp >= 127u + 23u) {
+        return x;
+    }
+    const double r64 = isa_round_f64_lane((double)x, rc);
+    float r = (float)r64;
+    if (r == 0.0f) {
+        CPUEAXH_MEMCPY(&r, &sign, 4);
+    }
+    return r;
 }
 
 inline void execute_sse_0f3a_ext(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
@@ -417,14 +466,36 @@ inline void execute_sse_0f3a_ext(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
     uint8_t r[64] = {};
     isa_vec_read_reg(ctx, dst_reg, 128, d);
     const size_t read_bytes = (op3 == 0x21 && is_mem) ? 4u : 16u;
-    if (is_mem) {
+    if (is_mem && op3 != 0x17) {
+        if (read_bytes == 16u && (inst.mem_address & 0xFULL) != 0ULL) {
+            raise_gp_ctx(ctx, 0);
+            return;
+        }
         if (!isa_vec_read_mem(ctx, inst.mem_address, read_bytes, s)) return;
     }
-    else {
+    else if (!is_mem) {
         isa_vec_read_reg(ctx, isa_rm_index(ctx, inst.modrm), 128, s);
     }
 
-    if (op3 == 0x0C) { // BLENDPS
+    if (op3 == 0x08) { // ROUNDPS
+        const uint32_t rc = (imm & 0x04u) ? ((ctx->mxcsr >> 13) & 3u) : (uint32_t)(imm & 3u);
+        for (size_t i = 0; i < 4; ++i) {
+            float v = 0.0f;
+            CPUEAXH_MEMCPY(&v, s + i * 4, 4);
+            v = isa_round_f32_lane(v, rc);
+            CPUEAXH_MEMCPY(r + i * 4, &v, 4);
+        }
+    }
+    else if (op3 == 0x09) { // ROUNDPD
+        const uint32_t rc = (imm & 0x04u) ? ((ctx->mxcsr >> 13) & 3u) : (uint32_t)(imm & 3u);
+        for (size_t i = 0; i < 2; ++i) {
+            double v = 0.0;
+            CPUEAXH_MEMCPY(&v, s + i * 8, 8);
+            v = isa_round_f64_lane(v, rc);
+            CPUEAXH_MEMCPY(r + i * 8, &v, 8);
+        }
+    }
+    else if (op3 == 0x0C) { // BLENDPS
         for (size_t i = 0; i < 4; ++i) CPUEAXH_MEMCPY(r + i * 4, ((imm >> i) & 1u) ? (s + i * 4) : (d + i * 4), 4);
     }
     else if (op3 == 0x0D) { // BLENDPD
@@ -591,4 +662,130 @@ inline void execute_mmx_core(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) 
     default: raise_ud_ctx(ctx); return;
     }
     ctx->x87_tag_word = 0u;
+}
+
+// ============================================================================
+// 6. Legacy Non-VEX SSE3 Vector Ops:
+//    MOVDDUP (F2 0F 12), MOVSLDUP (F3 0F 12), MOVSHDUP (F3 0F 16),
+//    HADDPD/PS (66/F2 0F 7C), HSUBPD/PS (66/F2 0F 7D), ADDSUBPD/PS (66/F2 0F D0)
+// ============================================================================
+
+inline void execute_sse3_legacy(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    size_t offset = 0;
+    bool has_lock = false;
+    const bool allow_rex = cpu_allows_rex_prefix(ctx);
+
+    ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false;
+    ctx->operand_size_override = ctx->address_size_override = false;
+    while (offset < code_size) {
+        const uint8_t p = code[offset];
+        if (p == 0x66) { ctx->operand_size_override = true; offset++; }
+        else if (p == 0x67) { ctx->address_size_override = true; offset++; }
+        else if (p == 0xF0) { has_lock = true; offset++; }
+        else if (allow_rex && p >= 0x40 && p <= 0x4F) {
+            ctx->rex_present = true;
+            ctx->rex_w = ((p >> 3) & 1) != 0;
+            ctx->rex_r = ((p >> 2) & 1) != 0;
+            ctx->rex_x = ((p >> 1) & 1) != 0;
+            ctx->rex_b = (p & 1) != 0;
+            offset++;
+        }
+        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E ||
+                 p == 0x64 || p == 0x65 || p == 0xF2 || p == 0xF3) { offset++; }
+        else break;
+    }
+
+    const uint8_t mp = peek_mandatory_prefix(code, (int)offset);
+    if (has_lock || offset + 2 > code_size || code[offset] != 0x0F) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    const uint8_t op2 = code[offset + 1];
+    offset += 2;
+
+    DecodedInstruction inst = {};
+    inst.opcode = op2;
+    inst.address_size = cpu_decode_default_address_size(ctx);
+    if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return;
+    isa_finalize_ea(ctx, &inst, offset);
+
+    const int dst_reg = isa_reg_index(ctx, inst.modrm);
+    const bool is_mem = ((inst.modrm >> 6) & 0x03u) != 3u;
+
+    if (op2 == 0x12 && mp == 0xF2) { // MOVDDUP xmm1, xmm2/m64
+        uint64_t q0 = 0;
+        if (is_mem) {
+            q0 = read_memory_qword(ctx, inst.mem_address);
+            if (cpu_has_exception(ctx)) return;
+        }
+        else {
+            uint8_t s[64] = {};
+            isa_vec_read_reg(ctx, isa_rm_index(ctx, inst.modrm), 128, s);
+            CPUEAXH_MEMCPY(&q0, s, 8);
+        }
+        uint8_t r[64] = {};
+        CPUEAXH_MEMCPY(r + 0, &q0, 8);
+        CPUEAXH_MEMCPY(r + 8, &q0, 8);
+        isa_vec_write_reg(ctx, dst_reg, 128, r, false);
+        return;
+    }
+
+    // All remaining SSE3 ops take xmm2/m128 (16-byte aligned in legacy non-VEX mode)
+    uint8_t d[64] = {}, s[64] = {}, r[64] = {};
+    isa_vec_read_reg(ctx, dst_reg, 128, d);
+    if (is_mem) {
+        if ((inst.mem_address & 0xFULL) != 0ULL) {
+            raise_gp_ctx(ctx, 0);
+            return;
+        }
+        if (!isa_vec_read_mem(ctx, inst.mem_address, 16, s)) return;
+    }
+    else {
+        isa_vec_read_reg(ctx, isa_rm_index(ctx, inst.modrm), 128, s);
+    }
+
+    if ((op2 == 0x12 || op2 == 0x16) && mp == 0xF3) { // MOVSLDUP / MOVSHDUP
+        const size_t odd = (op2 == 0x16) ? 4u : 0u;
+        CPUEAXH_MEMCPY(r + 0,  s + 0 + odd, 4);
+        CPUEAXH_MEMCPY(r + 4,  s + 0 + odd, 4);
+        CPUEAXH_MEMCPY(r + 8,  s + 8 + odd, 4);
+        CPUEAXH_MEMCPY(r + 12, s + 8 + odd, 4);
+        isa_vec_write_reg(ctx, dst_reg, 128, r, false);
+        return;
+    }
+
+    if ((op2 == 0x7C || op2 == 0x7D || op2 == 0xD0) && mp == 0x66) { // HADDPD / HSUBPD / ADDSUBPD
+        double d0 = 0, d1 = 0, s0 = 0, s1 = 0, r0 = 0, r1 = 0;
+        CPUEAXH_MEMCPY(&d0, d + 0, 8); CPUEAXH_MEMCPY(&d1, d + 8, 8);
+        CPUEAXH_MEMCPY(&s0, s + 0, 8); CPUEAXH_MEMCPY(&s1, s + 8, 8);
+        if (op2 == 0x7C)      { r0 = d0 + d1; r1 = s0 + s1; }
+        else if (op2 == 0x7D) { r0 = d0 - d1; r1 = s0 - s1; }
+        else                  { r0 = d0 - s0; r1 = d1 + s1; }
+        CPUEAXH_MEMCPY(r + 0, &r0, 8); CPUEAXH_MEMCPY(r + 8, &r1, 8);
+        isa_vec_write_reg(ctx, dst_reg, 128, r, false);
+        return;
+    }
+
+    if ((op2 == 0x7C || op2 == 0x7D || op2 == 0xD0) && mp == 0xF2) { // HADDPS / HSUBPS / ADDSUBPS
+        float df[4] = {}, sf[4] = {}, rf[4] = {};
+        CPUEAXH_MEMCPY(df, d, 16);
+        CPUEAXH_MEMCPY(sf, s, 16);
+        if (op2 == 0x7C) {
+            rf[0] = df[0] + df[1]; rf[1] = df[2] + df[3];
+            rf[2] = sf[0] + sf[1]; rf[3] = sf[2] + sf[3];
+        }
+        else if (op2 == 0x7D) {
+            rf[0] = df[0] - df[1]; rf[1] = df[2] - df[3];
+            rf[2] = sf[0] - sf[1]; rf[3] = sf[2] - sf[3];
+        }
+        else {
+            rf[0] = df[0] - sf[0]; rf[1] = df[1] + sf[1];
+            rf[2] = df[2] - sf[2]; rf[3] = df[3] + sf[3];
+        }
+        CPUEAXH_MEMCPY(r, rf, 16);
+        isa_vec_write_reg(ctx, dst_reg, 128, r, false);
+        return;
+    }
+
+    raise_ud_ctx(ctx);
 }

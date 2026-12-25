@@ -4233,7 +4233,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x17) {
-            if (ctx->rex_w || is_256 || avx_vex_encoded_vvvv(&prefix) != 0x00) {
+            if (is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);

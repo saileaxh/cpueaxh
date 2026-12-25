@@ -7,17 +7,29 @@ static inline bool is_pextr_instruction(const uint8_t* code, int len, int prefix
     if (code[prefix_len] != 0x0F || code[prefix_len + 1] != 0x3A) {
         return false;
     }
-    return code[prefix_len + 2] == 0x14 || code[prefix_len + 2] == 0x16;
+    return code[prefix_len + 2] == 0x14 || code[prefix_len + 2] == 0x15 || code[prefix_len + 2] == 0x16;
 }
 
 static inline bool is_evex_pextr_instruction(const uint8_t* code, size_t code_size) {
-    return code && code_size >= 7 && code[0] == 0x62 && (code[4] == 0x14 || code[4] == 0x16);
+    if (!code || code_size < 7 || code[0] != 0x62) {
+        return false;
+    }
+    const uint8_t map = code[1] & 0x03u;
+    return (map == 0x03u && (code[4] == 0x14 || code[4] == 0x15 || code[4] == 0x16)) ||
+           (map == 0x01u && code[4] == 0xC5);
 }
 
 static inline uint8_t pextr_extract_byte(XMMRegister source, uint8_t imm8) {
     uint8_t source_bytes[16] = {};
     sse2_misc_xmm_to_bytes(source, source_bytes);
     return source_bytes[imm8 & 0x0F];
+}
+
+static inline uint16_t pextr_extract_word(XMMRegister source, uint8_t imm8) {
+    uint8_t source_bytes[16] = {};
+    sse2_misc_xmm_to_bytes(source, source_bytes);
+    const size_t off = (size_t)(imm8 & 0x07u) * 2u;
+    return (uint16_t)source_bytes[off] | (uint16_t)((uint16_t)source_bytes[off + 1] << 8);
 }
 
 static inline uint32_t pextr_extract_dword(XMMRegister source, uint8_t imm8) {
@@ -40,6 +52,20 @@ static inline void pextr_write_byte_destination(CPU_CONTEXT* ctx, const DecodedI
         return;
     }
     write_memory_byte(ctx, inst->mem_address, value);
+}
+
+static inline void pextr_write_word_destination(CPU_CONTEXT* ctx, const DecodedInstruction* inst, uint16_t value) {
+    if (((inst->modrm >> 6) & 0x03) == 0x03) {
+        const int dest = decode_movdq_gpr_rm_index(ctx, inst->modrm);
+        if (ctx->cs.descriptor.long_mode) {
+            set_reg64(ctx, dest, (uint64_t)value);
+        }
+        else {
+            set_reg32(ctx, dest, (uint32_t)value);
+        }
+        return;
+    }
+    write_memory_word(ctx, inst->mem_address, value);
 }
 
 static inline void pextr_write_dword_destination(CPU_CONTEXT* ctx, const DecodedInstruction* inst, uint32_t value) {
@@ -123,7 +149,7 @@ static inline DecodedInstruction decode_pextr_instruction(CPU_CONTEXT* ctx, uint
     }
 
     const uint8_t opcode = code[offset++];
-    if (opcode != 0x14 && opcode != 0x16) {
+    if (opcode != 0x14 && opcode != 0x15 && opcode != 0x16) {
         raise_ud_ctx(ctx);
         return inst;
     }
@@ -161,6 +187,10 @@ static inline void execute_pextr_common(CPU_CONTEXT* ctx, const DecodedInstructi
         pextr_write_byte_destination(ctx, inst, pextr_extract_byte(source, imm8));
         return;
     }
+    if (inst->opcode == 0x15) {
+        pextr_write_word_destination(ctx, inst, pextr_extract_word(source, imm8));
+        return;
+    }
 
     if (use_qword) {
         pextr_write_qword_destination(ctx, inst, pextr_extract_qword(source, imm8));
@@ -190,8 +220,24 @@ static inline void execute_pextr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
 
 static inline void execute_evex_pextr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     EVEXDecodedInstructionInfo info = {};
-    const uint8_t opcode = (code && code_size >= 5) ? code[4] : 0;
-    if (opcode != 0x14 && opcode != 0x16) {
+    size_t pfx_off = 0;
+    cpu_scan_vex_pre_prefixes(code, code_size, &pfx_off);
+    const uint8_t map = (code && code_size > pfx_off + 1) ? (code[pfx_off + 1] & 0x03u) : 0;
+    const uint8_t opcode = (code && code_size > pfx_off + 4) ? code[pfx_off + 4] : 0;
+    if (map == 0x01u && opcode == 0xC5) {
+        const DecodedInstruction inst = decode_evex_modrm_imm_instruction(
+            ctx, code, code_size, 0xC5, 0x01, 0x01, CPUEAXH_EVEX_VL_128, false, false, &info);
+        if (cpu_has_exception(ctx)) return;
+        if (info.source1 != 0 || ctx->rex_w || ((inst.modrm >> 6) & 0x03) != 0x03) {
+            raise_ud_ctx(ctx);
+            return;
+        }
+        const int dest_gpr = decode_movdq_xmm_reg_index(ctx, inst.modrm);
+        const XMMRegister src = get_xmm128(ctx, decode_movdq_xmm_rm_index(ctx, inst.modrm));
+        set_reg32(ctx, dest_gpr, (uint32_t)pextr_extract_word(src, (uint8_t)inst.immediate));
+        return;
+    }
+    if (opcode != 0x14 && opcode != 0x15 && opcode != 0x16) {
         raise_ud_ctx(ctx);
         return;
     }
@@ -211,7 +257,7 @@ static inline void execute_evex_pextr(CPU_CONTEXT* ctx, uint8_t* code, size_t co
         return;
     }
 
-    if (info.source1 != 0x0F) {
+    if (info.source1 != 0 || (opcode == 0x15 && ctx->rex_w)) {
         raise_ud_ctx(ctx);
         return;
     }

@@ -164,7 +164,9 @@ static inline void execute_pinsr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
 
 static inline void execute_evex_pinsr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     EVEXDecodedInstructionInfo info = {};
-    const uint8_t opcode = (code && code_size >= 5) ? code[4] : 0;
+    size_t pfx_off = 0;
+    cpu_scan_vex_pre_prefixes(code, code_size, &pfx_off);
+    const uint8_t opcode = (code && code_size > pfx_off + 4) ? code[pfx_off + 4] : 0;
     if (opcode != 0x20 && opcode != 0x22) {
         raise_ud_ctx(ctx);
         return;

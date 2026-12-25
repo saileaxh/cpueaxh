@@ -750,16 +750,13 @@ inline void execute_adx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     DecodedInstruction inst = {};
     size_t offset = 0;
     bool has_lock = false;
-    bool has_66 = false;
-    bool has_f3 = false;
     const bool allow_rex = cpu_allows_rex_prefix(ctx);
 
     ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false;
     ctx->operand_size_override = ctx->address_size_override = false;
     while (offset < code_size) {
         const uint8_t p = code[offset];
-        if (p == 0x66) { has_66 = true; offset++; }
-        else if (p == 0xF3) { has_f3 = true; offset++; }
+        if (p == 0x66) { ctx->operand_size_override = true; offset++; }
         else if (p == 0x67) { ctx->address_size_override = true; offset++; }
         else if (allow_rex && p >= 0x40 && p <= 0x4F) {
             ctx->rex_present = true;
@@ -770,14 +767,17 @@ inline void execute_adx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             offset++;
         }
         else if (p == 0xF0) { has_lock = true; offset++; }
-        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65 || p == 0xF2) { offset++; }
+        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E ||
+                 p == 0x64 || p == 0x65 || p == 0xF2 || p == 0xF3) { offset++; }
         else break;
     }
-    if (has_lock || has_66 == has_f3 || offset + 3 > code_size ||
+    const uint8_t mandatory = peek_mandatory_prefix(code, (int)offset);
+    if (has_lock || (mandatory != 0x66 && mandatory != 0xF3) || offset + 3 > code_size ||
         code[offset] != 0x0F || code[offset + 1] != 0x38 || code[offset + 2] != 0xF6) {
         raise_ud_ctx(ctx);
         return;
     }
+    const bool is_adcx = (mandatory == 0x66);
     offset += 3;
     inst.operand_size = ctx->rex_w ? 64 : 32;
     inst.address_size = cpu_decode_default_address_size(ctx);
@@ -789,8 +789,8 @@ inline void execute_adx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     const uint64_t src = isa_read_rm(ctx, inst.modrm, inst.mem_address, w) & isa_width_mask(w);
     if (cpu_has_exception(ctx)) return;
     const uint64_t dst = isa_read_reg(ctx, dst_reg, w) & isa_width_mask(w);
-    const uint64_t cin = has_66 ? ((ctx->rflags & RFLAGS_CF) ? 1ULL : 0ULL)
-                                : ((ctx->rflags & RFLAGS_OF) ? 1ULL : 0ULL);
+    const uint64_t cin = is_adcx ? ((ctx->rflags & RFLAGS_CF) ? 1ULL : 0ULL)
+                                 : ((ctx->rflags & RFLAGS_OF) ? 1ULL : 0ULL);
 
     uint64_t res = 0;
     bool cout = false;
@@ -806,7 +806,7 @@ inline void execute_adx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         cout = c1 || (res < s1);
     }
     isa_write_reg(ctx, dst_reg, w, res);
-    set_flag(ctx, has_66 ? RFLAGS_CF : RFLAGS_OF, cout);
+    set_flag(ctx, is_adcx ? RFLAGS_CF : RFLAGS_OF, cout);
 }
 
 // Execute VEX-encoded BMI1 / BMI2 scalar instructions (3-byte C4 VEX, L=0).
