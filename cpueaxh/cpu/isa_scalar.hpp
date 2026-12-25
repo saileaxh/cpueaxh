@@ -812,16 +812,20 @@ inline void execute_adx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 // Execute VEX-encoded BMI1 / BMI2 scalar instructions (3-byte C4 VEX, L=0).
 // Returns true if handled (or raised architectural fault), false if not a BMI op.
 inline bool try_execute_vex_bmi(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
-    if (code_size < 5 || code[0] != 0xC4) {
+    size_t pfx_off = 0;
+    int seg_ov = -1;
+    bool addr_ov = false;
+    cpu_scan_vex_pre_prefixes(code, code_size, &pfx_off, &seg_ov, &addr_ov);
+    if (code_size < pfx_off + 5 || !cpu_is_vex_or_evex_at(ctx, code, code_size, pfx_off, 0xC4)) {
         return false;
     }
-    const uint8_t b1 = code[1];
-    const uint8_t b2 = code[2];
+    const uint8_t b1 = code[pfx_off + 1];
+    const uint8_t b2 = code[pfx_off + 2];
     const uint8_t map = b1 & 0x1Fu;
     const uint8_t pp  = b2 & 0x03u;
     const bool    L   = (b2 & 0x04u) != 0;
     const bool    W   = (b2 & 0x80u) != 0;
-    const uint8_t opc = code[3];
+    const uint8_t opc = code[pfx_off + 3];
 
     // Check if (map, pp, opc) matches a BMI1/BMI2 scalar opcode.
     bool is_bmi = false;
@@ -840,6 +844,9 @@ inline bool try_execute_vex_bmi(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     if (!is_bmi) {
         return false;
     }
+    if (seg_ov >= 0) {
+        ctx->segment_override = seg_ov;
+    }
     if (L) {
         raise_ud_ctx(ctx);
         return true;
@@ -851,7 +858,7 @@ inline bool try_execute_vex_bmi(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     ctx->rex_x = (b1 & 0x40u) == 0;
     ctx->rex_b = (b1 & 0x20u) == 0;
     ctx->operand_size_override = false;
-    ctx->address_size_override = false;
+    ctx->address_size_override = addr_ov;
 
     const int w = W ? 64 : 32;
     const uint64_t mask = isa_width_mask(w);
@@ -862,7 +869,7 @@ inline bool try_execute_vex_bmi(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     inst.opcode = opc;
     inst.operand_size = w;
     inst.address_size = cpu_decode_default_address_size(ctx);
-    size_t offset = 4;
+    size_t offset = pfx_off + 4;
     if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return true;
     if (has_imm8) {
         if (!isa_parse_imm(ctx, code, code_size, &offset, 1, false, &inst)) return true;

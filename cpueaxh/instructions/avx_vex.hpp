@@ -7,6 +7,7 @@ struct AVXRegister256 {
 
 struct AVXVexPrefix {
     bool three_byte;
+    bool addr_size_override;
     uint8_t byte2;
     uint8_t byte3;
     uint8_t opcode;
@@ -25,31 +26,42 @@ static void reset_avx_vex_state(CPU_CONTEXT* ctx) {
 }
 
 static AVXVexPrefix decode_avx_vex_prefix(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
-    if (code_size < 3) {
-        raise_gp_ctx(ctx, 0);
-    }
-
     AVXVexPrefix prefix = {};
-    if (code[0] == 0xC5) {
-        prefix.three_byte = false;
-        prefix.byte2 = code[1];
-        prefix.byte3 = code[1];
-        prefix.opcode = code[2];
-        prefix.opcode_offset = 2;
-        prefix.modrm_offset = 3;
+    size_t pfx_off = 0;
+    int seg_ov = -1;
+    bool addr_ov = false;
+    cpu_scan_vex_pre_prefixes(code, code_size, &pfx_off, &seg_ov, &addr_ov);
+    if (seg_ov >= 0) {
+        ctx->segment_override = seg_ov;
+    }
+    prefix.addr_size_override = addr_ov;
+
+    if (code_size < pfx_off + 3) {
+        raise_gp_ctx(ctx, 0);
         return prefix;
     }
 
-    if (code[0] == 0xC4) {
-        if (code_size < 4) {
+    if (cpu_is_vex_or_evex_at(ctx, code, code_size, pfx_off, 0xC5)) {
+        prefix.three_byte = false;
+        prefix.byte2 = code[pfx_off + 1];
+        prefix.byte3 = code[pfx_off + 1];
+        prefix.opcode = code[pfx_off + 2];
+        prefix.opcode_offset = pfx_off + 2;
+        prefix.modrm_offset = pfx_off + 3;
+        return prefix;
+    }
+
+    if (cpu_is_vex_or_evex_at(ctx, code, code_size, pfx_off, 0xC4)) {
+        if (code_size < pfx_off + 4) {
             raise_gp_ctx(ctx, 0);
+            return prefix;
         }
         prefix.three_byte = true;
-        prefix.byte2 = code[1];
-        prefix.byte3 = code[2];
-        prefix.opcode = code[3];
-        prefix.opcode_offset = 3;
-        prefix.modrm_offset = 4;
+        prefix.byte2 = code[pfx_off + 1];
+        prefix.byte3 = code[pfx_off + 2];
+        prefix.opcode = code[pfx_off + 3];
+        prefix.opcode_offset = pfx_off + 3;
+        prefix.modrm_offset = pfx_off + 4;
         return prefix;
     }
 
@@ -87,6 +99,7 @@ static void apply_avx_vex_state(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix) {
     ctx->rex_r = (prefix->byte2 & 0x80) == 0;
     ctx->rex_x = prefix->three_byte && ((prefix->byte2 & 0x40) == 0);
     ctx->rex_b = prefix->three_byte && ((prefix->byte2 & 0x20) == 0);
+    ctx->address_size_override = prefix->addr_size_override;
 }
 
 static bool avx_vex_requires_reserved_vvvv(const AVXVexPrefix* prefix) {
@@ -814,10 +827,14 @@ static DecodedInstruction decode_avx_vex_modrm(CPU_CONTEXT* ctx, uint8_t* code, 
         inst.imm_size = 1;
         break;
     case 0xC4:
+    case 0xC5:
         if (map_select != 0x01 || mandatory_prefix != 1) {
             raise_ud_ctx(ctx);
         }
         decode_modrm_sse2_mov_int(ctx, &inst, code, code_size, &offset, false);
+        if (opcode == 0xC5 && ((inst.modrm >> 6) & 0x03) != 0x03) {
+            raise_ud_ctx(ctx);
+        }
         if (offset >= code_size) {
             raise_gp_ctx(ctx, 0);
         }
@@ -5006,22 +5023,31 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 raise_ud_ctx(ctx);
             }
             if (opcode == 0x10) {
-                XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                set_xmm128(ctx, reg, apply_avx_movss_load128(src1, sse_convert_read_scalar_float_bits(ctx, &inst)));
+                if (mod == 3) {
+                    XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
+                    set_xmm128(ctx, reg, apply_avx_movss_load128(src1, sse_convert_read_scalar_float_bits(ctx, &inst)));
+                }
+                else {
+                    if (avx_vex_requires_reserved_vvvv(&prefix)) {
+                        raise_ud_ctx(ctx);
+                    }
+                    XMMRegister zero = {};
+                    set_xmm128(ctx, reg, apply_avx_movss_load128(zero, sse_convert_read_scalar_float_bits(ctx, &inst)));
+                }
                 clear_ymm_upper128(ctx, reg);
             }
             else {
-                if (avx_vex_requires_reserved_vvvv(&prefix)) {
-                    raise_ud_ctx(ctx);
-                }
                 XMMRegister src = get_xmm128(ctx, reg);
                 if (mod == 3) {
                     int dest = avx_vex_rm_index(ctx, inst.modrm);
-                    XMMRegister result = get_xmm128(ctx, dest);
-                    set_xmm_lane_bits(&result, 0, get_xmm_lane_bits(src, 0));
-                    set_xmm128(ctx, dest, result);
+                    XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
+                    set_xmm128(ctx, dest, apply_avx_movss_load128(src1, get_xmm_lane_bits(src, 0)));
+                    clear_ymm_upper128(ctx, dest);
                 }
                 else {
+                    if (avx_vex_requires_reserved_vvvv(&prefix)) {
+                        raise_ud_ctx(ctx);
+                    }
                     write_memory_dword(ctx, inst.mem_address, get_xmm_lane_bits(src, 0));
                 }
             }
@@ -5032,27 +5058,35 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 raise_ud_ctx(ctx);
             }
             if (opcode == 0x10) {
-                XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
                 XMMRegister result = {};
-                result.low = (mod == 3)
-                    ? get_xmm128(ctx, decode_sse2_mov_pd_xmm_rm_index(ctx, inst.modrm)).low
-                    : read_memory_qword(ctx, inst.mem_address);
-                result.high = src1.high;
+                if (mod == 3) {
+                    XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
+                    result.low = get_xmm128(ctx, decode_sse2_mov_pd_xmm_rm_index(ctx, inst.modrm)).low;
+                    result.high = src1.high;
+                }
+                else {
+                    if (avx_vex_requires_reserved_vvvv(&prefix)) {
+                        raise_ud_ctx(ctx);
+                    }
+                    result.low = read_memory_qword(ctx, inst.mem_address);
+                    result.high = 0;
+                }
                 set_xmm128(ctx, reg, result);
                 clear_ymm_upper128(ctx, reg);
             }
             else {
-                if (avx_vex_requires_reserved_vvvv(&prefix)) {
-                    raise_ud_ctx(ctx);
-                }
                 XMMRegister src = get_xmm128(ctx, reg);
                 if (mod == 3) {
                     int dest = decode_sse2_mov_pd_xmm_rm_index(ctx, inst.modrm);
-                    XMMRegister result = get_xmm128(ctx, dest);
+                    XMMRegister result = get_xmm128(ctx, avx_vex_source1_index(&prefix));
                     result.low = src.low;
                     set_xmm128(ctx, dest, result);
+                    clear_ymm_upper128(ctx, dest);
                 }
                 else {
+                    if (avx_vex_requires_reserved_vvvv(&prefix)) {
+                        raise_ud_ctx(ctx);
+                    }
                     write_memory_qword(ctx, inst.mem_address, src.low);
                 }
             }
@@ -5239,7 +5273,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     }
 
     if (opcode == 0x6E || opcode == 0x7E) {
-        if (map_select != 0x01 || mandatory_prefix != 1 || is_256) {
+        if (map_select != 0x01 || mandatory_prefix != 1 || is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
         }
 
@@ -5572,6 +5606,21 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                                                   value,
                                                   (uint8_t)inst.immediate));
         clear_ymm_upper128(ctx, dest);
+        return;
+    }
+
+    if (opcode == 0xC5) {
+        if (map_select != 0x01 || mandatory_prefix != 1 || is_256 || ctx->rex_w || avx_vex_requires_reserved_vvvv(&prefix)) {
+            raise_ud_ctx(ctx);
+        }
+        DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        int dest_gpr = decode_sse2_mov_pd_gpr_reg_index(ctx, inst.modrm);
+        XMMRegister source = get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm));
+        uint8_t source_bytes[16] = {};
+        sse2_misc_xmm_to_bytes(source, source_bytes);
+        uint8_t word_off = (uint8_t)(((uint8_t)inst.immediate & 0x07u) * 2u);
+        uint32_t value = (uint32_t)source_bytes[word_off] | ((uint32_t)source_bytes[word_off + 1] << 8);
+        set_reg32(ctx, dest_gpr, value);
         return;
     }
 
@@ -5986,17 +6035,15 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         uint64_t count = 0;
         uint8_t group = (inst.modrm >> 3) & 0x07;
         if (opcode == 0x71 || opcode == 0x72 || opcode == 0x73) {
-            bool is_shift_dq = opcode == 0x73 && (group == 3 || group == 7);
-            int dest = is_shift_dq ? avx_vex_source1_index(&prefix) : avx_vex_rm_index(ctx, inst.modrm);
+            // Intel SDM VMI encoding: VEX.vvvv is destination, ModRM:r/m is source for all 0x71/0x72/0x73 immediate shifts.
+            int dest = avx_vex_source1_index(&prefix);
             count = (uint8_t)inst.immediate;
             if (is_256) {
-                AVXRegister256 src = is_shift_dq ? get_ymm256(ctx, avx_vex_rm_index(ctx, inst.modrm))
-                                                 : get_ymm256(ctx, avx_vex_source1_index(&prefix));
+                AVXRegister256 src = get_ymm256(ctx, avx_vex_rm_index(ctx, inst.modrm));
                 set_ymm256(ctx, dest, apply_avx_shift256(ctx, opcode, group, src, count));
             }
             else {
-                XMMRegister src = is_shift_dq ? get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm))
-                                              : get_xmm128(ctx, avx_vex_source1_index(&prefix));
+                XMMRegister src = get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm));
                 set_xmm128(ctx, dest, apply_avx_shift128(ctx, opcode, group, src, count));
                 clear_ymm_upper128(ctx, dest);
             }

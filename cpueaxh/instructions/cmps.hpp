@@ -174,6 +174,10 @@ inline void execute_cmps_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction
     uint64_t dest_index = get_cmps_index(ctx, REG_RDI, inst.address_size);
     uint64_t source_addr = cmps_segment_base(ctx, source_segment) + source_index;
     uint64_t dest_addr = cmps_segment_base(ctx, SEG_ES) + dest_index;
+    if (!ctx->cs.descriptor.long_mode) {
+        source_addr &= 0xFFFFFFFFULL;
+        dest_addr &= 0xFFFFFFFFULL;
+    }
     if (!cpu_validate_linear_address(ctx, source_addr, source_segment) ||
         !cpu_validate_linear_address(ctx, dest_addr, SEG_ES)) {
         return;

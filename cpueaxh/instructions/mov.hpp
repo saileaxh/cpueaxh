@@ -633,6 +633,10 @@ DecodedInstruction decode_mov_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
             if (prefix == 0xF0) {
                 raise_ud_ctx(ctx);
             }
+            const int seg = decode_mov_segment_override(prefix);
+            if (seg >= 0) {
+                ctx->segment_override = seg;
+            }
 
             offset++;
         }
@@ -861,6 +865,9 @@ return inst;
     if (inst.opcode >= 0xA0 && inst.opcode <= 0xA3) {
         const int segment_index = cpu_effective_segment_override_or_default(ctx, SEG_DS);
         inst.mem_address += mov_segment_base(ctx, segment_index);
+        if (!ctx->cs.descriptor.long_mode) {
+            inst.mem_address &= 0xFFFFFFFFULL;
+        }
         cpu_validate_linear_address(ctx, inst.mem_address, segment_index);
     }
 
@@ -1067,6 +1074,21 @@ inline void execute_mov_fast(CPU_CONTEXT* ctx, const DecodedInst* dec) {
     decoded_inst_apply_prefix(ctx, dec);
     ctx->last_inst_size = dec->length;
 
+    if (dec->cached.opcode >= 0xA0 && dec->cached.opcode <= 0xA3) {
+        DecodedInstruction live = dec->cached;
+        const int segment_index = cpu_effective_segment_override_or_default(ctx, SEG_DS);
+        live.mem_address = live.immediate + mov_segment_base(ctx, segment_index);
+        if (!ctx->cs.descriptor.long_mode) {
+            live.mem_address &= 0xFFFFFFFFULL;
+        }
+        cpu_validate_linear_address(ctx, live.mem_address, segment_index);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        execute_mov_with_decoded(ctx, &live);
+        return;
+    }
+
     if (!decoded_inst_needs_mem_recompute(&dec->cached)) {
         execute_mov_with_decoded(ctx, &dec->cached);
         return;
@@ -1075,5 +1097,8 @@ inline void execute_mov_fast(CPU_CONTEXT* ctx, const DecodedInst* dec) {
     DecodedInstruction live = dec->cached;
     live.mem_address = get_effective_address(ctx, live.modrm, &live.sib, &live.displacement,
                                              live.address_size, dec->length);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     execute_mov_with_decoded(ctx, &live);
 }

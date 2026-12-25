@@ -140,6 +140,9 @@ inline void execute_stos_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction
     const DecodedInstruction& inst = *inst_ptr;
     uint64_t dest_index = get_stos_index(ctx, inst.address_size);
     uint64_t dest_addr = stos_segment_base(ctx) + dest_index;
+    if (!ctx->cs.descriptor.long_mode) {
+        dest_addr &= 0xFFFFFFFFULL;
+    }
     uint64_t value = read_stos_accumulator(ctx, inst.operand_size);
     uint64_t step = (uint64_t)(inst.operand_size / 8);
 

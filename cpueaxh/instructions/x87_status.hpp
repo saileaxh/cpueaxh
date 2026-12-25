@@ -116,7 +116,8 @@ static DecodedInstruction decode_x87_init_instruction(CPU_CONTEXT* ctx, uint8_t*
         raise_ud_ctx(ctx);
     }
 
-    if (offset + 1 >= code_size || code[offset] != 0xDB || code[offset + 1] != 0xE3) {
+    if (offset + 1 >= code_size || code[offset] != 0xDB ||
+        (code[offset + 1] != 0xE2 && code[offset + 1] != 0xE3)) {
         raise_ud_ctx(ctx);
     }
 
@@ -127,6 +128,7 @@ static DecodedInstruction decode_x87_init_instruction(CPU_CONTEXT* ctx, uint8_t*
         return inst;
     }
 
+    inst.modrm = code[offset + 1];
     offset += 2;
     inst.inst_size = (int)offset;
     ctx->last_inst_size = (int)offset;
@@ -189,8 +191,14 @@ static DecodedInstruction decode_x87_status_instruction(CPU_CONTEXT* ctx, uint8_
 }
 
 void execute_x87_init(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
-    decode_x87_init_instruction(ctx, code, code_size);
+    DecodedInstruction inst = decode_x87_init_instruction(ctx, code, code_size);
     if (cpu_has_exception(ctx)) {
+        return;
+    }
+
+    if (inst.modrm == 0xE2) { // FNCLEX / FCLEX
+        ctx->x87_status_word &= (uint16_t)~0x80FFu;
+        cpu_x87_recompute_pending_exception(ctx);
         return;
     }
 

@@ -404,14 +404,18 @@ inline bool isa_decode_fma_opcode(uint8_t opc, IsaFmaKind* out_kind, IsaFmaOrder
 // ============================================================================
 
 inline bool try_execute_vex_fma3(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
-    if (code_size < 5 || code[0] != 0xC4) {
+    size_t pfx_off = 0;
+    int seg_ov = -1;
+    bool addr_ov = false;
+    cpu_scan_vex_pre_prefixes(code, code_size, &pfx_off, &seg_ov, &addr_ov);
+    if (code_size < pfx_off + 5 || !cpu_is_vex_or_evex_at(ctx, code, code_size, pfx_off, 0xC4)) {
         return false;
     }
-    const uint8_t b1 = code[1];
-    const uint8_t b2 = code[2];
+    const uint8_t b1 = code[pfx_off + 1];
+    const uint8_t b2 = code[pfx_off + 2];
     const uint8_t map = b1 & 0x1Fu;
     const uint8_t pp  = b2 & 0x03u;
-    const uint8_t opc = code[3];
+    const uint8_t opc = code[pfx_off + 3];
     if (map != 2u || pp != 1u) {
         return false;
     }
@@ -421,6 +425,9 @@ inline bool try_execute_vex_fma3(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
     bool is_scalar = false;
     if (!isa_decode_fma_opcode(opc, &kind, &order, &is_scalar)) {
         return false;
+    }
+    if (seg_ov >= 0) {
+        ctx->segment_override = seg_ov;
     }
 
     const bool W = (b2 & 0x80u) != 0;
@@ -434,12 +441,12 @@ inline bool try_execute_vex_fma3(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
     ctx->rex_x = (b1 & 0x40u) == 0;
     ctx->rex_b = (b1 & 0x20u) == 0;
     ctx->operand_size_override = false;
-    ctx->address_size_override = false;
+    ctx->address_size_override = addr_ov;
 
     DecodedInstruction inst = {};
     inst.opcode = opc;
     inst.address_size = cpu_decode_default_address_size(ctx);
-    size_t offset = 4;
+    size_t offset = pfx_off + 4;
     if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return true;
     isa_finalize_ea(ctx, &inst, offset);
 
@@ -510,14 +517,21 @@ inline bool is_evex_core_simd_instruction(const uint8_t* code, size_t code_size)
 }
 
 inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
-    if (code_size < 6 || code[0] != 0x62) {
+    size_t pfx_off = 0;
+    int seg_ov = -1;
+    bool addr_ov = false;
+    cpu_scan_vex_pre_prefixes(code, code_size, &pfx_off, &seg_ov, &addr_ov);
+    if (code_size < pfx_off + 6 || !cpu_is_vex_or_evex_at(ctx, code, code_size, pfx_off, 0x62)) {
         raise_ud_ctx(ctx);
         return;
     }
-    const uint8_t p0  = code[1];
-    const uint8_t p1  = code[2];
-    const uint8_t p2  = code[3];
-    const uint8_t opc = code[4];
+    if (seg_ov >= 0) {
+        ctx->segment_override = seg_ov;
+    }
+    const uint8_t p0  = code[pfx_off + 1];
+    const uint8_t p1  = code[pfx_off + 2];
+    const uint8_t p2  = code[pfx_off + 3];
+    const uint8_t opc = code[pfx_off + 4];
     const uint8_t map = p0 & 0x03u;
     const uint8_t pp  = p1 & 0x03u;
     const bool    W   = (p1 & 0x80u) != 0;
@@ -539,12 +553,12 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     ctx->rex_x = (p0 & 0x40u) == 0;
     ctx->rex_b = (p0 & 0x20u) == 0;
     ctx->operand_size_override = false;
-    ctx->address_size_override = false;
+    ctx->address_size_override = addr_ov;
 
     DecodedInstruction inst = {};
     inst.opcode = opc;
     inst.address_size = cpu_decode_default_address_size(ctx);
-    size_t offset = 5;
+    size_t offset = pfx_off + 5;
     if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return;
     // Note: EVEX disp8*N scaling for compressed disp8 (mod=1):
     if (((inst.modrm >> 6) & 0x03u) == 1u) {
@@ -766,30 +780,41 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
 // ============================================================================
 
 inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
-    if (code_size < 4 || (code[0] != 0xC4 && code[0] != 0xC5)) {
+    size_t pfx_off = 0;
+    int seg_ov = -1;
+    bool addr_ov = false;
+    cpu_scan_vex_pre_prefixes(code, code_size, &pfx_off, &seg_ov, &addr_ov);
+    if (code_size < pfx_off + 4) {
         return false;
     }
-    const bool is_c4 = (code[0] == 0xC4);
-    if (is_c4 && code_size < 5) {
+    const bool is_c4 = cpu_is_vex_or_evex_at(ctx, code, code_size, pfx_off, 0xC4);
+    const bool is_c5 = !is_c4 && cpu_is_vex_or_evex_at(ctx, code, code_size, pfx_off, 0xC5);
+    if (!is_c4 && !is_c5) {
         return false;
     }
-    const uint8_t map = is_c4 ? (code[1] & 0x1Fu) : 1u;
-    const uint8_t b_ctrl = is_c4 ? code[2] : code[1];
+    if (is_c4 && code_size < pfx_off + 5) {
+        return false;
+    }
+    const uint8_t map = is_c4 ? (code[pfx_off + 1] & 0x1Fu) : 1u;
+    const uint8_t b_ctrl = is_c4 ? code[pfx_off + 2] : code[pfx_off + 1];
     const uint8_t pp  = b_ctrl & 0x03u;
     const bool    L   = (b_ctrl & 0x04u) != 0;
     const bool    W   = is_c4 && ((b_ctrl & 0x80u) != 0);
     const int     vvvv = (int)((~(b_ctrl >> 3)) & 0x0Fu);
-    const uint8_t opc = is_c4 ? code[3] : code[2];
-    size_t offset = is_c4 ? 4u : 3u;
+    const uint8_t opc = is_c4 ? code[pfx_off + 3] : code[pfx_off + 2];
+    size_t offset = pfx_off + (is_c4 ? 4u : 3u);
 
     auto setup_vex_rex = [&]() {
+        if (seg_ov >= 0) {
+            ctx->segment_override = seg_ov;
+        }
         ctx->rex_present = true;
         ctx->rex_w = W;
-        ctx->rex_r = ((is_c4 ? code[1] : code[1]) & 0x80u) == 0;
-        ctx->rex_x = is_c4 && ((code[1] & 0x40u) == 0);
-        ctx->rex_b = is_c4 && ((code[1] & 0x20u) == 0);
+        ctx->rex_r = (code[pfx_off + 1] & 0x80u) == 0;
+        ctx->rex_x = is_c4 && ((code[pfx_off + 1] & 0x40u) == 0);
+        ctx->rex_b = is_c4 && ((code[pfx_off + 1] & 0x20u) == 0);
         ctx->operand_size_override = false;
-        ctx->address_size_override = false;
+        ctx->address_size_override = addr_ov;
     };
 
     // --- AVX-512 Opmask K-Register Instructions (map 1: 41/42/44/45/46/47/90/91/92/93, map 3: 30..33) ---

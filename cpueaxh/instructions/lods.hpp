@@ -155,6 +155,9 @@ inline void execute_lods_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction
     const int source_segment = (int)inst.immediate;
     uint64_t source_index = get_lods_index(ctx, inst.address_size);
     uint64_t source_addr = lods_segment_base(ctx, source_segment) + source_index;
+    if (!ctx->cs.descriptor.long_mode) {
+        source_addr &= 0xFFFFFFFFULL;
+    }
     if (!cpu_validate_linear_address(ctx, source_addr, source_segment)) {
         return;
     }

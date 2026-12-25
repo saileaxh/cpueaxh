@@ -899,6 +899,390 @@ bool test_vaes_and_vpaddusb_vex_decode(TestContext& tctx) {
         "err=" + std::to_string(err) + " xmm0=" + to_hex64(xmm0.low) + " xmm5=" + to_hex64(xmm5.low) + " xmm6=" + to_hex64(xmm6.low));
 }
 
+bool test_code_pre_trace_alu_ops(TestContext& tctx) {
+    if (!tctx.should_run_case("code_pre_trace_alu_ops")) return true;
+    // Exercises ALL 6 DecodedAluOp kinds (ADD=0, OR=1, AND=4, SUB=5, XOR=6, CMP=7)
+    // in 64-bit RR/RI and 32-bit RR/RI through cpueaxh_trace_exec_asm (single CODE_PRE).
+    const std::uint8_t code[] = {
+        0x48, 0x01, 0xD8,             // add rax, rbx
+        0x48, 0x09, 0xD8,             // or  rax, rbx
+        0x48, 0x21, 0xC8,             // and rax, rcx
+        0x48, 0x29, 0xD0,             // sub rax, rdx
+        0x48, 0x31, 0xF0,             // xor rax, rsi
+        0x48, 0x39, 0xF8,             // cmp rax, rdi
+        0x48, 0x83, 0xC0, 0x07,       // add rax, 7
+        0x48, 0x83, 0xC8, 0x10,       // or  rax, 0x10
+        0x48, 0x83, 0xE0, 0x7F,       // and rax, 0x7F
+        0x48, 0x83, 0xE8, 0x03,       // sub rax, 3
+        0x48, 0x83, 0xF0, 0x55,       // xor rax, 0x55
+        0x48, 0x83, 0xF8, 0x20,       // cmp rax, 0x20
+        0x01, 0xDA,                   // add edx, ebx
+        0x09, 0xCA,                   // or  edx, ecx
+        0x21, 0xF2,                   // and edx, esi
+        0x29, 0xFA,                   // sub edx, edi
+        0x31, 0xC2,                   // xor edx, eax
+        0x39, 0xDA,                   // cmp edx, ebx
+        0x83, 0xC2, 0x05,             // add edx, 5
+        0x83, 0xCA, 0x08,             // or  edx, 8
+        0x83, 0xE2, 0x3F,             // and edx, 0x3F
+        0x83, 0xEA, 0x02,             // sub edx, 2
+        0x83, 0xF2, 0x11,             // xor edx, 0x11
+        0x83, 0xFA, 0x15              // cmp edx, 0x15
+    };
+    const std::uint64_t kCode = 0x100000ULL;
+    auto run_once = [&](int mode, std::uint64_t& out_rax, std::uint64_t& out_rdx,
+                        std::uint64_t& out_rflags, int& out_hits) -> cpueaxh_err {
+        cpueaxh_engine* eng = nullptr;
+        cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng);
+        cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+        cpueaxh_mem_map(eng, kCode, 0x2000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+        cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+        std::uint64_t rax = 0x123456789ABCDEF0ULL, rbx = 0x0F0F0F0F00FF00FFULL;
+        std::uint64_t rcx = 0xFFFFFFFF7FFFFFFFULL, rdx = 0x0000000100001234ULL;
+        std::uint64_t rsi = 0x5A5A5A5AA5A5A5A5ULL, rdi = 0x0000000000000777ULL;
+        cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RAX, &rax);
+        cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RBX, &rbx);
+        cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RCX, &rcx);
+        cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDX, &rdx);
+        cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RSI, &rsi);
+        cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &rdi);
+        out_hits = 0;
+        cpueaxh_hook hh = 0;
+        if (mode == 1) {
+            auto cb = +[](cpueaxh_engine*, uint64_t, void* ud) { (*static_cast<int*>(ud))++; };
+            cpueaxh_hook_add(eng, &hh, CPUEAXH_HOOK_CODE_PRE, reinterpret_cast<void*>(cb), &out_hits, 1, 0);
+        }
+        else if (mode == 2) {
+            // Mutates hook_state_ver inside CODE_PRE (mem_write + cache_trim):
+            // must NEVER double-fire CODE_PRE, infinite-loop, or UAF op_pool!
+            auto cb = +[](cpueaxh_engine* e, uint64_t addr, void* ud) {
+                int h = ++(*static_cast<int*>(ud));
+                cpueaxh_mem_write(e, 0x101800ULL, &addr, sizeof(addr));
+                if (h == 5 || h == 15) {
+                    cpueaxh_cache_trim(e);
+                }
+            };
+            cpueaxh_hook_add(eng, &hh, CPUEAXH_HOOK_CODE_PRE, reinterpret_cast<void*>(cb), &out_hits, 1, 0);
+        }
+        cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 100);
+        cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &out_rax);
+        cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RDX, &out_rdx);
+        cpueaxh_reg_read(eng, CPUEAXH_X86_REG_EFLAGS, &out_rflags);
+        cpueaxh_close(eng);
+        return err;
+    };
+    std::uint64_t rax_ref = 0, rdx_ref = 0, fl_ref = 0;
+    std::uint64_t rax_tr  = 0, rdx_tr  = 0, fl_tr  = 0;
+    std::uint64_t rax_mut = 0, rdx_mut = 0, fl_mut = 0;
+    int hits_ref = 0, hits_tr = 0, hits_mut = 0;
+    cpueaxh_err e1 = run_once(0, rax_ref, rdx_ref, fl_ref, hits_ref);
+    cpueaxh_err e2 = run_once(1, rax_tr,  rdx_tr,  fl_tr,  hits_tr);
+    cpueaxh_err e3 = run_once(2, rax_mut, rdx_mut, fl_mut, hits_mut);
+    const std::uint64_t kArithMask = 0x8D5ULL;
+    bool ok = (e1 == CPUEAXH_ERR_OK && e2 == CPUEAXH_ERR_OK && e3 == CPUEAXH_ERR_OK &&
+               rax_ref == rax_tr && rdx_ref == rdx_tr &&
+               rax_ref == rax_mut && rdx_ref == rdx_mut &&
+               (fl_ref & kArithMask) == (fl_tr & kArithMask) &&
+               (fl_ref & kArithMask) == (fl_mut & kArithMask) &&
+               hits_tr == 24 && hits_mut == 24);
+    return tctx.check(ok, "code_pre_trace_alu_ops",
+        "rax=" + to_hex64(rax_tr) + "/" + to_hex64(rax_ref) +
+        " hits_tr=" + std::to_string(hits_tr) + " hits_mut=" + std::to_string(hits_mut));
+}
+
+bool test_avx_vex_imm_shift_operands(TestContext& tctx) {
+    if (!tctx.should_run_case("avx_vex_imm_shift_operands")) return true;
+    cpueaxh_engine* eng = nullptr;
+    cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng);
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+    const std::uint64_t kCode = 0x100000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+    // VEX.128.66.0F immediate shifts (VMI encoding: dest=vvvv, src=rm):
+    //   C5 E9 72 F1 04  vpslld  xmm2, xmm1, 4   (vvvv=2 -> ~2=0xD -> byte1=0xE9, rm=1, /6 -> 0xF1)
+    //   C5 E1 73 D1 08  vpsrlq  xmm3, xmm1, 8   (vvvv=3 -> ~3=0xC -> byte1=0xE1, rm=1, /2 -> 0xD1)
+    //   C5 D9 72 E1 04  vpsrad  xmm4, xmm1, 4   (vvvv=4 -> ~4=0xB -> byte1=0xD9, rm=1, /4 -> 0xE1)
+    //   C5 D1 73 F9 02  vpslldq xmm5, xmm1, 2   (vvvv=5 -> ~5=0xA -> byte1=0xD1, rm=1, /7 -> 0xF9)
+    const std::uint8_t code[] = {
+        0xC5, 0xE9, 0x72, 0xF1, 0x04,
+        0xC5, 0xE1, 0x73, 0xD1, 0x08,
+        0xC5, 0xD9, 0x72, 0xE1, 0x04,
+        0xC5, 0xD1, 0x73, 0xF9, 0x02
+    };
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+    cpueaxh_x86_xmm src = { 0x8000001000000020ULL, 0x0000003000000040ULL };
+    cpueaxh_x86_xmm sentinel = { 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL };
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM1, &src);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM2, &sentinel);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM3, &sentinel);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM4, &sentinel);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM5, &sentinel);
+
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+    cpueaxh_x86_xmm x1 = {}, x2 = {}, x3 = {}, x4 = {}, x5 = {};
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM1, &x1);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM2, &x2);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM3, &x3);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM4, &x4);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM5, &x5);
+    cpueaxh_close(eng);
+
+    bool ok = (err == CPUEAXH_ERR_OK &&
+               x1.low == src.low && x1.high == src.high &&
+               x2.low == 0x0000010000000200ULL && x2.high == 0x0000030000000400ULL &&
+               x3.low == 0x0080000010000000ULL && x3.high == 0x0000000030000000ULL &&
+               x4.low == 0xF800000100000002ULL && x4.high == 0x0000000300000004ULL &&
+               x5.low == 0x0010000000200000ULL && x5.high == 0x0030000000408000ULL);
+    return tctx.check(ok, "avx_vex_imm_shift_operands",
+        "x1=" + to_hex64(x1.low) + " x2=" + to_hex64(x2.low) + " x3=" + to_hex64(x3.low) +
+        " x4=" + to_hex64(x4.low) + " x5=" + to_hex64(x5.low));
+}
+
+bool test_compat32_fs_moffs_mov(TestContext& tctx) {
+    if (!tctx.should_run_case("compat32_fs_moffs_mov")) return true;
+    cpueaxh_engine* eng = nullptr;
+    cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_COMPAT32, &eng);
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kTeb1 = 0x200000ULL;
+    const std::uint64_t kTeb2 = 0x201000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+    cpueaxh_mem_map(eng, kTeb1, 0x2000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE);
+
+    // 64 A1 00 00 00 00 : mov eax, fs:[0]
+    // 64 A3 04 00 00 00 : mov fs:[4], eax
+    // 64 A1 FC FF FF FF : mov ecx->eax via fs:[-4] (32-bit linear wraparound!)
+    const std::uint8_t code[] = {
+        0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
+        0x64, 0xA3, 0x04, 0x00, 0x00, 0x00,
+        0x89, 0xC1,                         // mov ecx, eax
+        0x64, 0xA1, 0xFC, 0xFF, 0xFF, 0xFF  // mov eax, fs:[0xFFFFFFFC] (= fs.base - 4)
+    };
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+    const std::uint32_t seh1 = 0x12345678u, seh2 = 0x9ABCDEF0u, neg4 = 0xCAFEBABEu;
+    cpueaxh_mem_write(eng, kTeb1, &seh1, 4);
+    cpueaxh_mem_write(eng, kTeb2, &seh2, 4);
+    cpueaxh_mem_write(eng, kTeb2 - 4, &neg4, 4);
+
+    std::uint64_t fs_base = kTeb1;
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_FS_BASE, &fs_base);
+    cpueaxh_err e1 = cpueaxh_emu_start(eng, kCode, kCode + 12, 0, 0);
+    std::uint64_t eax1 = 0;
+    std::uint32_t out1 = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &eax1);
+    cpueaxh_mem_read(eng, kTeb1 + 4, &out1, 4);
+
+    // Change FS.base and re-execute cached instructions including fs:[-4] 32-bit wraparound!
+    fs_base = kTeb2;
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_FS_BASE, &fs_base);
+    cpueaxh_err e2 = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+    std::uint64_t eax2 = 0, ecx2 = 0;
+    std::uint32_t out2 = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &eax2);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RCX, &ecx2);
+    cpueaxh_mem_read(eng, kTeb2 + 4, &out2, 4);
+
+    cpueaxh_close(eng);
+    bool ok = (e1 == CPUEAXH_ERR_OK && eax1 == seh1 && out1 == seh1 &&
+               e2 == CPUEAXH_ERR_OK && ecx2 == seh2 && out2 == seh2 && eax2 == neg4);
+    return tctx.check(ok, "compat32_fs_moffs_mov",
+        "eax1=" + to_hex64(eax1) + " ecx2=" + to_hex64(ecx2) +
+        " eax2_wrap=" + to_hex64(eax2) + " out2=" + to_hex64(out2));
+}
+
+bool test_x87_transcendentals(TestContext& tctx) {
+    if (!tctx.should_run_case("x87_transcendentals")) return true;
+    cpueaxh_engine* eng = nullptr;
+    cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng);
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kData = 0x200000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+    cpueaxh_mem_map(eng, kData, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE);
+
+    const double inputs[7] = {
+        0.5, 1.0, 7.5, 2.0,
+        1267650600228229401496703205376.0, // [4] = 2^100 (exact)
+        7.0,                               // [5] = 7.0
+        1.0e20                             // [6] = 1e20 (>= 2^63, out-of-range for FSIN)
+    };
+    cpueaxh_mem_write(eng, kData, inputs, sizeof(inputs));
+
+    // rdi = kData
+    // 1) sin(0.5)              -> [rdi+64]
+    // 2) atan2(1.0,1.0)        -> [rdi+72] (= pi/4)
+    // 3) fprem(7.5,2.0)        -> [rdi+80] (= 1.5)
+    // 4) cos(0.5)              -> [rdi+88]
+    // 5) 2^0.5 - 1             -> [rdi+96]
+    // 6) 1.0 * log2(2)         -> [rdi+104] (= 1.0)
+    // 7) fprem loop(2^100,7.0) -> [rdi+112] (= 2.0, tests C2=1 partial reduction!)
+    // 8) fsin(1e20)            -> [rdi+120] (= 1e20 unchanged, RAX & 0x0400 != 0 for C2=1!)
+    const std::uint8_t code[] = {
+        0x9B,                   // standalone wait / fwait
+        0xDD, 0x07,             // fld   qword ptr [rdi]      (0.5)
+        0x9B, 0xD9, 0xFE,       // wait + fsin
+        0xDD, 0x5F, 0x40,       // fstp  qword ptr [rdi+64]
+        0xDD, 0x47, 0x08,       // fld   qword ptr [rdi+8]    (1.0)
+        0xDD, 0x47, 0x08,       // fld   qword ptr [rdi+8]    (1.0)
+        0xD9, 0xF3,             // fpatan                     (atan2(1,1))
+        0xDD, 0x5F, 0x48,       // fstp  qword ptr [rdi+72]
+        0xDD, 0x47, 0x18,       // fld   qword ptr [rdi+24]   (2.0 = ST(1))
+        0xDD, 0x47, 0x10,       // fld   qword ptr [rdi+16]   (7.5 = ST(0))
+        0xD9, 0xF8,             // fprem                      (7.5 % 2.0 = 1.5)
+        0xDD, 0x5F, 0x50,       // fstp  qword ptr [rdi+80]
+        0xDD, 0xD8,             // fstp  st(0)                (pop 2.0)
+        0xDD, 0x07,             // fld   qword ptr [rdi]      (0.5)
+        0xD9, 0xFF,             // fcos
+        0xDD, 0x5F, 0x58,       // fstp  qword ptr [rdi+88]
+        0xDD, 0x07,             // fld   qword ptr [rdi]      (0.5)
+        0xD9, 0xF0,             // f2xm1
+        0xDD, 0x5F, 0x60,       // fstp  qword ptr [rdi+96]
+        0xDD, 0x47, 0x08,       // fld   qword ptr [rdi+8]    (1.0 = ST(1))
+        0xDD, 0x47, 0x18,       // fld   qword ptr [rdi+24]   (2.0 = ST(0))
+        0xD9, 0xF1,             // fyl2x                      (1.0 * log2(2.0) = 1.0)
+        0xDD, 0x5F, 0x68,       // fstp  qword ptr [rdi+104]
+        // Partial FPREM loop: 2^100 % 7.0 == 2.0
+        0xDD, 0x47, 0x28,       // fld   qword ptr [rdi+40]   (7.0 = ST(1))
+        0xDD, 0x47, 0x20,       // fld   qword ptr [rdi+32]   (2^100 = ST(0))
+        0xD9, 0xF8,             // @lp: fprem                 (9 bytes loop: F8..75 F7)
+        0xDF, 0xE0,             // fnstsw ax
+        0xF6, 0xC4, 0x04,       // test  ah, 4                (check C2)
+        0x75, 0xF7,             // jnz   @lp (-9)
+        0xDD, 0x5F, 0x70,       // fstp  qword ptr [rdi+112]
+        0xDD, 0xD8,             // fstp  st(0)                (pop 7.0)
+        // Out-of-range FSIN(1e20): sets C2=1, leaves ST(0) = 1e20, plus FNCLEX/FCLEX/FFREEP
+        0xDD, 0x47, 0x30,       // fld   qword ptr [rdi+48]   (1e20)
+        0xD9, 0xFE,             // fsin
+        0xDF, 0xE0,             // fnstsw ax
+        0xDB, 0xE2,             // fnclex
+        0x9B, 0xDB, 0xE2,       // fclex
+        0xDD, 0x57, 0x78,       // fst   qword ptr [rdi+120]  (non-popping)
+        0xDF, 0xC0              // ffreep st(0)
+    };
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+    std::uint64_t rdi = kData, rax_sw = 0;
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_RDI, &rdi);
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &rax_sw);
+
+    double out[8] = {};
+    cpueaxh_mem_read(eng, kData + 64, out, sizeof(out));
+    cpueaxh_close(eng);
+
+    auto approx_eq = [](double a, double b) {
+        double d = a - b;
+        return (d < 0 ? -d : d) < 1e-12;
+    };
+    bool ok = (err == CPUEAXH_ERR_OK &&
+               approx_eq(out[0], 0.47942553860420300027) &&
+               approx_eq(out[1], 0.78539816339744830962) &&
+               approx_eq(out[2], 1.5) &&
+               approx_eq(out[3], 0.87758256189037271612) &&
+               approx_eq(out[4], 0.41421356237309504880) &&
+               approx_eq(out[5], 1.0) &&
+               out[6] == 2.0 &&
+               out[7] == 1.0e20 &&
+               (rax_sw & 0x0400ULL) != 0);
+    return tctx.check(ok, "x87_transcendentals",
+        "err=" + std::to_string(err) + " sin=" + std::to_string(out[0]) +
+        " fprem_big=" + std::to_string(out[6]) + " sw=" + to_hex64(rax_sw));
+}
+
+bool test_vex_prefixes_vmovsd_vpextrw_and_evex_r(TestContext& tctx) {
+    if (!tctx.should_run_case("vex_prefixes_vmovsd_vpextrw_and_evex_r")) return true;
+    cpueaxh_engine* eng = nullptr;
+    cpueaxh_open(CPUEAXH_ARCH_X86, CPUEAXH_MODE_64, &eng);
+    cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+
+    const std::uint64_t kCode = 0x100000ULL;
+    const std::uint64_t kTls  = 0x200000ULL;
+    cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+    cpueaxh_mem_map(eng, kTls,  0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE);
+
+    const std::uint64_t tls_qword = 0x1122334455667788ULL;
+    cpueaxh_mem_write(eng, kTls, &tls_qword, 8);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_FS_BASE, &kTls);
+
+    // Put non-zero garbage in XMM0.high so VMOVSD memory load would catch XMM0 pollution!
+    cpueaxh_x86_xmm x0_init = { 0xAAAAAAAAAAAAAAAAULL, 0xDEADBEEFCAFEBABEULL };
+    cpueaxh_x86_xmm x2_init = { 0x9999999999999999ULL, 0xFEEDFACE12345678ULL };
+    cpueaxh_x86_xmm x3_init = { 0x0102030405060708ULL, 0xCCCCCCCCCCCCCCCCULL };
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM0, &x0_init);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM2, &x2_init);
+    cpueaxh_reg_write(eng, CPUEAXH_X86_REG_XMM3, &x3_init);
+
+    // 1) 64 C5 FB 10 24 25 00 00 00 00 : vmovsd xmm4, qword ptr fs:[0]  (FS: before VEX + zero high 64!)
+    // 2) C5 EB 11 D9                   : vmovsd xmm1, xmm2, xmm3        (0F 11 MVR reg-reg: dest=1, upper=2, low=3)
+    // 3) C5 F9 C5 C4 02                : vpextrw eax, xmm4, 2           (2-byte VEX 0xC5 VPEXTRW: word 2 of 0x1122334455667788 = 0x3344)
+    // 4) 62 73 7D 08 22 C8 01          : vpinsrd xmm9, xmm0, eax, 1     (EVEX.R=0 -> xmm9, not xmm1!)
+    const std::uint8_t code[] = {
+        0x64, 0xC5, 0xFB, 0x10, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00,
+        0xC5, 0xEB, 0x11, 0xD9,
+        0xC5, 0xF9, 0xC5, 0xC4, 0x02,
+        0x62, 0x73, 0x7D, 0x08, 0x22, 0xC8, 0x01
+    };
+    cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+
+    cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+    cpueaxh_x86_xmm x1 = {}, x4 = {}, x9 = {};
+    std::uint64_t rax = 0;
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM1, &x1);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM4, &x4);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_XMM9, &x9);
+    cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX,  &rax);
+    cpueaxh_close(eng);
+
+    bool ok = (err == CPUEAXH_ERR_OK &&
+               x4.low == tls_qword && x4.high == 0ULL &&
+               x1.low == x3_init.low && x1.high == x2_init.high &&
+               rax == 0x3344ULL &&
+               x9.low == ((x0_init.low & 0xFFFFFFFFULL) | (0x3344ULL << 32)) &&
+               x9.high == x0_init.high);
+    return tctx.check(ok, "vex_prefixes_vmovsd_vpextrw_and_evex_r",
+        "err=" + std::to_string(err) + " x4_hi=" + to_hex64(x4.high) +
+        " x1_hi=" + to_hex64(x1.high) + " rax=" + to_hex64(rax) + " x9_lo=" + to_hex64(x9.low));
+}
+
+bool test_default_cpuid_and_xgetbv_out_of_box(TestContext& tctx) {
+    if (!tctx.should_run_case("default_cpuid_and_xgetbv_out_of_box")) return true;
+    auto run_mode = [](uint32_t mode) -> bool {
+        cpueaxh_engine* eng = nullptr;
+        if (cpueaxh_open(CPUEAXH_ARCH_X86, mode, &eng) != CPUEAXH_ERR_OK) return false;
+        cpueaxh_set_memory_mode(eng, CPUEAXH_MEMORY_MODE_GUEST);
+        const std::uint64_t kCode = 0x100000ULL;
+        cpueaxh_mem_map(eng, kCode, 0x1000, CPUEAXH_PROT_READ | CPUEAXH_PROT_WRITE | CPUEAXH_PROT_EXEC);
+
+        // Typical CRT __isa_available_init / AVX2 dispatcher sequence:
+        //   B8 01 00 00 00  mov eax, 1
+        //   31 C9           xor ecx, ecx
+        //   0F A2           cpuid
+        //   89 CE           mov esi, ecx
+        //   31 C9           xor ecx, ecx
+        //   0F 01 D0        xgetbv
+        const std::uint8_t code[] = {
+            0xB8, 0x01, 0x00, 0x00, 0x00,
+            0x31, 0xC9,
+            0x0F, 0xA2,
+            0x89, 0xCE,
+            0x31, 0xC9,
+            0x0F, 0x01, 0xD0
+        };
+        cpueaxh_mem_write(eng, kCode, code, sizeof(code));
+        cpueaxh_err err = cpueaxh_emu_start(eng, kCode, kCode + sizeof(code), 0, 0);
+        std::uint64_t rax = 0, rsi = 0;
+        cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RAX, &rax);
+        cpueaxh_reg_read(eng, CPUEAXH_X86_REG_RSI, &rsi);
+        cpueaxh_close(eng);
+        if (err != CPUEAXH_ERR_OK) return false;
+        // Host supports OSXSAVE -> CPUID(1).ECX[27] == 1 and XGETBV(0) has X87|SSE (0x3) set
+        return ((rsi & (1ULL << 27)) != 0) && ((rax & 0x3ULL) == 0x3ULL);
+    };
+    bool ok = run_mode(CPUEAXH_MODE_64) && run_mode(CPUEAXH_MODE_COMPAT32);
+    return tctx.check(ok, "default_cpuid_and_xgetbv_out_of_box", ok ? "ok" : "failed");
+}
+
 } // namespace
 
 bool run_suite_engine_runtime(TestContext& ctx) {
@@ -919,6 +1303,18 @@ bool run_suite_engine_runtime(TestContext& ctx) {
     ok = test_null_page_unmapped_hook_fast_tlb(ctx) && ok;
     if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
     ok = test_vaes_and_vpaddusb_vex_decode(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_code_pre_trace_alu_ops(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_avx_vex_imm_shift_operands(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_compat32_fs_moffs_mov(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_x87_transcendentals(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_vex_prefixes_vmovsd_vpextrw_and_evex_r(ctx) && ok;
+    if (!ok && !ctx.opts().keep_going) { ctx.end_suite(); return false; }
+    ok = test_default_cpuid_and_xgetbv_out_of_box(ctx) && ok;
     ctx.end_suite();
     return ok;
 }

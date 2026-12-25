@@ -9,6 +9,8 @@ struct EVEXPrefix {
     uint8_t byte2;
     uint8_t byte3;
     uint8_t opcode;
+    size_t modrm_offset;
+    bool addr_size_override;
 };
 
 struct EVEXDecodedInstructionInfo {
@@ -21,19 +23,28 @@ struct EVEXDecodedInstructionInfo {
 
 static inline EVEXPrefix decode_evex_prefix(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     EVEXPrefix prefix = {};
-    if (code_size < 7) {
+    size_t pfx_off = 0;
+    int seg_ov = -1;
+    bool addr_ov = false;
+    cpu_scan_vex_pre_prefixes(code, code_size, &pfx_off, &seg_ov, &addr_ov);
+    if (seg_ov >= 0) {
+        ctx->segment_override = seg_ov;
+    }
+    if (code_size < pfx_off + 7) {
         raise_gp_ctx(ctx, 0);
         return prefix;
     }
-    if (code[0] != 0x62) {
+    if (!cpu_is_vex_or_evex_at(ctx, code, code_size, pfx_off, 0x62)) {
         raise_ud_ctx(ctx);
         return prefix;
     }
 
-    prefix.byte1 = code[1];
-    prefix.byte2 = code[2];
-    prefix.byte3 = code[3];
-    prefix.opcode = code[4];
+    prefix.byte1 = code[pfx_off + 1];
+    prefix.byte2 = code[pfx_off + 2];
+    prefix.byte3 = code[pfx_off + 3];
+    prefix.opcode = code[pfx_off + 4];
+    prefix.modrm_offset = pfx_off + 5;
+    prefix.addr_size_override = addr_ov;
     return prefix;
 }
 
@@ -79,11 +90,11 @@ static inline int evex_decode_vector_bits(CPU_CONTEXT* ctx, const EVEXPrefix* pr
 static inline void apply_evex_state(CPU_CONTEXT* ctx, const EVEXPrefix* prefix) {
     ctx->rex_present = true;
     ctx->rex_w = ((prefix->byte2 >> 7) & 1) != 0;
-    ctx->rex_r = (prefix->byte1 & 0x10) == 0;
+    ctx->rex_r = (prefix->byte1 & 0x80) == 0;
     ctx->rex_x = (prefix->byte1 & 0x40) == 0;
     ctx->rex_b = (prefix->byte1 & 0x20) == 0;
     ctx->operand_size_override = false;
-    ctx->address_size_override = false;
+    ctx->address_size_override = prefix->addr_size_override;
 }
 
 static inline bool evex_validate_common(
@@ -153,9 +164,9 @@ static inline DecodedInstruction decode_evex_modrm_imm_instruction(
     }
 
     apply_evex_state(ctx, &info->prefix);
-    inst.address_size = ctx->cs.descriptor.long_mode ? 64 : 32;
+    inst.address_size = cpu_decode_default_address_size(ctx);
 
-    size_t offset = 5;
+    size_t offset = info->prefix.modrm_offset;
     decode_modrm_movdq(ctx, &inst, code, code_size, &offset, false);
     if (cpu_has_exception(ctx)) {
         return inst;

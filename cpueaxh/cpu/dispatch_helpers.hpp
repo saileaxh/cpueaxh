@@ -129,12 +129,58 @@ inline int decode_near_ret_operand_size(CPU_CONTEXT* ctx, const uint8_t* buf, in
     return operand_size_override ? 16 : 32;
 }
 
+inline void cpu_scan_vex_pre_prefixes(const uint8_t* code,
+                                      size_t code_size,
+                                      size_t* out_vex_off,
+                                      int* out_seg_override = NULL,
+                                      bool* out_addr_override = NULL) {
+    size_t i = 0;
+    int seg = -1;
+    bool addr_ov = false;
+    while (i < code_size) {
+        const uint8_t b = code[i];
+        const int s = cpu_decode_segment_override(b);
+        if (s >= 0) {
+            seg = s;
+            ++i;
+            continue;
+        }
+        if (b == 0x67) {
+            addr_ov = true;
+            ++i;
+            continue;
+        }
+        break;
+    }
+    if (out_vex_off) *out_vex_off = i;
+    if (out_seg_override) *out_seg_override = seg;
+    if (out_addr_override) *out_addr_override = addr_ov;
+}
+
+inline bool cpu_is_vex_or_evex_at(const CPU_CONTEXT* ctx,
+                                  const uint8_t* code,
+                                  size_t code_size,
+                                  size_t pos,
+                                  uint8_t expected_lead) {
+    if (!code || pos >= code_size || code[pos] != expected_lead) {
+        return false;
+    }
+    if (ctx && !ctx->cs.descriptor.long_mode) {
+        if (pos + 1 >= code_size || (code[pos + 1] & 0xC0u) != 0xC0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline bool cpu_step_may_touch_vector_state(const uint8_t* buf, int fetched, int prefix_len, uint16_t opc, uint8_t mandatory_prefix) {
     if (fetched <= 0 || !buf) {
         return false;
     }
 
-    if (buf[0] == 0xC5 || buf[0] == 0xC4) {
+    size_t vex_pos = 0;
+    cpu_scan_vex_pre_prefixes(buf, (size_t)fetched, &vex_pos);
+    if (vex_pos < (size_t)fetched && (buf[vex_pos] == 0xC5 || buf[vex_pos] == 0xC4 || buf[vex_pos] == 0x62)) {
         return true;
     }
 

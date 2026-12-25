@@ -18,9 +18,10 @@ static_assert(MAX_INST_FETCH == DECODED_INST_MAX_BYTES,
 // Result codes for cpu_step / cpu_run
 #define CPU_STEP_OK        0
 #define CPU_STEP_HALT      1   // HLT encountered
-#define CPU_STEP_FETCH_ERR 2   // no bytes readable at rip
-#define CPU_STEP_UD        3   // unrecognised opcode
-#define CPU_STEP_EXCEPTION 4   // pending CPU exception
+#define CPU_STEP_FETCH_ERR     2   // no bytes readable at rip
+#define CPU_STEP_UD            3   // unrecognised opcode
+#define CPU_STEP_EXCEPTION     4   // pending CPU exception
+#define CPU_STEP_POST_CODE_PRE 5   // CODE_PRE already fired; finish 1 step in outer loop
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -2082,6 +2083,7 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
 #define BB_ASM_RET_OK         0
 #define BB_ASM_RET_CHAIN_MISS 1
 #define BB_ASM_RET_SLOWPATH   2
+#define BB_ASM_RET_POST_CB    3
 
 struct BBAsmExecFrame {
     uint64_t*         regs;          // +0
@@ -2800,27 +2802,16 @@ int cpu_run_code_pre_bb_loop(CPU_CONTEXT* ctx,
                 break;
             }
 
-            if (asm_ret == BB_ASM_RET_CHAIN_MISS) {
-                // CODE_PRE redirected ctx->rip; execute the redirected instruction
-                // once without re-firing CODE_PRE (matching cpueaxh_emu_start).
-                if (until != 0 && ctx->rip == until) {
-                    *io_executed = executed;
-                    return CPU_STEP_OK;
-                }
-                int st = cpu_step_with_prefetch(ctx, NULL, 0);
-                if ((st == CPU_STEP_EXCEPTION || st == CPU_STEP_UD) &&
-                    cpu_try_deliver_exception_via_idt(ctx)) {
-                    st = CPU_STEP_OK;
-                }
-                if (st != CPU_STEP_OK) {
-                    *io_executed = executed;
-                    return st;
-                }
-                executed++;
-                break;
+            if (asm_ret == BB_ASM_RET_POST_CB) {
+                // CODE_PRE already fired for the current instruction, and either
+                // hook_state_ver changed (e.g. mem_write / hook_add / escape_add /
+                // cache_trim) or ctx->rip was redirected. Let cpueaxh_emu_start
+                // finish this single post-CODE_PRE step without re-firing CODE_PRE!
+                *io_executed = executed;
+                return CPU_STEP_POST_CODE_PRE;
             }
 
-            // BB_ASM_RET_OK: budget exhausted, until/stop/IRQ/hook_ver/cross-page.
+            // BB_ASM_RET_OK: budget exhausted, until/stop/IRQ/cross-page.
             break;
         }
     }

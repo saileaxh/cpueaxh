@@ -21,11 +21,12 @@
 #define MAX_INST_FETCH 15
 #endif
 
-#define CPU_STEP_OK        0
-#define CPU_STEP_HALT      1
-#define CPU_STEP_FETCH_ERR 2
-#define CPU_STEP_UD        3
-#define CPU_STEP_EXCEPTION 4
+#define CPU_STEP_OK            0
+#define CPU_STEP_HALT          1
+#define CPU_STEP_FETCH_ERR     2
+#define CPU_STEP_UD            3
+#define CPU_STEP_EXCEPTION     4
+#define CPU_STEP_POST_CODE_PRE 5
 
 // Core execution engine entry points defined in cpueaxh_core.cpp.
 void init_cpu_context(CPU_CONTEXT* ctx, MEMORY_MANAGER* mem_mgr, bool compat32_mode = false);

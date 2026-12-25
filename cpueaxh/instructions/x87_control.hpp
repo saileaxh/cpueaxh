@@ -166,3 +166,32 @@ void execute_x87_control(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     write_memory_word(ctx, inst.mem_address, ctx->x87_control_word);
 }
+
+void execute_x87_wait(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    size_t offset = 0;
+    bool has_lock_prefix = false;
+    while (offset < code_size) {
+        uint8_t prefix = code[offset];
+        if (prefix == 0x66 || prefix == 0x67 || prefix == 0xF2 || prefix == 0xF3 ||
+            prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
+            prefix == 0x64 || prefix == 0x65 || (cpu_allows_rex_prefix(ctx) && prefix >= 0x40 && prefix <= 0x4F)) {
+            ++offset;
+        }
+        else if (prefix == 0xF0) {
+            has_lock_prefix = true;
+            ++offset;
+        }
+        else {
+            break;
+        }
+    }
+    if (has_lock_prefix || offset >= code_size || code[offset] != 0x9B) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    ++offset;
+    if (!cpu_x87_check_device_available(ctx) || !cpu_x87_check_wait(ctx, true)) {
+        return;
+    }
+    ctx->last_inst_size = (int)offset;
+}

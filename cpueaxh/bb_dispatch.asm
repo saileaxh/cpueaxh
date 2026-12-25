@@ -95,6 +95,7 @@ SIZEOF_BB        EQU 48
 BB_ASM_RET_OK         EQU 0
 BB_ASM_RET_CHAIN_MISS EQU 1
 BB_ASM_RET_SLOWPATH   EQU 2
+BB_ASM_RET_POST_CB    EQU 3
 
 ; --- Pinned register convention inside cpueaxh_bb_exec_asm ---
 ; R12 = uint64_t* regs (&ctx->regs[0])
@@ -1818,12 +1819,12 @@ ALIGN 16
     mov   rcx, qword ptr [r14 + TFRM_P_HOOK_VER]
     mov   eax, dword ptr [rcx]
     cmp   eax, dword ptr [r14 + TFRM_INIT_HOOK_VER]
-    jne   @tr_ret_ok
+    jne   @tr_ret_post_cb
     movzx eax, word ptr [r13 + OP_RIP_OFF]
     add   rax, r15
     mov   rcx, qword ptr [r14 + TFRM_P_RIP]
     cmp   qword ptr [rcx], rax
-    jne   @tr_ret_rip_changed
+    jne   @tr_ret_post_cb
 
 @tr_exec_op:
     movzx eax, byte ptr [r13 + OP_KIND]
@@ -1869,14 +1870,14 @@ ALIGN 16
     cmp   ecx, 0
     je    @tr_a64rr_add
     cmp   ecx, 1
-    je    @tr_a64rr_sub
-    cmp   ecx, 2
-    je    @tr_a64rr_xor
-    cmp   ecx, 3
-    je    @tr_a64rr_and
-    cmp   ecx, 4
     je    @tr_a64rr_or
+    cmp   ecx, 4
+    je    @tr_a64rr_and
     cmp   ecx, 5
+    je    @tr_a64rr_sub
+    cmp   ecx, 6
+    je    @tr_a64rr_xor
+    cmp   ecx, 7
     jne   @tr_slowpath
     cmp   qword ptr [r12 + r8*8], r10
     HARVEST_FLAGS_ALL
@@ -1909,14 +1910,14 @@ ALIGN 16
     cmp   ecx, 0
     je    @tr_a64ri_add
     cmp   ecx, 1
-    je    @tr_a64ri_sub
-    cmp   ecx, 2
-    je    @tr_a64ri_xor
-    cmp   ecx, 3
-    je    @tr_a64ri_and
-    cmp   ecx, 4
     je    @tr_a64ri_or
+    cmp   ecx, 4
+    je    @tr_a64ri_and
     cmp   ecx, 5
+    je    @tr_a64ri_sub
+    cmp   ecx, 6
+    je    @tr_a64ri_xor
+    cmp   ecx, 7
     jne   @tr_slowpath
     cmp   qword ptr [r12 + r8*8], r10
     HARVEST_FLAGS_ALL
@@ -1951,14 +1952,14 @@ ALIGN 16
     cmp   ecx, 0
     je    @tr_a32rr_add
     cmp   ecx, 1
-    je    @tr_a32rr_sub
-    cmp   ecx, 2
-    je    @tr_a32rr_xor
-    cmp   ecx, 3
-    je    @tr_a32rr_and
-    cmp   ecx, 4
     je    @tr_a32rr_or
+    cmp   ecx, 4
+    je    @tr_a32rr_and
     cmp   ecx, 5
+    je    @tr_a32rr_sub
+    cmp   ecx, 6
+    je    @tr_a32rr_xor
+    cmp   ecx, 7
     jne   @tr_slowpath
     cmp   r11d, r10d
     HARVEST_FLAGS_ALL
@@ -1997,14 +1998,14 @@ ALIGN 16
     cmp   ecx, 0
     je    @tr_a32ri_add
     cmp   ecx, 1
-    je    @tr_a32ri_sub
-    cmp   ecx, 2
-    je    @tr_a32ri_xor
-    cmp   ecx, 3
-    je    @tr_a32ri_and
-    cmp   ecx, 4
     je    @tr_a32ri_or
+    cmp   ecx, 4
+    je    @tr_a32ri_and
     cmp   ecx, 5
+    je    @tr_a32ri_sub
+    cmp   ecx, 6
+    je    @tr_a32ri_xor
+    cmp   ecx, 7
     jne   @tr_slowpath
     cmp   r11d, r10d
     HARVEST_FLAGS_ALL
@@ -2138,6 +2139,7 @@ ALIGN 16
     mov   qword ptr [r8], rax
     inc   qword ptr [r14 + TFRM_EXECUTED_ADD]
     dec   rbp
+    jz    @tr_ret_ok
     mov   rcx, qword ptr [r14 + TFRM_PENDING_IRQ]
     cmp   byte ptr [rcx], 0
     jne   @tr_ret_ok
@@ -2222,8 +2224,8 @@ ALIGN 16
     mov   eax, BB_ASM_RET_SLOWPATH
     jmp   @tr_epilogue
 
-@tr_ret_rip_changed:
-    mov   eax, BB_ASM_RET_CHAIN_MISS
+@tr_ret_post_cb:
+    mov   eax, BB_ASM_RET_POST_CB
     jmp   @tr_epilogue
 
 @tr_ret_ok:

@@ -166,6 +166,9 @@ inline void execute_scas_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction
     const DecodedInstruction& inst = *inst_ptr;
     uint64_t dest_index = get_scas_index(ctx, inst.address_size);
     uint64_t dest_addr = scas_segment_base(ctx) + dest_index;
+    if (!ctx->cs.descriptor.long_mode) {
+        dest_addr &= 0xFFFFFFFFULL;
+    }
     uint64_t accumulator = read_scas_accumulator(ctx, inst.operand_size);
     uint64_t memory_value = read_scas_value(ctx, dest_addr, inst.operand_size);
     if (cpu_has_exception(ctx)) {

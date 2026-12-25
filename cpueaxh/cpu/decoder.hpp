@@ -468,16 +468,16 @@ inline DecodedExecuteFn cpu_decoder_resolve_x87(
             if (d9_reg == 4 || d9_reg == 6) return execute_x87_env;
             if (d9_reg == 5 || d9_reg == 7) return execute_x87_control;
         }
-        return (raw_opc == 0x9B) ? execute_x87_control : execute_x87_arith;
+        return (raw_opc == 0x9B) ? execute_x87_wait : execute_x87_arith;
     }
 
     if (raw_opc == 0xDB || (raw_opc == 0x9B && (prefix_len + 1) < (int)fetched && buf[prefix_len + 1] == 0xDB)) {
         const uint8_t db_off = (raw_opc == 0x9B) ? 1u : 0u;
         const uint8_t db_modrm = ((prefix_len + db_off + 1) < (int)fetched) ? buf[prefix_len + db_off + 1] : 0xFF;
-        if (db_modrm == 0xE2 || db_modrm == 0xE3 || raw_opc == 0x9B) {
+        if (db_modrm == 0xE2 || db_modrm == 0xE3) {
             return execute_x87_init;
         }
-        return execute_x87_arith;
+        return (raw_opc == 0x9B) ? execute_x87_wait : execute_x87_arith;
     }
 
     if (raw_opc == 0xDD || raw_opc == 0xDF ||
@@ -488,10 +488,14 @@ inline DecodedExecuteFn cpu_decoder_resolve_x87(
         const uint8_t d_modrm = ((prefix_len + d_off + 1) < (int)fetched) ? buf[prefix_len + d_off + 1] : 0xFF;
         const uint8_t d_mod = (uint8_t)((d_modrm >> 6) & 0x03);
         const uint8_t d_reg = (uint8_t)((d_modrm >> 3) & 0x07);
-        if (raw_opc == 0x9B || (d_opc == 0xDD && d_mod != 3 && d_reg == 7) || (d_opc == 0xDF && d_modrm == 0xE0)) {
+        if ((d_opc == 0xDD && d_mod != 3 && d_reg == 7) || (d_opc == 0xDF && d_modrm == 0xE0)) {
             return execute_x87_status;
         }
-        return execute_x87_arith;
+        return (raw_opc == 0x9B) ? execute_x87_wait : execute_x87_arith;
+    }
+
+    if (raw_opc == 0x9B) {
+        return execute_x87_wait;
     }
 
     if (raw_opc == 0xD8 || raw_opc == 0xDA || raw_opc == 0xDC || raw_opc == 0xDE) {
@@ -513,10 +517,12 @@ inline bool cpu_decoder_probe_with_helper(CPU_CONTEXT* ctx, uint8_t* code,
                                           size_t code_size, DecodeFn decoder,
                                           DecodedInstruction* out,
                                           DecodedPrefixState* out_prefix,
-                                          uint8_t* out_length)
+                                          uint8_t* out_length,
+                                          int segment_override = -1)
 {
     DecoderCtxScratch saved;
     decoder_save_ctx_scratch(&saved, ctx);
+    ctx->segment_override = segment_override;
     DecodedInstruction probe = decoder(ctx, code, code_size);
     const bool ok = !cpu_has_exception(ctx);
     if (ok) {
@@ -609,35 +615,53 @@ inline void cpu_decode_instruction(
     dec->segment_override = -1;
 
     // Special multi-byte VEX/EVEX forms intercepted before regular decoding.
-    if (buf[0] == 0x62 && is_evex_palignr_instruction(buf, (size_t)fetched)) {
-        dec->handler = execute_evex_palignr;
-        dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
-        return;
-    }
-    if (buf[0] == 0x62 && is_evex_pinsrw_instruction(buf, (size_t)fetched)) {
-        dec->handler = execute_evex_pinsrw;
-        dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
-        return;
-    }
-    if (buf[0] == 0x62 && is_evex_pinsr_instruction(buf, (size_t)fetched)) {
-        dec->handler = execute_evex_pinsr;
-        dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
-        return;
-    }
-    if (buf[0] == 0x62 && is_evex_pextr_instruction(buf, (size_t)fetched)) {
-        dec->handler = execute_evex_pextr;
-        dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
-        return;
-    }
-    if (buf[0] == 0x62 && is_evex_core_simd_instruction(buf, (size_t)fetched)) {
-        dec->handler = execute_evex_core_simd;
-        dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
-        return;
-    }
-    if (buf[0] == 0xC5 || buf[0] == 0xC4) {
-        dec->handler = execute_avx_vex;
-        dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
-        return;
+    // Intel SDM allows segment-override (26/2E/36/3E/64/65) and 67H before VEX/EVEX,
+    // while 66/F2/F3/F0/REX before VEX/EVEX remain #UD via regular decoding below.
+    {
+        size_t vex_pos = 0;
+        int vex_seg = -1;
+        cpu_scan_vex_pre_prefixes(buf, (size_t)fetched, &vex_pos, &vex_seg, NULL);
+        const uint8_t* const vbuf = buf + vex_pos;
+        const size_t vrem = (size_t)fetched - vex_pos;
+        if (cpu_is_vex_or_evex_at(ctx, buf, (size_t)fetched, vex_pos, 0x62)) {
+            if (is_evex_palignr_instruction(vbuf, vrem)) {
+                dec->segment_override = (int8_t)vex_seg;
+                dec->handler = execute_evex_palignr;
+                dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
+                return;
+            }
+            if (is_evex_pinsrw_instruction(vbuf, vrem)) {
+                dec->segment_override = (int8_t)vex_seg;
+                dec->handler = execute_evex_pinsrw;
+                dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
+                return;
+            }
+            if (is_evex_pinsr_instruction(vbuf, vrem)) {
+                dec->segment_override = (int8_t)vex_seg;
+                dec->handler = execute_evex_pinsr;
+                dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
+                return;
+            }
+            if (is_evex_pextr_instruction(vbuf, vrem)) {
+                dec->segment_override = (int8_t)vex_seg;
+                dec->handler = execute_evex_pextr;
+                dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
+                return;
+            }
+            if (is_evex_core_simd_instruction(vbuf, vrem)) {
+                dec->segment_override = (int8_t)vex_seg;
+                dec->handler = execute_evex_core_simd;
+                dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
+                return;
+            }
+        }
+        if (cpu_is_vex_or_evex_at(ctx, buf, (size_t)fetched, vex_pos, 0xC5) ||
+            cpu_is_vex_or_evex_at(ctx, buf, (size_t)fetched, vex_pos, 0xC4)) {
+            dec->segment_override = (int8_t)vex_seg;
+            dec->handler = execute_avx_vex;
+            dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
+            return;
+        }
     }
 
     int prefix_len = 0;
@@ -1263,7 +1287,7 @@ inline void cpu_decoder_try_attach_fast_handler(CPU_CONTEXT* ctx,
         uint8_t probe_length = 0;
         if (cpu_decoder_probe_with_helper(ctx, dec->bytes, dec->byte_count,
                                           decode_fn, &probe, &probe_prefix,
-                                          &probe_length)) {
+                                          &probe_length, (int)dec->segment_override)) {
             if (probe_length > 0 && cpu_decoder_dec_inst_safe_to_replay(&probe)) {
                 dec->cached       = probe;
                 dec->prefix       = probe_prefix;
@@ -1284,7 +1308,7 @@ inline void cpu_decoder_try_attach_fast_handler(CPU_CONTEXT* ctx,
         uint8_t probe_length = 0;
         if (cpu_decoder_probe_with_helper(ctx, dec->bytes, dec->byte_count,
                                           decode_fn, &probe, &probe_prefix,
-                                          &probe_length)) {
+                                          &probe_length, (int)dec->segment_override)) {
             if (probe_length > 0 && cpu_decoder_dec_inst_safe_to_replay_recompute_addr(&probe)) {
                 dec->cached       = probe;
                 dec->prefix       = probe_prefix;

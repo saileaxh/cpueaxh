@@ -44,7 +44,11 @@ uint64_t get_xlat_linear_address(CPU_CONTEXT* ctx, int address_size, int segment
         offset = (uint32_t)offset;
     }
 
-    return segment_base + offset;
+    uint64_t linear = segment_base + offset;
+    if (!ctx->cs.descriptor.long_mode) {
+        linear &= 0xFFFFFFFFULL;
+    }
+    return linear;
 }
 
 DecodedInstruction decode_xlat_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {

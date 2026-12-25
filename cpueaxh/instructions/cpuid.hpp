@@ -108,7 +108,18 @@ return inst;
 
 inline void execute_cpuid_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction* /*inst_ptr*/) {
     int cpu_info[4] = {};
-    cpu_query_cpuid(cpu_info, get_reg32(ctx, REG_RAX), get_reg32(ctx, REG_RCX));
+    const uint32_t leaf = get_reg32(ctx, REG_RAX);
+    const uint32_t subleaf = get_reg32(ctx, REG_RCX);
+    cpu_query_cpuid(cpu_info, leaf, subleaf);
+
+    if (leaf == 1u) {
+        if ((cpu_info[2] & (1 << 26)) != 0 && (ctx->control_regs[REG_CR4] & (1ULL << 18)) != 0) {
+            cpu_info[2] |= (1 << 27);
+        }
+        else {
+            cpu_info[2] &= ~(1 << 27);
+        }
+    }
 
     set_reg32(ctx, REG_RAX, (uint32_t)cpu_info[0]);
     set_reg32(ctx, REG_RBX, (uint32_t)cpu_info[1]);

@@ -1163,6 +1163,7 @@ extern "C" cpueaxh_err cpueaxh_cache_trim(cpueaxh_engine* engine) {
         return error;
     }
     cpueaxh_release_caches(engine);
+    engine->hook_state_ver++;
     return CPUEAXH_ERR_OK;
 }
 
@@ -1192,6 +1193,7 @@ extern "C" cpueaxh_err cpueaxh_set_system_mode(cpueaxh_engine* engine, int enabl
         return error;
     }
     engine->context.system_mode_enabled = enabled ? 1u : 0u;
+    engine->hook_state_ver++;
     if (enabled && engine->context.msr_apic_base == 0) {
         engine->context.msr_apic_base = 0xFEE00900ULL;
         engine->context.msr_efer |= 0xD01ULL; // SCE | LME | LMA | NXE
@@ -1301,6 +1303,7 @@ extern "C" cpueaxh_err cpueaxh_msr_write(cpueaxh_engine* engine, uint32_t msr, u
         return error;
     }
     CPU_CONTEXT* ctx = &engine->context;
+    engine->hook_state_ver++;
     switch (msr) {
     case 0x0000001Bu: ctx->msr_apic_base = value; return CPUEAXH_ERR_OK;
     case 0xC0000080u:
@@ -1376,6 +1379,7 @@ extern "C" cpueaxh_err cpueaxh_set_memory_mode(cpueaxh_engine* engine, uint32_t 
         return error;
     }
 
+    engine->hook_state_ver++;
     return cpueaxh_apply_memory_mode(engine, memory_mode);
 }
 
@@ -1393,6 +1397,7 @@ extern "C" cpueaxh_err cpueaxh_mem_map(cpueaxh_engine* engine, uint64_t address,
     if (!mm_map_internal(&engine->memory_manager, address, (uint64_t)size, perms)) {
         return CPUEAXH_ERR_MAP;
     }
+    engine->hook_state_ver++;
     return CPUEAXH_ERR_OK;
 }
 
@@ -1410,6 +1415,7 @@ extern "C" cpueaxh_err cpueaxh_mem_map_ptr(cpueaxh_engine* engine, uint64_t addr
     if (!mm_map_host(&engine->memory_manager, address, (uint64_t)size, perms, host_ptr)) {
         return CPUEAXH_ERR_MAP;
     }
+    engine->hook_state_ver++;
     return CPUEAXH_ERR_OK;
 }
 
@@ -1429,6 +1435,7 @@ extern "C" cpueaxh_err cpueaxh_mem_unmap(cpueaxh_engine* engine, uint64_t addres
         return CPUEAXH_ERR_MAP;
     }
 
+    engine->hook_state_ver++;
     return mm_unmap(&engine->memory_manager, address, (uint64_t)size) ? CPUEAXH_ERR_OK : CPUEAXH_ERR_MAP;
 }
 
@@ -1449,6 +1456,7 @@ extern "C" cpueaxh_err cpueaxh_mem_protect(cpueaxh_engine* engine, uint64_t addr
         return CPUEAXH_ERR_MAP;
     }
 
+    engine->hook_state_ver++;
     return mm_protect(&engine->memory_manager, address, (uint64_t)size, perms) ? CPUEAXH_ERR_OK : CPUEAXH_ERR_MAP;
 }
 
@@ -1469,6 +1477,7 @@ extern "C" cpueaxh_err cpueaxh_mem_set_cpu_attrs(cpueaxh_engine* engine, uint64_
         return CPUEAXH_ERR_MAP;
     }
 
+    engine->hook_state_ver++;
     return mm_set_cpu_attrs(&engine->memory_manager, address, (uint64_t)size, attrs) ? CPUEAXH_ERR_OK : CPUEAXH_ERR_MAP;
 }
 
@@ -1588,6 +1597,7 @@ extern "C" cpueaxh_err cpueaxh_context_write(cpueaxh_engine* engine, const cpuea
         return CPUEAXH_ERR_ARG;
     }
 
+    engine->hook_state_ver++;
     cpueaxh_context_in(&engine->context, context);
     return CPUEAXH_ERR_OK;
 }
@@ -1723,6 +1733,8 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
             }
         }
 
+        uint64_t address = engine->context.rip;
+
         // Dedicated ASM traced BasicBlock loop when a single CODE_PRE hook is
         // active (and no CODE_POST / MEM_FETCH / escapes). Keeps zero overhead
         // on the unhooked BB fast path while accelerating hooked tracing 2-3x.
@@ -1755,6 +1767,16 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
                     &engine->stop_requested,
                     &executed,
                     deadline_us);
+                if (trace_status == CPU_STEP_POST_CODE_PRE) {
+                    if (engine->stop_requested) {
+                        break;
+                    }
+                    address = engine->context.rip;
+                    if (until != 0 && address == until) {
+                        break;
+                    }
+                    goto cpueaxh_post_code_pre;
+                }
                 if (trace_status == CPU_STEP_HALT) {
                     engine->last_error = CPUEAXH_ERR_OK;
                     goto cpueaxh_emu_start_finish;
@@ -1781,7 +1803,7 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
             }
         }
 
-        uint64_t address = engine->context.rip;
+        address = engine->context.rip;
         if (engine->hook_type_counts[CPUEAXH_HOOK_CODE_PRE] != 0) {
             cpueaxh_dispatch_code_hooks(engine, CPUEAXH_HOOK_CODE_PRE, address);
             if (engine->stop_requested) {
@@ -1793,6 +1815,8 @@ extern "C" cpueaxh_err cpueaxh_emu_start(cpueaxh_engine* engine, uint64_t begin,
                 break;
             }
         }
+
+cpueaxh_post_code_pre:
 
         // Resolve the cached (or freshly decoded) instruction once. Both the
         // escape dispatcher and the core executor consume this single DecodedInst.
