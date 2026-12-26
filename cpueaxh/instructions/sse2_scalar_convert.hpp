@@ -61,7 +61,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -121,28 +121,33 @@ DecodedInstruction decode_sse2_scalar_convert_instruction(CPU_CONTEXT* ctx, uint
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3) {
-            if (*mandatory_prefix == 0 || *mandatory_prefix == prefix) {
-                *mandatory_prefix = prefix;
+            if (prefix == 0xF2 || prefix == 0xF3) {
+                if (*mandatory_prefix == 0 || *mandatory_prefix == 0x66 || *mandatory_prefix == prefix) {
+                    *mandatory_prefix = prefix;
+                }
+                else {
+                    has_unsupported_simd_prefix = true;
+                }
             }
-            else {
-                has_unsupported_simd_prefix = true;
+            else if (*mandatory_prefix == 0) {
+                *mandatory_prefix = 0x66;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -236,6 +241,10 @@ XMMRegister sse2_scalar_convert_read_packed_double_source(CPU_CONTEXT* ctx, cons
     if (mod == 3) {
         return get_xmm128(ctx, decode_sse2_scalar_convert_xmm_rm_index(ctx, inst->modrm));
     }
+    if ((inst->mem_address & 0x0FULL) != 0ULL) {
+        raise_gp_ctx(ctx, 0);
+        return XMMRegister{};
+    }
     return read_xmm_memory(ctx, inst->mem_address);
 }
 
@@ -249,6 +258,7 @@ void sse2_scalar_convert_write_integer_destination(CPU_CONTEXT* ctx, int dest, i
 }
 
 inline void execute_sse2_scalar_convert_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction* inst_ptr) {
+    CpuMxcsrRoundingGuard mxcsr_guard(ctx);
     const DecodedInstruction& inst = *inst_ptr;
     const uint8_t mandatory_prefix = inst.mandatory_prefix;
 
@@ -258,11 +268,13 @@ inline void execute_sse2_scalar_convert_with_decoded(CPU_CONTEXT* ctx, const Dec
 
         if (mandatory_prefix == 0xF3) {
             uint32_t source_bits = sse2_scalar_convert_read_scalar_float_bits(ctx, &inst);
+            if (cpu_has_exception(ctx)) return;
             result.low = sse2_convert_double_to_bits((double)sse_convert_bits_to_float(source_bits));
         }
         else {
             uint64_t source_bits = sse2_scalar_convert_read_scalar_double_bits(ctx, &inst);
-            set_xmm_lane_bits(&result, 0, sse_convert_float_to_bits((float)sse2_convert_bits_to_double(source_bits)));
+            if (cpu_has_exception(ctx)) return;
+            set_xmm_lane_bits(&result, 0, sse2_convert_double_bits_to_float_bits_mxcsr(source_bits, ctx->mxcsr));
         }
 
         set_xmm128(ctx, dest, result);
@@ -273,6 +285,7 @@ inline void execute_sse2_scalar_convert_with_decoded(CPU_CONTEXT* ctx, const Dec
         if (inst.opcode == 0x2A) {
             int dest = decode_sse2_scalar_convert_xmm_reg_index(ctx, inst.modrm);
             uint64_t packed = sse2_scalar_convert_read_mmx_packed_source(ctx, &inst);
+            if (cpu_has_exception(ctx)) return;
             int32_t lane0 = (int32_t)(packed & 0xFFFFFFFFU);
             int32_t lane1 = (int32_t)(packed >> 32);
             XMMRegister result = {};
@@ -284,6 +297,7 @@ inline void execute_sse2_scalar_convert_with_decoded(CPU_CONTEXT* ctx, const Dec
 
         int dest = decode_sse2_scalar_convert_mm_reg_index(inst.modrm);
         XMMRegister source = sse2_scalar_convert_read_packed_double_source(ctx, &inst);
+        if (cpu_has_exception(ctx)) return;
         double lane0_source = sse2_convert_bits_to_double(source.low);
         double lane1_source = sse2_convert_bits_to_double(source.high);
         int64_t lane0_value = 0;
@@ -301,6 +315,7 @@ inline void execute_sse2_scalar_convert_with_decoded(CPU_CONTEXT* ctx, const Dec
         int dest = decode_sse2_scalar_convert_xmm_reg_index(ctx, inst.modrm);
         int source_bits = ctx->rex_w ? 64 : 32;
         int64_t source_value = sse2_scalar_convert_read_signed_integer_source(ctx, &inst, source_bits);
+        if (cpu_has_exception(ctx)) return;
         XMMRegister result = get_xmm128(ctx, dest);
         result.low = sse2_convert_double_to_bits((double)source_value);
         set_xmm128(ctx, dest, result);
@@ -310,6 +325,7 @@ inline void execute_sse2_scalar_convert_with_decoded(CPU_CONTEXT* ctx, const Dec
     int dest_bits = ctx->rex_w ? 64 : 32;
     int dest = decode_sse2_scalar_convert_gpr_reg_index(ctx, inst.modrm);
     double source = sse2_convert_bits_to_double(sse2_scalar_convert_read_scalar_double_bits(ctx, &inst));
+    if (cpu_has_exception(ctx)) return;
     int64_t integer_value = 0;
     bool success = sse2_convert_round_fp_to_integer(source, dest_bits, inst.opcode == 0x2C, ctx->mxcsr, &integer_value);
     sse2_scalar_convert_write_integer_destination(ctx, dest, dest_bits, success, integer_value);
@@ -325,6 +341,7 @@ inline DecodedInstruction decode_sse2_scalar_convert_instruction_no_aux(CPU_CONT
 void execute_sse2_scalar_convert(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     uint8_t mandatory_prefix = 0;
     DecodedInstruction inst = decode_sse2_scalar_convert_instruction(ctx, code, code_size, &mandatory_prefix);
+    if (cpu_has_exception(ctx)) return;
     inst.mandatory_prefix = mandatory_prefix;
     execute_sse2_scalar_convert_with_decoded(ctx, &inst);
 }

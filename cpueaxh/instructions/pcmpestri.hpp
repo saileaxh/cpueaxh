@@ -53,7 +53,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -94,6 +94,10 @@ static XMMRegister read_pcmpestri_source(CPU_CONTEXT* ctx, const DecodedInstruct
     if (((inst->modrm >> 6) & 0x03) == 3) {
         return get_xmm128(ctx, decode_pcmpestri_xmm_rm_index(ctx, inst->modrm));
     }
+    if ((inst->mem_address & 0x0FULL) != 0ULL) {
+        raise_gp_ctx(ctx, 0);
+        return XMMRegister{};
+    }
     return read_xmm_memory(ctx, inst->mem_address);
 }
 
@@ -131,21 +135,21 @@ DecodedInstruction decode_pcmpestri_instruction(CPU_CONTEXT* ctx, uint8_t* code,
             if (prefix == 0x66) {
                 ctx->operand_size_override = true;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E || prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -200,7 +204,11 @@ void execute_pcmpestri(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     }
     int lhs_index = decode_pcmpestri_xmm_reg_index(ctx, inst.modrm);
     __m128i lhs = avx_xmm_to_m128i(get_xmm128(ctx, lhs_index));
-    __m128i rhs = avx_xmm_to_m128i(read_pcmpestri_source(ctx, &inst));
+    XMMRegister rhs_xmm = read_pcmpestri_source(ctx, &inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    __m128i rhs = avx_xmm_to_m128i(rhs_xmm);
     int length_a = avx_pcmpestr_length(ctx, REG_RAX, ctx->rex_w, (uint8_t)inst.immediate);
     int length_b = avx_pcmpestr_length(ctx, REG_RDX, ctx->rex_w, (uint8_t)inst.immediate);
     AVXPcmpstrResult result = avx_execute_pcmpestr(lhs, length_a, rhs, length_b, (uint8_t)inst.immediate);

@@ -111,22 +111,22 @@ static inline DecodedInstruction decode_pextr_instruction(CPU_CONTEXT* ctx, uint
             if (prefix == 0x66) {
                 ctx->operand_size_override = true;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -228,7 +228,7 @@ static inline void execute_evex_pextr(CPU_CONTEXT* ctx, uint8_t* code, size_t co
         const DecodedInstruction inst = decode_evex_modrm_imm_instruction(
             ctx, code, code_size, 0xC5, 0x01, 0x01, CPUEAXH_EVEX_VL_128, false, false, &info);
         if (cpu_has_exception(ctx)) return;
-        if (info.source1 != 0 || ctx->rex_w || ((inst.modrm >> 6) & 0x03) != 0x03) {
+        if (info.source1 != 0 || ((inst.modrm >> 6) & 0x03) != 0x03) {
             raise_ud_ctx(ctx);
             return;
         }
@@ -257,11 +257,15 @@ static inline void execute_evex_pextr(CPU_CONTEXT* ctx, uint8_t* code, size_t co
         return;
     }
 
-    if (info.source1 != 0 || (opcode == 0x15 && ctx->rex_w)) {
+    if (info.source1 != 0) {
         raise_ud_ctx(ctx);
         return;
     }
 
+    if (opcode == 0x16 && ctx->rex_w && !ctx->cs.descriptor.long_mode) {
+        raise_ud_ctx(ctx);
+        return;
+    }
     const bool use_qword = opcode == 0x16 && ctx->cs.descriptor.long_mode && ctx->rex_w;
     execute_pextr_common(ctx, &inst, use_qword);
 }

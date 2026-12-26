@@ -25,12 +25,17 @@ SegmentDescriptor load_descriptor_from_table(CPU_CONTEXT* ctx, uint16_t selector
 
     uint64_t desc_addr = table_base + desc_offset;
 
+    // Implicit CPU reads of GDT/LDT descriptors are always supervisor-privilege accesses.
+    const uint8_t saved_cpl = ctx->cpl;
+    ctx->cpl = 0;
     uint32_t low = read_memory_dword(ctx, desc_addr);
     uint32_t high = read_memory_dword(ctx, desc_addr + 4);
+    ctx->cpl = saved_cpl;
 
     desc.base = (low >> 16) | ((high & 0xFF) << 16) | ((high >> 24) << 24);
     desc.limit = (low & 0xFFFF) | ((high & 0x000F0000));
     desc.type = (high >> 8) & 0x0F;
+    desc.is_code_or_data = ((high >> 12) & 0x01) != 0;
     desc.dpl = (high >> 13) & 0x03;
     desc.present = (high >> 15) & 0x01;
     desc.granularity = (high >> 23) & 0x01;
@@ -162,7 +167,7 @@ void load_segment_register(CPU_CONTEXT* ctx, int seg_index, uint16_t selector) {
             return;
         }
 
-        if (!is_writable_data_segment(desc.type)) {
+        if (!desc.is_code_or_data || !is_writable_data_segment(desc.type)) {
             raise_gp_ctx(ctx, selector & 0xFFFC);
             return;
         }
@@ -194,7 +199,7 @@ void load_segment_register(CPU_CONTEXT* ctx, int seg_index, uint16_t selector) {
                 return;
             }
 
-            if (!is_data_segment(desc.type) && !is_readable_code_segment(desc.type)) {
+            if (!desc.is_code_or_data || (!is_data_segment(desc.type) && !is_readable_code_segment(desc.type))) {
                 raise_gp_ctx(ctx, selector & 0xFFFC);
                 return;
             }
@@ -218,7 +223,7 @@ void load_segment_register(CPU_CONTEXT* ctx, int seg_index, uint16_t selector) {
 }
 
 inline bool cpu_memory_base_register_uses_ss(int reg) {
-    return reg == REG_RSP || reg == REG_RBP || reg == REG_R13;
+    return reg == REG_RSP || reg == REG_RBP;
 }
 
 inline int cpu_default_segment_for_memory_operand(const CPU_CONTEXT* ctx, uint8_t modrm, bool has_sib, uint8_t sib, int addr_size) {
@@ -304,7 +309,7 @@ uint64_t get_effective_offset(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t* sib, int
             }
         }
         else if ((rm & 0x07) == 5 && mod == 0) {
-            if (addr_size == 64) {
+            if (ctx->cs.descriptor.long_mode) {
                 addr = ctx->rip + (uint64_t)inst_size + (int64_t)(*disp);
             }
             else {
@@ -315,10 +320,7 @@ uint64_t get_effective_offset(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t* sib, int
             addr = ctx->regs[rm];
         }
 
-        if (mod == 1) {
-            addr += (int8_t)(*disp & 0xFF);
-        }
-        else if (mod == 2) {
+        if (mod == 1 || mod == 2) {
             addr += *disp;
         }
 
@@ -383,7 +385,7 @@ void finalize_rip_relative_address(CPU_CONTEXT* ctx, DecodedInstruction* inst, i
     }
 
     uint8_t mod = (inst->modrm >> 6) & 0x03;
-    if (mod == 3 || inst->address_size != 64) {
+    if (mod == 3 || !ctx->cs.descriptor.long_mode) {
         return;
     }
 
@@ -459,10 +461,12 @@ XMMRegister get_xmm128(CPU_CONTEXT* ctx, int reg) {
 }
 
 void set_xmm128(CPU_CONTEXT* ctx, int reg, XMMRegister value) {
+    if (cpu_has_exception(ctx)) return;
     ctx->xmm[reg] = value;
 }
 
 void set_xmm128_parts(CPU_CONTEXT* ctx, int reg, uint64_t low, uint64_t high) {
+    if (cpu_has_exception(ctx)) return;
     ctx->xmm[reg].low = low;
     ctx->xmm[reg].high = high;
 }
@@ -472,10 +476,12 @@ XMMRegister get_ymm_upper128(CPU_CONTEXT* ctx, int reg) {
 }
 
 void set_ymm_upper128(CPU_CONTEXT* ctx, int reg, XMMRegister value) {
+    if (cpu_has_exception(ctx)) return;
     ctx->ymm_upper[reg] = value;
 }
 
 void set_ymm_upper128_parts(CPU_CONTEXT* ctx, int reg, uint64_t low, uint64_t high) {
+    if (cpu_has_exception(ctx)) return;
     ctx->ymm_upper[reg].low = low;
     ctx->ymm_upper[reg].high = high;
 }
@@ -486,13 +492,18 @@ void clear_zmm_upper256(CPU_CONTEXT* ctx, int reg);
 void clear_all_zmm_upper256(CPU_CONTEXT* ctx);
 
 void clear_ymm_upper128(CPU_CONTEXT* ctx, int reg) {
+    if (cpu_has_exception(ctx)) return;
     ctx->ymm_upper[reg] = {};
     clear_zmm_upper256(ctx, reg);
 }
 
 void clear_all_ymm_upper128(CPU_CONTEXT* ctx) {
-    CPUEAXH_MEMSET(ctx->ymm_upper, 0, sizeof(ctx->ymm_upper));
-    clear_all_zmm_upper256(ctx);
+    if (cpu_has_exception(ctx)) return;
+    const int reg_count = cpu_is_64bit_code(ctx) ? 16 : 8;
+    for (int i = 0; i < reg_count; ++i) {
+        ctx->ymm_upper[i] = {};
+        ctx->zmm_upper[i] = {};
+    }
 }
 
 ZMMUpperRegister get_zmm_upper256(CPU_CONTEXT* ctx, int reg) {
@@ -500,14 +511,17 @@ ZMMUpperRegister get_zmm_upper256(CPU_CONTEXT* ctx, int reg) {
 }
 
 void set_zmm_upper256(CPU_CONTEXT* ctx, int reg, ZMMUpperRegister value) {
+    if (cpu_has_exception(ctx)) return;
     ctx->zmm_upper[reg] = value;
 }
 
 void clear_zmm_upper256(CPU_CONTEXT* ctx, int reg) {
+    if (cpu_has_exception(ctx)) return;
     ctx->zmm_upper[reg] = {};
 }
 
 void clear_all_zmm_upper256(CPU_CONTEXT* ctx) {
+    if (cpu_has_exception(ctx)) return;
     CPUEAXH_MEMSET(ctx->zmm_upper, 0, sizeof(ctx->zmm_upper));
 }
 
@@ -521,6 +535,7 @@ ZMMRegister get_zmm512(CPU_CONTEXT* ctx, int reg) {
 }
 
 void set_zmm512(CPU_CONTEXT* ctx, int reg, ZMMRegister value) {
+    if (cpu_has_exception(ctx)) return;
     ctx->xmm[reg] = value.xmm0;
     ctx->ymm_upper[reg] = value.xmm1;
     ctx->zmm_upper[reg].lower = value.xmm2;
@@ -541,6 +556,7 @@ uint64_t get_opmask64(CPU_CONTEXT* ctx, int reg) {
 }
 
 void set_opmask64(CPU_CONTEXT* ctx, int reg, uint64_t value) {
+    if (cpu_has_exception(ctx)) return;
     ctx->opmask[reg & 0x07] = value;
 }
 
@@ -549,7 +565,11 @@ uint64_t get_mm64(CPU_CONTEXT* ctx, int reg) {
 }
 
 void set_mm64(CPU_CONTEXT* ctx, int reg, uint64_t value) {
+    if (cpu_has_exception(ctx)) return;
     ctx->mm[reg & 0x07] = value;
+    ctx->x87_tag_word = 0u;
+    ctx->x87_status_word &= (uint16_t)~0x3800u;
+    ctx->x87_mmx_active = 1u;
 }
 
 inline uint64_t cpu_load_u64_le(const uint8_t* bytes) {
@@ -606,15 +626,15 @@ inline bool cpu_read_linear_bytes(CPU_CONTEXT* ctx, uint64_t address, uint8_t* o
         return false;
     }
 
-    uint8_t* byte_ptrs[64] = {};
+    uint8_t tmp[64] = {};
     for (size_t offset = 0; offset < size; ++offset) {
-        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_READ, &byte_ptrs[offset], address, size, 0) != MM_ACCESS_OK) {
+        uint8_t* p = NULL;
+        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_READ, &p, address, size, 0) != MM_ACCESS_OK) {
             return false;
         }
+        tmp[offset] = *p;
     }
-    for (size_t offset = 0; offset < size; ++offset) {
-        out[offset] = *byte_ptrs[offset];
-    }
+    CPUEAXH_MEMCPY(out, tmp, size);
     return true;
 }
 
@@ -632,15 +652,16 @@ inline bool cpu_read_linear_bytes_large(CPU_CONTEXT* ctx, uint64_t address, uint
         return false;
     }
 
-    uint8_t* byte_ptrs[512] = {};
+    // Kernel-stack-safe: use a 512-byte value staging buffer instead of a 4KB pointer array.
+    uint8_t tmp[512] = {};
     for (size_t offset = 0; offset < size; ++offset) {
-        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_READ, &byte_ptrs[offset], address, size, 0) != MM_ACCESS_OK) {
+        uint8_t* p = NULL;
+        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_READ, &p, address, size, 0) != MM_ACCESS_OK) {
             return false;
         }
+        tmp[offset] = *p;
     }
-    for (size_t offset = 0; offset < size; ++offset) {
-        out[offset] = *byte_ptrs[offset];
-    }
+    CPUEAXH_MEMCPY(out, tmp, size);
     return true;
 }
 
@@ -652,6 +673,7 @@ inline bool cpu_write_linear_bytes(CPU_CONTEXT* ctx, uint64_t address, const uin
     uint8_t* contiguous = cpu_try_get_contiguous_ptr(ctx, address, size, MM_PROT_WRITE, reported_value);
     if (contiguous) {
         CPUEAXH_MEMCPY(contiguous, bytes, size);
+        mm_notify_guest_write(ctx->mem_mgr, address, size);
         return true;
     }
     if (cpu_has_exception(ctx)) {
@@ -659,14 +681,13 @@ inline bool cpu_write_linear_bytes(CPU_CONTEXT* ctx, uint64_t address, const uin
     }
 
     uint8_t* byte_ptrs[64] = {};
-    for (size_t offset = 0; offset < size; ++offset) {
-        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, size, reported_value) != MM_ACCESS_OK) {
-            return false;
-        }
+    if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, size, byte_ptrs, reported_value)) {
+        return false;
     }
     for (size_t offset = 0; offset < size; ++offset) {
         *byte_ptrs[offset] = bytes[offset];
     }
+    mm_notify_guest_write(ctx->mem_mgr, address, size);
     return true;
 }
 
@@ -675,12 +696,7 @@ inline bool cpu_resolve_linear_write_byte_ptrs(CPU_CONTEXT* ctx, uint64_t addres
         return false;
     }
 
-    for (size_t offset = 0; offset < size; ++offset) {
-        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, size, reported_value) != MM_ACCESS_OK) {
-            return false;
-        }
-    }
-    return true;
+    return cpu_resolve_write_byte_ptrs_stable(ctx, address, size, byte_ptrs, reported_value);
 }
 
 inline void cpu_commit_linear_write_bytes(const uint8_t* bytes, size_t size, uint8_t** byte_ptrs) {
@@ -701,22 +717,36 @@ inline bool cpu_resolve_masked_write_element_ptrs(CPU_CONTEXT* ctx, uint64_t add
         return false;
     }
 
-    for (size_t element = 0; element < element_count; ++element) {
-        if (!element_mask[element]) {
-            continue;
-        }
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t start_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+        bool restarted = false;
+        bool any_resolved = false;
+        for (size_t element = 0; element < element_count && !restarted; ++element) {
+            if (!element_mask[element]) {
+                continue;
+            }
 
-        const uint64_t element_address = address + (uint64_t)(element * element_size);
-        const uint64_t reported_value = element_values ? element_values[element] : 0;
-        for (size_t offset = 0; offset < element_size; ++offset) {
-            const size_t byte_index = element * element_size + offset;
-            if (cpu_resolve_memory_access(ctx, element_address + offset, MM_PROT_WRITE, &byte_ptrs[byte_index],
-                element_address, element_size, reported_value) != MM_ACCESS_OK) {
-                return false;
+            const uint64_t element_address = address + (uint64_t)(element * element_size);
+            const uint64_t reported_value = element_values ? element_values[element] : 0;
+            for (size_t offset = 0; offset < element_size; ++offset) {
+                const size_t byte_index = element * element_size + offset;
+                if (cpu_resolve_memory_access(ctx, element_address + offset, MM_PROT_WRITE, &byte_ptrs[byte_index],
+                    element_address, element_size, reported_value) != MM_ACCESS_OK) {
+                    return false;
+                }
+                if (any_resolved && ctx->mem_mgr && ctx->mem_mgr->tlb_generation != start_tlb) {
+                    restarted = true;
+                    break;
+                }
+                any_resolved = true;
             }
         }
+        if (!restarted) {
+            return true;
+        }
     }
-    return true;
+    cpu_raise_page_fault(ctx, address, MM_PROT_WRITE, true);
+    return false;
 }
 
 inline void cpu_commit_masked_write_elements(const uint8_t* bytes, const bool* element_mask,
@@ -758,23 +788,56 @@ XMMRegister read_xmm_memory(CPU_CONTEXT* ctx, uint64_t address) {
     return value;
 }
 
+static inline void cpu_write_vector_memory_bytes(CPU_CONTEXT* ctx, uint64_t address, const uint8_t* bytes, size_t size, uint64_t first_qword) {
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    const uint64_t pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+    uint8_t* contiguous = cpu_try_get_contiguous_ptr(ctx, address, size, MM_PROT_WRITE, first_qword);
+    if (contiguous) {
+        cpu_notify_qword_memory_hooks(ctx, CPUEAXH_HOOK_MEM_WRITE, address, bytes, size);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        if (!ctx->mem_mgr || ctx->mem_mgr->tlb_generation == pre_tlb) {
+            CPUEAXH_MEMCPY(contiguous, bytes, size);
+            mm_notify_guest_write(ctx->mem_mgr, address, size);
+            return;
+        }
+        cpu_write_linear_bytes(ctx, address, bytes, size, first_qword);
+        return;
+    }
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    // Split / cross-page / patch-boundary path: validate and resolve all byte
+    // pointers BEFORE firing CPUEAXH_HOOK_MEM_WRITE so a faulting tail byte
+    // never fires spurious write hooks.
+    uint8_t* byte_ptrs[64] = {};
+    if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, size, byte_ptrs, first_qword)) {
+        return;
+    }
+    const uint64_t resolved_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+    cpu_notify_qword_memory_hooks(ctx, CPUEAXH_HOOK_MEM_WRITE, address, bytes, size);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != resolved_tlb) {
+        if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, size, byte_ptrs, first_qword)) {
+            return;
+        }
+    }
+    for (size_t offset = 0; offset < size; ++offset) {
+        *byte_ptrs[offset] = bytes[offset];
+    }
+    mm_notify_guest_write(ctx->mem_mgr, address, size);
+}
+
 void write_xmm_memory(CPU_CONTEXT* ctx, uint64_t address, XMMRegister value) {
     uint8_t bytes[16] = {};
     cpu_store_u64_le(bytes, value.low);
     cpu_store_u64_le(bytes + 8, value.high);
-    if (cpu_has_exception(ctx)) {
-        return;
-    }
-    uint8_t* contiguous = cpu_try_get_contiguous_ptr(ctx, address, sizeof(bytes), MM_PROT_WRITE, value.low);
-    if (!contiguous && cpu_has_exception(ctx)) {
-        return;
-    }
-    cpu_notify_qword_memory_hooks(ctx, CPUEAXH_HOOK_MEM_WRITE, address, bytes, sizeof(bytes));
-    if (contiguous) {
-        CPUEAXH_MEMCPY(contiguous, bytes, sizeof(bytes));
-        return;
-    }
-    cpu_write_linear_bytes(ctx, address, bytes, sizeof(bytes), value.low);
+    cpu_write_vector_memory_bytes(ctx, address, bytes, sizeof(bytes), value.low);
 }
 
 ZMMUpperRegister read_zmm_upper_memory(CPU_CONTEXT* ctx, uint64_t address) {
@@ -797,19 +860,7 @@ void write_zmm_upper_memory(CPU_CONTEXT* ctx, uint64_t address, ZMMUpperRegister
     cpu_store_u64_le(bytes + 8, value.lower.high);
     cpu_store_u64_le(bytes + 16, value.upper.low);
     cpu_store_u64_le(bytes + 24, value.upper.high);
-    if (cpu_has_exception(ctx)) {
-        return;
-    }
-    uint8_t* contiguous = cpu_try_get_contiguous_ptr(ctx, address, sizeof(bytes), MM_PROT_WRITE, value.lower.low);
-    if (!contiguous && cpu_has_exception(ctx)) {
-        return;
-    }
-    cpu_notify_qword_memory_hooks(ctx, CPUEAXH_HOOK_MEM_WRITE, address, bytes, sizeof(bytes));
-    if (contiguous) {
-        CPUEAXH_MEMCPY(contiguous, bytes, sizeof(bytes));
-        return;
-    }
-    cpu_write_linear_bytes(ctx, address, bytes, sizeof(bytes), value.lower.low);
+    cpu_write_vector_memory_bytes(ctx, address, bytes, sizeof(bytes), value.lower.low);
 }
 
 ZMMRegister read_zmm_memory(CPU_CONTEXT* ctx, uint64_t address) {
@@ -840,19 +891,7 @@ void write_zmm_memory(CPU_CONTEXT* ctx, uint64_t address, ZMMRegister value) {
     cpu_store_u64_le(bytes + 40, value.xmm2.high);
     cpu_store_u64_le(bytes + 48, value.xmm3.low);
     cpu_store_u64_le(bytes + 56, value.xmm3.high);
-    if (cpu_has_exception(ctx)) {
-        return;
-    }
-    uint8_t* contiguous = cpu_try_get_contiguous_ptr(ctx, address, sizeof(bytes), MM_PROT_WRITE, value.xmm0.low);
-    if (!contiguous && cpu_has_exception(ctx)) {
-        return;
-    }
-    cpu_notify_qword_memory_hooks(ctx, CPUEAXH_HOOK_MEM_WRITE, address, bytes, sizeof(bytes));
-    if (contiguous) {
-        CPUEAXH_MEMCPY(contiguous, bytes, sizeof(bytes));
-        return;
-    }
-    cpu_write_linear_bytes(ctx, address, bytes, sizeof(bytes), value.xmm0.low);
+    cpu_write_vector_memory_bytes(ctx, address, bytes, sizeof(bytes), value.xmm0.low);
 }
 
 // --- Stack operation helpers ---
@@ -860,6 +899,16 @@ void write_zmm_memory(CPU_CONTEXT* ctx, uint64_t address, ZMMRegister value) {
 // Determine stack address size: in 64-bit mode always 64; otherwise based on SS.B flag
 int get_stack_addr_size(CPU_CONTEXT* ctx) {
     return cpu_stack_address_size(ctx);
+}
+
+inline bool cpu_validate_stack_range(CPU_CONTEXT* ctx, uint64_t address, size_t size) {
+    if (!cpu_validate_linear_address(ctx, address, SEG_SS)) {
+        return false;
+    }
+    if (size > 1 && !cpu_validate_linear_address(ctx, address + (uint64_t)(size - 1), SEG_SS)) {
+        return false;
+    }
+    return true;
 }
 
 // Push a 16-bit value onto the stack
@@ -870,6 +919,9 @@ void push_value16(CPU_CONTEXT* ctx, uint16_t value) {
     int stack_addr_size = get_stack_addr_size(ctx);
     if (stack_addr_size == 64) {
         uint64_t new_rsp = ctx->regs[REG_RSP] - 2;
+        if (!cpu_validate_stack_range(ctx, new_rsp, 2)) {
+            return;
+        }
         write_memory_word(ctx, new_rsp, value);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = new_rsp;
@@ -878,7 +930,7 @@ void push_value16(CPU_CONTEXT* ctx, uint16_t value) {
     else if (stack_addr_size == 32) {
         uint32_t esp = (uint32_t)(ctx->regs[REG_RSP] & 0xFFFFFFFF);
         esp -= 2;
-        write_memory_word(ctx, esp, value);
+        write_memory_word(ctx, cpu_stack_linear_address(ctx, esp, 32), value);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFFFFFULL) | esp;
         }
@@ -886,7 +938,7 @@ void push_value16(CPU_CONTEXT* ctx, uint16_t value) {
     else {
         uint16_t sp = (uint16_t)(ctx->regs[REG_RSP] & 0xFFFF);
         sp -= 2;
-        write_memory_word(ctx, sp, value);
+        write_memory_word(ctx, cpu_stack_linear_address(ctx, sp, 16), value);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFULL) | sp;
         }
@@ -901,6 +953,9 @@ void push_value32(CPU_CONTEXT* ctx, uint32_t value) {
     int stack_addr_size = get_stack_addr_size(ctx);
     if (stack_addr_size == 64) {
         uint64_t new_rsp = ctx->regs[REG_RSP] - 4;
+        if (!cpu_validate_stack_range(ctx, new_rsp, 4)) {
+            return;
+        }
         write_memory_dword(ctx, new_rsp, value);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = new_rsp;
@@ -909,7 +964,7 @@ void push_value32(CPU_CONTEXT* ctx, uint32_t value) {
     else if (stack_addr_size == 32) {
         uint32_t esp = (uint32_t)(ctx->regs[REG_RSP] & 0xFFFFFFFF);
         esp -= 4;
-        write_memory_dword(ctx, esp, value);
+        write_memory_dword(ctx, cpu_stack_linear_address(ctx, esp, 32), value);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFFFFFULL) | esp;
         }
@@ -917,7 +972,7 @@ void push_value32(CPU_CONTEXT* ctx, uint32_t value) {
     else {
         uint16_t sp = (uint16_t)(ctx->regs[REG_RSP] & 0xFFFF);
         sp -= 4;
-        write_memory_dword(ctx, sp, value);
+        write_memory_dword(ctx, cpu_stack_linear_address(ctx, sp, 16), value);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFULL) | sp;
         }
@@ -932,6 +987,9 @@ void push_value64(CPU_CONTEXT* ctx, uint64_t value) {
     int stack_addr_size = get_stack_addr_size(ctx);
     if (stack_addr_size == 64) {
         uint64_t new_rsp = ctx->regs[REG_RSP] - 8;
+        if (!cpu_validate_stack_range(ctx, new_rsp, 8)) {
+            return;
+        }
         write_memory_qword(ctx, new_rsp, value);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = new_rsp;
@@ -940,7 +998,7 @@ void push_value64(CPU_CONTEXT* ctx, uint64_t value) {
     else if (stack_addr_size == 32) {
         uint32_t esp = (uint32_t)(ctx->regs[REG_RSP] & 0xFFFFFFFF);
         esp -= 8;
-        write_memory_qword(ctx, esp, value);
+        write_memory_qword(ctx, cpu_stack_linear_address(ctx, esp, 32), value);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFFFFFULL) | esp;
         }
@@ -968,20 +1026,30 @@ inline void cpu_store_stack_value_le(uint8_t* bytes, size_t size, uint64_t value
 }
 
 inline bool cpu_resolve_stack_slot_write(CPU_CONTEXT* ctx, uint64_t address, size_t size, uint64_t value, uint8_t** byte_ptrs) {
-    for (size_t offset = 0; offset < size; ++offset) {
-        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, size, value) != MM_ACCESS_OK) {
-            return false;
-        }
+    if (!cpu_validate_stack_range(ctx, address, size)) {
+        return false;
     }
-    return true;
+    return cpu_resolve_write_byte_ptrs_stable(ctx, address, size, byte_ptrs, value);
 }
 
-inline void cpu_commit_stack_slot_write(uint64_t address, const uint8_t* bytes, size_t size, uint64_t value, uint8_t** byte_ptrs, CPU_CONTEXT* ctx) {
+inline void cpu_commit_stack_slot_write(uint64_t address, const uint8_t* bytes, size_t size, uint64_t value, uint8_t** byte_ptrs, CPU_CONTEXT* ctx, uint64_t resolved_tlb_gen = 0, bool has_resolved_tlb_gen = false) {
+    const uint64_t pre_tlb = has_resolved_tlb_gen ? resolved_tlb_gen : ((ctx && ctx->mem_mgr) ? ctx->mem_mgr->tlb_generation : 0ULL);
     if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
         cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, size, value);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+    }
+    if (ctx && ctx->mem_mgr && ctx->mem_mgr->tlb_generation != pre_tlb) {
+        if (!cpu_resolve_stack_slot_write(ctx, address, size, value, byte_ptrs)) {
+            return;
+        }
     }
     for (size_t offset = 0; offset < size; ++offset) {
         *byte_ptrs[offset] = bytes[offset];
+    }
+    if (ctx && ctx->mem_mgr) {
+        mm_notify_guest_write(ctx->mem_mgr, address, size);
     }
 }
 
@@ -1000,22 +1068,24 @@ void push_two_stack_values(CPU_CONTEXT* ctx, uint64_t first_value, uint64_t seco
         return;
     }
 
-    uint64_t first_address = 0;
-    uint64_t second_address = 0;
+    uint64_t first_offset = 0;
+    uint64_t second_offset = 0;
     if (stack_addr_size == 64) {
-        first_address = ctx->regs[REG_RSP] - value_size;
-        second_address = first_address - value_size;
+        first_offset = ctx->regs[REG_RSP] - value_size;
+        second_offset = first_offset - value_size;
     }
     else if (stack_addr_size == 32) {
         const uint32_t esp = (uint32_t)(ctx->regs[REG_RSP] & 0xFFFFFFFFULL);
-        first_address = (uint32_t)(esp - (uint32_t)value_size);
-        second_address = (uint32_t)((uint32_t)first_address - (uint32_t)value_size);
+        first_offset = (uint32_t)(esp - (uint32_t)value_size);
+        second_offset = (uint32_t)((uint32_t)first_offset - (uint32_t)value_size);
     }
     else {
         const uint16_t sp = (uint16_t)(ctx->regs[REG_RSP] & 0xFFFFULL);
-        first_address = (uint16_t)(sp - (uint16_t)value_size);
-        second_address = (uint16_t)((uint16_t)first_address - (uint16_t)value_size);
+        first_offset = (uint16_t)(sp - (uint16_t)value_size);
+        second_offset = (uint16_t)((uint16_t)first_offset - (uint16_t)value_size);
     }
+    const uint64_t first_address = cpu_stack_linear_address(ctx, first_offset, stack_addr_size);
+    const uint64_t second_address = cpu_stack_linear_address(ctx, second_offset, stack_addr_size);
 
     uint8_t first_bytes[8] = {};
     uint8_t second_bytes[8] = {};
@@ -1024,22 +1094,32 @@ void push_two_stack_values(CPU_CONTEXT* ctx, uint64_t first_value, uint64_t seco
     cpu_store_stack_value_le(first_bytes, value_size, first_value);
     cpu_store_stack_value_le(second_bytes, value_size, second_value);
 
-    if (!cpu_resolve_stack_slot_write(ctx, first_address, value_size, first_value, first_ptrs) ||
-        !cpu_resolve_stack_slot_write(ctx, second_address, value_size, second_value, second_ptrs)) {
+    if (!cpu_resolve_stack_slot_write(ctx, first_address, value_size, first_value, first_ptrs)) {
+        return;
+    }
+    const uint64_t first_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+    if (!cpu_resolve_stack_slot_write(ctx, second_address, value_size, second_value, second_ptrs)) {
+        return;
+    }
+    const uint64_t second_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+
+    cpu_commit_stack_slot_write(first_address, first_bytes, value_size, first_value, first_ptrs, ctx, first_tlb, true);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    cpu_commit_stack_slot_write(second_address, second_bytes, value_size, second_value, second_ptrs, ctx, second_tlb, true);
+    if (cpu_has_exception(ctx)) {
         return;
     }
 
-    cpu_commit_stack_slot_write(first_address, first_bytes, value_size, first_value, first_ptrs, ctx);
-    cpu_commit_stack_slot_write(second_address, second_bytes, value_size, second_value, second_ptrs, ctx);
-
     if (stack_addr_size == 64) {
-        ctx->regs[REG_RSP] = second_address;
+        ctx->regs[REG_RSP] = second_offset;
     }
     else if (stack_addr_size == 32) {
-        ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFFFFFULL) | (uint32_t)second_address;
+        ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFFFFFULL) | (uint32_t)second_offset;
     }
     else {
-        ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFULL) | (uint16_t)second_address;
+        ctx->regs[REG_RSP] = (ctx->regs[REG_RSP] & ~0xFFFFULL) | (uint16_t)second_offset;
     }
 }
 
@@ -1092,7 +1172,11 @@ bool peek_stack_values(CPU_CONTEXT* ctx, size_t value_size, size_t count, uint64
 
     const uint64_t base_sp = cpu_get_stack_pointer_value(ctx, stack_addr_size);
     for (size_t index = 0; index < count; ++index) {
-        const uint64_t address = cpu_stack_pointer_add(stack_addr_size, base_sp, index * value_size);
+        const uint64_t slot_offset = cpu_stack_pointer_add(stack_addr_size, base_sp, index * value_size);
+        const uint64_t address = cpu_stack_linear_address(ctx, slot_offset, stack_addr_size);
+        if (stack_addr_size == 64 && !cpu_validate_stack_range(ctx, address, value_size)) {
+            return false;
+        }
         if (value_size == 2) {
             values[index] = read_memory_word(ctx, address);
         }
@@ -1116,6 +1200,9 @@ uint16_t pop_value16(CPU_CONTEXT* ctx) {
     int stack_addr_size = get_stack_addr_size(ctx);
     uint16_t value = 0;
     if (stack_addr_size == 64) {
+        if (!cpu_validate_stack_range(ctx, ctx->regs[REG_RSP], 2)) {
+            return 0;
+        }
         value = read_memory_word(ctx, ctx->regs[REG_RSP]);
         if (cpu_has_exception(ctx)) {
             return 0;
@@ -1124,7 +1211,7 @@ uint16_t pop_value16(CPU_CONTEXT* ctx) {
     }
     else if (stack_addr_size == 32) {
         uint32_t esp = (uint32_t)(ctx->regs[REG_RSP] & 0xFFFFFFFF);
-        value = read_memory_word(ctx, esp);
+        value = read_memory_word(ctx, cpu_stack_linear_address(ctx, esp, 32));
         if (cpu_has_exception(ctx)) {
             return 0;
         }
@@ -1133,7 +1220,7 @@ uint16_t pop_value16(CPU_CONTEXT* ctx) {
     }
     else {
         uint16_t sp = (uint16_t)(ctx->regs[REG_RSP] & 0xFFFF);
-        value = read_memory_word(ctx, sp);
+        value = read_memory_word(ctx, cpu_stack_linear_address(ctx, sp, 16));
         if (cpu_has_exception(ctx)) {
             return 0;
         }
@@ -1148,6 +1235,9 @@ uint32_t pop_value32(CPU_CONTEXT* ctx) {
     int stack_addr_size = get_stack_addr_size(ctx);
     uint32_t value = 0;
     if (stack_addr_size == 64) {
+        if (!cpu_validate_stack_range(ctx, ctx->regs[REG_RSP], 4)) {
+            return 0;
+        }
         value = read_memory_dword(ctx, ctx->regs[REG_RSP]);
         if (cpu_has_exception(ctx)) {
             return 0;
@@ -1156,7 +1246,7 @@ uint32_t pop_value32(CPU_CONTEXT* ctx) {
     }
     else if (stack_addr_size == 32) {
         uint32_t esp = (uint32_t)(ctx->regs[REG_RSP] & 0xFFFFFFFF);
-        value = read_memory_dword(ctx, esp);
+        value = read_memory_dword(ctx, cpu_stack_linear_address(ctx, esp, 32));
         if (cpu_has_exception(ctx)) {
             return 0;
         }
@@ -1165,7 +1255,7 @@ uint32_t pop_value32(CPU_CONTEXT* ctx) {
     }
     else {
         uint16_t sp = (uint16_t)(ctx->regs[REG_RSP] & 0xFFFF);
-        value = read_memory_dword(ctx, sp);
+        value = read_memory_dword(ctx, cpu_stack_linear_address(ctx, sp, 16));
         if (cpu_has_exception(ctx)) {
             return 0;
         }
@@ -1180,6 +1270,9 @@ uint64_t pop_value64(CPU_CONTEXT* ctx) {
     int stack_addr_size = get_stack_addr_size(ctx);
     uint64_t value = 0;
     if (stack_addr_size == 64) {
+        if (!cpu_validate_stack_range(ctx, ctx->regs[REG_RSP], 8)) {
+            return 0;
+        }
         value = read_memory_qword(ctx, ctx->regs[REG_RSP]);
         if (cpu_has_exception(ctx)) {
             return 0;
@@ -1188,7 +1281,7 @@ uint64_t pop_value64(CPU_CONTEXT* ctx) {
     }
     else if (stack_addr_size == 32) {
         uint32_t esp = (uint32_t)(ctx->regs[REG_RSP] & 0xFFFFFFFF);
-        value = read_memory_qword(ctx, esp);
+        value = read_memory_qword(ctx, cpu_stack_linear_address(ctx, esp, 32));
         if (cpu_has_exception(ctx)) {
             return 0;
         }
@@ -1202,3 +1295,35 @@ uint64_t pop_value64(CPU_CONTEXT* ctx) {
     }
     return value;
 }
+
+// Lightweight RAII guard that applies the guest MXCSR.RC rounding mode to the
+// host SSE rounding mode when non-default (RC != 0), with zero cost on the
+// common round-to-nearest-even (RC == 0) path.
+struct CpuMxcsrRoundingGuard {
+    unsigned int saved_rm;
+    bool changed;
+
+    explicit CpuMxcsrRoundingGuard(const CPU_CONTEXT* ctx) : saved_rm(0), changed(false) {
+        const unsigned int guest_rc = (ctx->mxcsr >> 13) & 0x03u;
+        if (guest_rc != 0u) {
+            saved_rm = _MM_GET_ROUNDING_MODE();
+            unsigned int target_rm = _MM_ROUND_NEAREST;
+            switch (guest_rc) {
+            case 1u: target_rm = _MM_ROUND_DOWN; break;
+            case 2u: target_rm = _MM_ROUND_UP; break;
+            case 3u: target_rm = _MM_ROUND_TOWARD_ZERO; break;
+            default: target_rm = _MM_ROUND_NEAREST; break;
+            }
+            if (saved_rm != target_rm) {
+                _MM_SET_ROUNDING_MODE(target_rm);
+                changed = true;
+            }
+        }
+    }
+
+    ~CpuMxcsrRoundingGuard() {
+        if (changed) {
+            _MM_SET_ROUNDING_MODE(saved_rm);
+        }
+    }
+};

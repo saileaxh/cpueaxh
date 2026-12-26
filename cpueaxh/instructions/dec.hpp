@@ -88,9 +88,11 @@ void dec_rm8(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_
         return;
     }
     uint8_t src = (uint8_t)read_dec_rm_operand(ctx, modrm, mem_addr, 8);
+    if (cpu_has_exception(ctx)) return;
     uint8_t result = (uint8_t)(src - 1);
-    update_flags_dec8(ctx, src, result);
     write_dec_rm_operand(ctx, modrm, mem_addr, 8, result);
+    if (cpu_has_exception(ctx)) return;
+    update_flags_dec8(ctx, src, result);
 }
 
 // FF /1 - DEC r/m16
@@ -101,9 +103,11 @@ void dec_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint16_t src = (uint16_t)read_dec_rm_operand(ctx, modrm, mem_addr, 16);
+    if (cpu_has_exception(ctx)) return;
     uint16_t result = (uint16_t)(src - 1);
-    update_flags_dec16(ctx, src, result);
     write_dec_rm_operand(ctx, modrm, mem_addr, 16, result);
+    if (cpu_has_exception(ctx)) return;
+    update_flags_dec16(ctx, src, result);
 }
 
 // FF /1 - DEC r/m32
@@ -114,9 +118,11 @@ void dec_rm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint32_t src = (uint32_t)read_dec_rm_operand(ctx, modrm, mem_addr, 32);
+    if (cpu_has_exception(ctx)) return;
     uint32_t result = (uint32_t)(src - 1);
-    update_flags_dec32(ctx, src, result);
     write_dec_rm_operand(ctx, modrm, mem_addr, 32, result);
+    if (cpu_has_exception(ctx)) return;
+    update_flags_dec32(ctx, src, result);
 }
 
 // REX.W + FF /1 - DEC r/m64
@@ -127,9 +133,11 @@ void dec_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint64_t src = read_dec_rm_operand(ctx, modrm, mem_addr, 64);
+    if (cpu_has_exception(ctx)) return;
     uint64_t result = src - 1;
-    update_flags_dec64(ctx, src, result);
     write_dec_rm_operand(ctx, modrm, mem_addr, 64, result);
+    if (cpu_has_exception(ctx)) return;
+    update_flags_dec64(ctx, src, result);
 }
 
 // --- DEC decode helpers ---
@@ -155,7 +163,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -210,22 +218,22 @@ DecodedInstruction decode_dec_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -254,7 +262,7 @@ return inst;
     switch (inst.opcode) {
     case 0x48: case 0x49: case 0x4A: case 0x4B:
     case 0x4C: case 0x4D: case 0x4E: case 0x4F:
-        if (cpu_is_64bit_code(ctx)) {
+        if (cpu_is_64bit_code(ctx) || has_lock_prefix) {
             raise_ud_ctx(ctx);
             break;
         }

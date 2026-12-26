@@ -99,9 +99,11 @@ void neg_rm8(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_
         return;
     }
     uint8_t src = (uint8_t)read_neg_rm_operand(ctx, modrm, mem_addr, 8);
+    if (cpu_has_exception(ctx)) return;
     uint16_t result = (uint16_t)(0 - src);
-    update_flags_sub8(ctx, 0, src, result);
     write_neg_rm_operand(ctx, modrm, mem_addr, 8, (uint8_t)result);
+    if (cpu_has_exception(ctx)) return;
+    update_flags_sub8(ctx, 0, src, result);
 }
 
 // F7 /3 - NEG r/m16
@@ -112,9 +114,11 @@ void neg_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint16_t src = (uint16_t)read_neg_rm_operand(ctx, modrm, mem_addr, 16);
+    if (cpu_has_exception(ctx)) return;
     uint32_t result = (uint32_t)(0 - src);
-    update_flags_sub16(ctx, 0, src, result);
     write_neg_rm_operand(ctx, modrm, mem_addr, 16, (uint16_t)result);
+    if (cpu_has_exception(ctx)) return;
+    update_flags_sub16(ctx, 0, src, result);
 }
 
 // F7 /3 - NEG r/m32
@@ -125,9 +129,11 @@ void neg_rm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint32_t src = (uint32_t)read_neg_rm_operand(ctx, modrm, mem_addr, 32);
+    if (cpu_has_exception(ctx)) return;
     uint64_t result = (uint64_t)(0 - src);
-    update_flags_sub32(ctx, 0, src, result);
     write_neg_rm_operand(ctx, modrm, mem_addr, 32, (uint32_t)result);
+    if (cpu_has_exception(ctx)) return;
+    update_flags_sub32(ctx, 0, src, result);
 }
 
 // REX.W + F7 /3 - NEG r/m64
@@ -138,9 +144,11 @@ void neg_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         return;
     }
     uint64_t src = read_neg_rm_operand(ctx, modrm, mem_addr, 64);
+    if (cpu_has_exception(ctx)) return;
     uint64_t result = (uint64_t)(0 - src);
-    update_flags_sub64(ctx, 0, src, result);
     write_neg_rm_operand(ctx, modrm, mem_addr, 64, result);
+    if (cpu_has_exception(ctx)) return;
+    update_flags_sub64(ctx, 0, src, result);
 }
 
 // --- NEG decode helpers ---
@@ -166,7 +174,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {

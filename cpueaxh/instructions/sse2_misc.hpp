@@ -37,7 +37,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -105,28 +105,33 @@ DecodedInstruction decode_sse2_misc_instruction(CPU_CONTEXT* ctx, uint8_t* code,
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3) {
-            if (*mandatory_prefix == 0 || *mandatory_prefix == prefix) {
-                *mandatory_prefix = prefix;
+            if (prefix == 0xF2 || prefix == 0xF3) {
+                if (*mandatory_prefix == 0 || *mandatory_prefix == 0x66 || *mandatory_prefix == prefix) {
+                    *mandatory_prefix = prefix;
+                }
+                else {
+                    has_unsupported_simd_prefix = true;
+                }
             }
-            else {
-                has_unsupported_simd_prefix = true;
+            else if (*mandatory_prefix == 0) {
+                *mandatory_prefix = 0x66;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -201,17 +206,28 @@ void sse2_misc_write_maskmovdqu_bytes(CPU_CONTEXT* ctx, uint64_t address, const 
     }
 
     cpu_commit_masked_write_elements(src_bytes, element_mask, 16, 1, byte_ptrs);
+    mm_notify_guest_write(ctx->mem_mgr, address, 16);
 }
 
 uint64_t get_sse2_misc_maskmovdqu_address(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
+    uint64_t offset = 0;
     switch (inst->address_size) {
     case 16:
-        return (uint64_t)get_reg16(ctx, REG_RDI);
+        offset = (uint64_t)get_reg16(ctx, REG_RDI);
+        break;
     case 32:
-        return (uint64_t)get_reg32(ctx, REG_RDI);
+        offset = (uint64_t)get_reg32(ctx, REG_RDI);
+        break;
     default:
-        return get_reg64(ctx, REG_RDI);
+        offset = get_reg64(ctx, REG_RDI);
+        break;
     }
+    const int seg_index = cpu_effective_segment_override_or_default(ctx, SEG_DS);
+    uint64_t addr = offset + cpu_segment_base_for_addressing(ctx, seg_index);
+    if (!ctx->cs.descriptor.long_mode) {
+        addr &= 0xFFFFFFFFULL;
+    }
+    return addr;
 }
 
 void execute_lddqu_misc(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {

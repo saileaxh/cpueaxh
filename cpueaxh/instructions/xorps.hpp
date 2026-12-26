@@ -37,7 +37,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -97,22 +97,22 @@ DecodedInstruction decode_xorps_instruction(CPU_CONTEXT* ctx, uint8_t* code, siz
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3) {
             has_unsupported_simd_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -158,6 +158,10 @@ XMMRegister read_xorps_source_operand(CPU_CONTEXT* ctx, const DecodedInstruction
         return get_xmm128(ctx, decode_xorps_xmm_rm_index(ctx, inst->modrm));
     }
 
+    if ((inst->mem_address & 0x0FULL) != 0ULL) {
+        raise_gp_ctx(ctx, 0);
+        return XMMRegister{};
+    }
     return read_xmm_memory(ctx, inst->mem_address);
 }
 

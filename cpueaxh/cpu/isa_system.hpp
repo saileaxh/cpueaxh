@@ -67,7 +67,9 @@ inline bool cpu_deliver_idt_vector(CPU_CONTEXT* ctx, uint8_t vector, bool has_er
     const uint16_t old_ss     = ctx->ss.selector;
     const uint8_t  old_cpl    = ctx->cpl;
 
-    // Clear pending exception while reading IDT & pushing kernel frame.
+    // Clear pending exception while reading IDT & pushing kernel frame; save
+    // it so if IDT delivery fails cleanly (e.g. non-present gate) we don't lose it.
+    const CPU_EXCEPTION_STATE saved_exc = ctx->exception;
     cpu_clear_exception(ctx);
     ctx->cpl = 0; // IDT & TSS reads always happen at supervisor privilege
 
@@ -80,16 +82,23 @@ inline bool cpu_deliver_idt_vector(CPU_CONTEXT* ctx, uint8_t vector, bool has_er
     }
 
     const uint8_t attr = (uint8_t)((lo >> 40) & 0xFFu);
-    if ((attr & 0x80u) == 0) { // Present bit
+    const uint8_t gate_type = attr & 0x0Fu;
+    if ((attr & 0x80u) == 0 || (attr & 0x10u) != 0 ||
+        (gate_type != 0x0Eu && gate_type != 0x0Fu)) { // Present 64-bit Interrupt/Trap gate
         ctx->cpl = old_cpl;
+        ctx->exception = saved_exc;
         return false;
     }
-    const uint8_t gate_type = attr & 0x0Fu;
     const uint8_t ist = (uint8_t)((lo >> 32) & 0x07u);
     const uint16_t target_cs = (uint16_t)((lo >> 16) & 0xFFFFu);
     const uint64_t handler_rip = (lo & 0xFFFFULL) |
                                  (((lo >> 48) & 0xFFFFULL) << 16) |
                                  ((hi & 0xFFFFFFFFULL) << 32);
+    if (!cpu_is_canonical_address(handler_rip)) {
+        ctx->cpl = old_cpl;
+        ctx->exception = saved_exc;
+        return false;
+    }
 
     uint64_t new_rsp = old_rsp;
     if (ist != 0 && ctx->tr_base != 0) {
@@ -135,7 +144,7 @@ inline bool cpu_deliver_idt_vector(CPU_CONTEXT* ctx, uint8_t vector, bool has_er
     return true;
 }
 
-inline bool cpu_try_deliver_pending_irq(CPU_CONTEXT* ctx) {
+bool cpu_try_deliver_pending_irq(CPU_CONTEXT* ctx) {
     if (!ctx || !ctx->system_mode_enabled || !ctx->pending_irq_valid) {
         return false;
     }
@@ -165,7 +174,11 @@ inline void execute_system_mov_crx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     const int rm = isa_rm_index(ctx, modrm);
     const int w = cpu_is_64bit_code(ctx) ? 64 : 32;
     ctx->last_inst_size = (int)(offset + 3);
-    if (ctx->cpl != 0 || (cr != 0 && cr != 2 && cr != 3 && cr != 4 && cr != 8)) {
+    if (cr != 0 && cr != 2 && cr != 3 && cr != 4 && cr != 8) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    if (ctx->cpl != 0) {
         raise_gp_ctx(ctx, 0);
         return;
     }
@@ -195,10 +208,11 @@ inline void execute_system_mov_drx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     }
     const uint8_t op2 = code[offset + 1];
     const uint8_t modrm = code[offset + 2];
-    const int dr = (modrm >> 3) & 7;
+    const int dr = isa_reg_index(ctx, modrm);
     const int rm = isa_rm_index(ctx, modrm);
     const int w = cpu_is_64bit_code(ctx) ? 64 : 32;
     ctx->last_inst_size = (int)(offset + 3);
+    if (dr >= 8) { raise_ud_ctx(ctx); return; }
     if (ctx->cpl != 0) { raise_gp_ctx(ctx, 0); return; }
     if (op2 == 0x21) isa_write_reg(ctx, rm, w, ctx->debug_regs[dr]);
     else             ctx->debug_regs[dr] = isa_read_reg(ctx, rm, w);
@@ -242,12 +256,22 @@ inline void execute_system_rdmsr_wrmsr(CPU_CONTEXT* ctx, uint8_t* code, size_t c
         case CPU_MSR_IA32_APIC_BASE:      ctx->msr_apic_base = val; break;
         case CPU_MSR_IA32_EFER:           ctx->msr_efer = val; cpu_sync_paging_from_ctx(ctx); break;
         case CPU_MSR_IA32_STAR:           ctx->msr_star = val; break;
-        case CPU_MSR_IA32_LSTAR:          ctx->msr_lstar = val; break;
-        case CPU_MSR_IA32_CSTAR:          ctx->msr_cstar = val; break;
+        case CPU_MSR_IA32_LSTAR:
+            if (!cpu_is_canonical_address(val)) { raise_gp_ctx(ctx, 0); return; }
+            ctx->msr_lstar = val; break;
+        case CPU_MSR_IA32_CSTAR:
+            if (!cpu_is_canonical_address(val)) { raise_gp_ctx(ctx, 0); return; }
+            ctx->msr_cstar = val; break;
         case CPU_MSR_IA32_FMASK:          ctx->msr_fmask = val; break;
-        case CPU_MSR_IA32_FS_BASE:        ctx->fs.descriptor.base = val; break;
-        case CPU_MSR_IA32_GS_BASE:        ctx->gs.descriptor.base = val; break;
-        case CPU_MSR_IA32_KERNEL_GS_BASE: ctx->msr_kernel_gs_base = val; break;
+        case CPU_MSR_IA32_FS_BASE:
+            if (!cpu_is_canonical_address(val)) { raise_gp_ctx(ctx, 0); return; }
+            ctx->fs.descriptor.base = val; break;
+        case CPU_MSR_IA32_GS_BASE:
+            if (!cpu_is_canonical_address(val)) { raise_gp_ctx(ctx, 0); return; }
+            ctx->gs.descriptor.base = val; break;
+        case CPU_MSR_IA32_KERNEL_GS_BASE:
+            if (!cpu_is_canonical_address(val)) { raise_gp_ctx(ctx, 0); return; }
+            ctx->msr_kernel_gs_base = val; break;
         default: break;
         }
     }
@@ -260,8 +284,10 @@ inline void execute_system_cli_sti(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     cpu_decode_legacy_prefixes(ctx, code, code_size, &offset, &has_lock);
     if (has_lock || offset >= code_size) { raise_ud_ctx(ctx); return; }
     const uint8_t opc = code[offset++];
+    if (opc != 0xFA && opc != 0xFB) { raise_ud_ctx(ctx); return; }
     ctx->last_inst_size = (int)offset;
-    if (ctx->cpl != 0) { raise_gp_ctx(ctx, 0); return; }
+    const uint8_t iopl = (uint8_t)((ctx->rflags >> 12) & 3u);
+    if (ctx->cpl > iopl) { raise_gp_ctx(ctx, 0); return; }
     set_flag(ctx, RFLAGS_IF, opc == 0xFB);
 }
 
@@ -277,28 +303,56 @@ inline void execute_system_0f00_0f01(CPU_CONTEXT* ctx, uint8_t* code, size_t cod
     inst.opcode = op2;
     inst.address_size = cpu_decode_default_address_size(ctx);
     if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return;
-    isa_finalize_ea(ctx, &inst, offset);
 
-    if (ctx->cpl != 0) { raise_gp_ctx(ctx, 0); return; }
     const uint8_t mod = (inst.modrm >> 6) & 3u;
     const uint8_t reg = (inst.modrm >> 3) & 7u;
 
-    if (op2 == 0x01 && inst.modrm == 0xF8) { // SWAPGS
+    if (op2 == 0x01 && inst.modrm == 0xF8) { // SWAPGS: 64-bit mode check (#UD) precedes CPL check (#GP)
+        ctx->last_inst_size = (int)offset;
+        if (!cpu_is_64bit_code(ctx)) { raise_ud_ctx(ctx); return; }
+        if (ctx->cpl != 0) { raise_gp_ctx(ctx, 0); return; }
         uint64_t tmp = ctx->gs.descriptor.base;
         ctx->gs.descriptor.base = ctx->msr_kernel_gs_base;
         ctx->msr_kernel_gs_base = tmp;
         return;
     }
-    if (op2 == 0x01 && mod != 3 && reg == 7) { // INVLPG m
-        mm_flush_tlb_page(ctx->mem_mgr, inst.mem_address);
+    if (op2 == 0x01 && mod != 3 && reg == 7) { // INVLPG m: non-canonical is a NOP (no #GP)
+        ctx->last_inst_size = (int)offset;
+        if (ctx->cpl != 0) { raise_gp_ctx(ctx, 0); return; }
+        uint64_t addr = get_effective_offset(ctx, inst.modrm, &inst.sib, &inst.displacement, inst.address_size, (int)offset);
+        const int def_seg = cpu_default_segment_for_memory_operand(ctx, inst.modrm, inst.has_sib, inst.sib, inst.address_size);
+        const int seg_idx = cpu_effective_segment_override_or_default(ctx, def_seg);
+        addr += cpu_segment_base_for_addressing(ctx, seg_idx);
+        if (!ctx->cs.descriptor.long_mode) {
+            addr &= 0xFFFFFFFFULL;
+        }
+        else if (!cpu_is_canonical_address(addr)) {
+            return;
+        }
+        mm_flush_tlb_page(ctx->mem_mgr, addr);
         return;
     }
+
+    if (!((op2 == 0x01 && mod != 3 && (reg == 2 || reg == 3)) ||
+          (op2 == 0x00 && (reg == 2 || reg == 3)))) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    ctx->last_inst_size = (int)offset;
+    if (ctx->cpl != 0) { raise_gp_ctx(ctx, 0); return; }
+    isa_finalize_ea(ctx, &inst, offset);
+    if (cpu_has_exception(ctx)) return;
+
     if (op2 == 0x01 && mod != 3 && (reg == 2 || reg == 3)) { // LGDT / LIDT
         const uint16_t lim = read_memory_word(ctx, inst.mem_address);
         const uint64_t base = cpu_is_64bit_code(ctx)
             ? read_memory_qword(ctx, inst.mem_address + 2)
             : (uint64_t)read_memory_dword(ctx, inst.mem_address + 2);
         if (cpu_has_exception(ctx)) return;
+        if (cpu_is_64bit_code(ctx) && !cpu_is_canonical_address(base)) {
+            raise_gp_ctx(ctx, 0);
+            return;
+        }
         if (reg == 2) { ctx->gdtr_limit = lim; ctx->gdtr_base = base; }
         else          { ctx->idtr_limit = lim; ctx->idtr_base = base; }
         return;
@@ -307,21 +361,59 @@ inline void execute_system_0f00_0f01(CPU_CONTEXT* ctx, uint8_t* code, size_t cod
         const uint16_t sel = (uint16_t)isa_read_rm(ctx, inst.modrm, inst.mem_address, 16);
         if (cpu_has_exception(ctx)) return;
         if (reg == 2) {
-            ctx->ldtr_limit = sel;
+            if ((sel & 0xFFFCu) == 0u) {
+                ctx->ldtr_selector = 0;
+                ctx->ldtr_base = 0;
+                ctx->ldtr_limit = 0;
+                return;
+            }
+            if ((sel & 4u) != 0u) { raise_gp_ctx(ctx, sel & 0xFFFCu); return; }
+            const uint64_t desc_off = (uint64_t)(sel & 0xFFF8u);
+            if (desc_off + 15ULL > (uint64_t)ctx->gdtr_limit) { raise_gp_ctx(ctx, sel & 0xFFFCu); return; }
+            const uint64_t lo = read_memory_qword(ctx, ctx->gdtr_base + desc_off);
+            const uint64_t hi = read_memory_qword(ctx, ctx->gdtr_base + desc_off + 8);
+            if (cpu_has_exception(ctx)) return;
+            const bool is_sys = ((lo >> 44) & 1ULL) == 0;
+            const uint8_t dtype = (uint8_t)((lo >> 40) & 0xFULL);
+            const bool present = ((lo >> 47) & 1ULL) != 0;
+            if (!is_sys || dtype != 0x2u) { raise_gp_ctx(ctx, sel & 0xFFFCu); return; }
+            if (!present) { raise_np_ctx(ctx, sel & 0xFFFCu); return; }
+            const uint64_t base = ((lo >> 16) & 0xFFFFFFULL) |
+                                  (((lo >> 56) & 0xFFULL) << 24) |
+                                  ((hi & 0xFFFFFFFFULL) << 32);
+            if (cpu_is_64bit_code(ctx) && !cpu_is_canonical_address(base)) {
+                raise_gp_ctx(ctx, sel & 0xFFFCu);
+                return;
+            }
+            ctx->ldtr_selector = sel;
+            ctx->ldtr_base = base;
+            ctx->ldtr_limit = (uint16_t)(lo & 0xFFFFULL);
         }
         else {
-            ctx->tr_selector = sel;
+            if ((sel & 0xFFFCu) == 0u) { raise_gp_ctx(ctx, 0); return; }
+            if ((sel & 4u) != 0u) { raise_gp_ctx(ctx, sel & 0xFFFCu); return; }
             const uint64_t desc_off = (uint64_t)(sel & 0xFFF8u);
-            if (desc_off + 15ULL <= (uint64_t)ctx->gdtr_limit) {
-                const uint64_t lo = read_memory_qword(ctx, ctx->gdtr_base + desc_off);
-                const uint64_t hi = read_memory_qword(ctx, ctx->gdtr_base + desc_off + 8);
-                if (!cpu_has_exception(ctx)) {
-                    ctx->tr_base = ((lo >> 16) & 0xFFFFFFULL) |
-                                   (((lo >> 56) & 0xFFULL) << 24) |
-                                   ((hi & 0xFFFFFFFFULL) << 32);
-                    ctx->tr_limit = (uint32_t)((lo & 0xFFFFULL) | (((lo >> 48) & 0xFULL) << 16));
-                }
+            if (desc_off + 15ULL > (uint64_t)ctx->gdtr_limit) { raise_gp_ctx(ctx, sel & 0xFFFCu); return; }
+            const uint64_t lo = read_memory_qword(ctx, ctx->gdtr_base + desc_off);
+            const uint64_t hi = read_memory_qword(ctx, ctx->gdtr_base + desc_off + 8);
+            if (cpu_has_exception(ctx)) return;
+            const bool is_sys = ((lo >> 44) & 1ULL) == 0;
+            const uint8_t dtype = (uint8_t)((lo >> 40) & 0xFULL);
+            const bool present = ((lo >> 47) & 1ULL) != 0;
+            if (!is_sys || (dtype != 0x9u && dtype != 0xBu)) { raise_gp_ctx(ctx, sel & 0xFFFCu); return; }
+            if (!present) { raise_np_ctx(ctx, sel & 0xFFFCu); return; }
+            const uint64_t base = ((lo >> 16) & 0xFFFFFFULL) |
+                                  (((lo >> 56) & 0xFFULL) << 24) |
+                                  ((hi & 0xFFFFFFFFULL) << 32);
+            if (cpu_is_64bit_code(ctx) && !cpu_is_canonical_address(base)) {
+                raise_gp_ctx(ctx, sel & 0xFFFCu);
+                return;
             }
+            ctx->tr_selector = sel;
+            ctx->tr_base = base;
+            uint32_t raw_lim = (uint32_t)((lo & 0xFFFFULL) | (((lo >> 48) & 0xFULL) << 16));
+            if ((lo & (1ULL << 55)) != 0) raw_lim = (raw_lim << 12) | 0xFFFu;
+            ctx->tr_limit = raw_lim;
         }
         return;
     }
@@ -338,11 +430,13 @@ inline void execute_system_syscall_sysret(CPU_CONTEXT* ctx, uint8_t* code, size_
         raise_ud_ctx(ctx);
         return;
     }
+    if ((ctx->msr_efer & 1ULL) == 0ULL) { raise_ud_ctx(ctx); return; }
     const bool is_sysret = (code[offset + 1] == 0x07);
     const uint64_t next_rip = ctx->rip + (uint64_t)(offset + 2);
     ctx->last_inst_size = (int)(offset + 2);
 
     if (!is_sysret) { // SYSCALL (Ring 3 -> Ring 0)
+        const bool from_long = ctx->cs.descriptor.long_mode;
         ctx->regs[REG_RCX] = next_rip;
         ctx->regs[REG_R11] = ctx->rflags;
         ctx->rflags = (ctx->rflags & ~ctx->msr_fmask) | 2ULL;
@@ -351,19 +445,28 @@ inline void execute_system_syscall_sysret(CPU_CONTEXT* ctx, uint8_t* code, size_
         ctx->cs.descriptor.long_mode = true;
         ctx->cs.descriptor.db = false;
         ctx->cpl = 0;
-        ctx->rip = ctx->msr_lstar;
+        ctx->rip = from_long ? ctx->msr_lstar : ctx->msr_cstar;
         ctx->cached_mode_key_valid = 0;
     }
     else { // SYSRET (Ring 0 -> Ring 3)
+        if (!cpu_is_64bit_code(ctx)) { raise_ud_ctx(ctx); return; }
         if (ctx->cpl != 0) { raise_gp_ctx(ctx, 0); return; }
+        const uint64_t target_rip = ctx->rex_w ? ctx->regs[REG_RCX] : (uint64_t)(uint32_t)ctx->regs[REG_RCX];
+        if (ctx->rex_w && !cpu_is_canonical_address(target_rip)) {
+            raise_gp_ctx(ctx, 0);
+            return;
+        }
         const uint16_t base_sel = (uint16_t)((ctx->msr_star >> 48) & 0xFFFFu);
         ctx->cs.selector = (uint16_t)((ctx->rex_w ? (base_sel + 16u) : base_sel) | 3u);
         ctx->ss.selector = (uint16_t)((base_sel + 8u) | 3u);
         ctx->cs.descriptor.long_mode = ctx->rex_w;
         ctx->cs.descriptor.db = !ctx->rex_w;
+        if (!ctx->rex_w) {
+            ctx->ss.descriptor.db = true;
+        }
         ctx->cpl = 3;
         ctx->rflags = (ctx->regs[REG_R11] & 0x00000000003C7FD7ULL) | 2ULL;
-        ctx->rip = ctx->regs[REG_RCX];
+        ctx->rip = target_rip;
         ctx->cached_mode_key_valid = 0;
     }
 }
@@ -376,21 +479,113 @@ inline void execute_system_iret(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     if (has_lock || offset >= code_size || code[offset] != 0xCF) { raise_ud_ctx(ctx); return; }
     ctx->last_inst_size = (int)(offset + 1);
 
-    uint64_t sp = ctx->regs[REG_RSP];
-    const uint64_t new_rip    = read_memory_qword(ctx, sp + 0);
-    const uint64_t new_cs     = read_memory_qword(ctx, sp + 8);
-    const uint64_t new_rflags = read_memory_qword(ctx, sp + 16);
-    const uint64_t new_rsp    = read_memory_qword(ctx, sp + 24);
-    const uint64_t new_ss     = read_memory_qword(ctx, sp + 32);
+    const bool in_64bit = cpu_is_64bit_code(ctx);
+    const int def_op_bytes = cpu_default_operand_size(ctx) / 8;
+    const int op_bytes = (in_64bit && ctx->rex_w)
+        ? 8
+        : (ctx->operand_size_override ? (def_op_bytes == 2 ? 4 : 2) : def_op_bytes);
+    const int stack_addr_size = get_stack_addr_size(ctx);
+    const uint64_t sp = (stack_addr_size == 64) ? ctx->regs[REG_RSP]
+        : ((stack_addr_size == 32) ? (uint64_t)(uint32_t)ctx->regs[REG_RSP] : (uint64_t)(uint16_t)ctx->regs[REG_RSP]);
+
+    auto read_slot = [&](size_t slot_index) -> uint64_t {
+        const uint64_t slot_off = cpu_stack_pointer_add(stack_addr_size, sp, (size_t)op_bytes * slot_index);
+        const uint64_t addr = cpu_stack_linear_address(ctx, slot_off, stack_addr_size);
+        if (stack_addr_size == 64 && !cpu_validate_stack_range(ctx, addr, (size_t)op_bytes)) return 0;
+        if (op_bytes == 8) return read_memory_qword(ctx, addr);
+        if (op_bytes == 4) return (uint64_t)read_memory_dword(ctx, addr);
+        return (uint64_t)read_memory_word(ctx, addr);
+    };
+
+    const uint64_t new_rip    = read_slot(0u);
+    const uint64_t new_cs     = read_slot(1u);
+    const uint64_t new_rflags = read_slot(2u);
     if (cpu_has_exception(ctx)) return;
 
-    ctx->rip = new_rip;
+    if ((new_cs & 0xFFFCu) == 0u) {
+        raise_gp_ctx(ctx, 0);
+        return;
+    }
+    const uint8_t new_rpl = (uint8_t)(new_cs & 3u);
+    if (new_rpl < ctx->cpl) {
+        raise_gp_ctx(ctx, (uint32_t)(new_cs & 0xFFFCu));
+        return;
+    }
+
+    const bool pops_rsp_ss = in_64bit || (new_rpl > ctx->cpl);
+    uint64_t new_rsp = cpu_stack_pointer_add(stack_addr_size, sp, (size_t)op_bytes * 3u);
+    uint64_t new_ss = ctx->ss.selector;
+    if (pops_rsp_ss) {
+        new_rsp = read_slot(3u);
+        new_ss  = read_slot(4u);
+        if (cpu_has_exception(ctx)) return;
+        if (new_rpl == 3u && (new_ss & 0xFFFCu) == 0u) {
+            raise_gp_ctx(ctx, 0);
+            return;
+        }
+        if ((new_ss & 3u) != new_rpl) {
+            raise_gp_ctx(ctx, (uint32_t)(new_ss & 0xFFFCu));
+            return;
+        }
+    }
+
+    bool target_long_mode = in_64bit;
+    bool target_db = !in_64bit;
+    const uint8_t saved_cpl = ctx->cpl;
+    if (ctx->gdtr_limit != 0 && (new_cs & 4u) == 0u) {
+        const uint64_t desc_off = (uint64_t)(new_cs & 0xFFF8u);
+        if (desc_off + 7ULL <= (uint64_t)ctx->gdtr_limit) {
+            ctx->cpl = 0;
+            const uint64_t cs_desc_raw = read_memory_qword(ctx, ctx->gdtr_base + desc_off);
+            ctx->cpl = saved_cpl;
+            if (cpu_has_exception(ctx)) return;
+            target_long_mode = ((cs_desc_raw >> 53) & 1ULL) != 0;
+            target_db = ((cs_desc_raw >> 54) & 1ULL) != 0;
+            if (target_long_mode && target_db) {
+                raise_gp_ctx(ctx, (uint32_t)(new_cs & 0xFFFCu));
+                return;
+            }
+        }
+    }
+    if (target_long_mode && !cpu_is_canonical_address(new_rip)) {
+        raise_gp_ctx(ctx, 0);
+        return;
+    }
+
+    bool target_ss_db = ctx->ss.descriptor.db;
+    if (pops_rsp_ss) {
+        target_ss_db = !target_long_mode;
+        if ((new_ss & 0xFFFCu) != 0u && ctx->gdtr_limit != 0 && (new_ss & 4u) == 0u) {
+            const uint64_t ss_off = (uint64_t)(new_ss & 0xFFF8u);
+            if (ss_off + 7ULL <= (uint64_t)ctx->gdtr_limit) {
+                ctx->cpl = 0;
+                const uint64_t ss_desc_raw = read_memory_qword(ctx, ctx->gdtr_base + ss_off);
+                ctx->cpl = saved_cpl;
+                if (cpu_has_exception(ctx)) return;
+                target_ss_db = ((ss_desc_raw >> 54) & 1ULL) != 0;
+            }
+        }
+    }
+
+    uint64_t flags_mask = 0x0000000000244DD5ULL; // user-modifiable flags
+    const uint8_t iopl = (uint8_t)((ctx->rflags >> 12) & 3u);
+    if (ctx->cpl == 0) flags_mask |= 0x00000000001B3200ULL; // IOPL | IF | NT | RF | VM | VIF | VIP
+    else if (ctx->cpl <= iopl) flags_mask |= RFLAGS_IF;
+    if (op_bytes == 2) flags_mask &= 0xFFFFULL;
+
+    ctx->rip = target_long_mode ? new_rip : (new_rip & 0xFFFFFFFFULL);
     ctx->cs.selector = (uint16_t)new_cs;
-    ctx->ss.selector = (uint16_t)new_ss;
-    ctx->regs[REG_RSP] = new_rsp;
-    ctx->rflags = (new_rflags & 0x00000000003F7FD7ULL) | 2ULL;
-    ctx->cpl = (uint8_t)(new_cs & 3u);
-    ctx->cs.descriptor.long_mode = true;
-    ctx->cs.descriptor.db = false;
+    if (pops_rsp_ss) {
+        ctx->ss.selector = (uint16_t)new_ss;
+        ctx->ss.descriptor.db = target_ss_db;
+        ctx->regs[REG_RSP] = (op_bytes == 8) ? new_rsp : ((op_bytes == 4) ? (uint64_t)(uint32_t)new_rsp : ((ctx->regs[REG_RSP] & ~0xFFFFULL) | (new_rsp & 0xFFFFULL)));
+    }
+    else {
+        cpu_set_stack_pointer_value(ctx, stack_addr_size, new_rsp);
+    }
+    ctx->rflags = (ctx->rflags & ~flags_mask) | (new_rflags & flags_mask) | 2ULL;
+    ctx->cpl = new_rpl;
+    ctx->cs.descriptor.long_mode = target_long_mode;
+    ctx->cs.descriptor.db = target_db;
     ctx->cached_mode_key_valid = 0;
 }

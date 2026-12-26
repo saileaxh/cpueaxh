@@ -48,6 +48,9 @@ static AVXVexPrefix decode_avx_vex_prefix(CPU_CONTEXT* ctx, uint8_t* code, size_
         prefix.opcode = code[pfx_off + 2];
         prefix.opcode_offset = pfx_off + 2;
         prefix.modrm_offset = pfx_off + 3;
+        if (!cpu_is_64bit_code(ctx) && ((prefix.byte2 >> 3) & 0x08u) == 0u) {
+            raise_ud_ctx(ctx);
+        }
         return prefix;
     }
 
@@ -62,6 +65,9 @@ static AVXVexPrefix decode_avx_vex_prefix(CPU_CONTEXT* ctx, uint8_t* code, size_
         prefix.opcode = code[pfx_off + 3];
         prefix.opcode_offset = pfx_off + 3;
         prefix.modrm_offset = pfx_off + 4;
+        if (!cpu_is_64bit_code(ctx) && ((prefix.byte3 >> 3) & 0x08u) == 0u) {
+            raise_ud_ctx(ctx);
+        }
         return prefix;
     }
 
@@ -94,11 +100,12 @@ static uint8_t avx_vex_map_select(const AVXVexPrefix* prefix) {
 
 static void apply_avx_vex_state(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix) {
     reset_avx_vex_state(ctx);
+    const bool is64 = cpu_is_64bit_code(ctx);
     ctx->rex_present = true;
     ctx->rex_w = prefix->three_byte && ((prefix->byte3 & 0x80) != 0);
-    ctx->rex_r = (prefix->byte2 & 0x80) == 0;
-    ctx->rex_x = prefix->three_byte && ((prefix->byte2 & 0x40) == 0);
-    ctx->rex_b = prefix->three_byte && ((prefix->byte2 & 0x20) == 0);
+    ctx->rex_r = is64 && ((prefix->byte2 & 0x80) == 0);
+    ctx->rex_x = is64 && prefix->three_byte && ((prefix->byte2 & 0x40) == 0);
+    ctx->rex_b = is64 && prefix->three_byte && ((prefix->byte2 & 0x20) == 0);
     ctx->address_size_override = prefix->addr_size_override;
 }
 
@@ -119,7 +126,11 @@ static int avx_vex_is4_source_index(CPU_CONTEXT* ctx, uint8_t imm8) {
 }
 
 static void clear_all_avx_registers(CPU_CONTEXT* ctx) {
-    CPUEAXH_MEMSET(ctx->xmm, 0, sizeof(ctx->xmm));
+    if (cpu_has_exception(ctx)) return;
+    const int reg_count = cpu_is_64bit_code(ctx) ? 16 : 8;
+    for (int i = 0; i < reg_count; ++i) {
+        ctx->xmm[i] = {};
+    }
     clear_all_ymm_upper128(ctx);
 }
 
@@ -131,6 +142,7 @@ static AVXRegister256 get_ymm256(CPU_CONTEXT* ctx, int reg) {
 }
 
 static void set_ymm256(CPU_CONTEXT* ctx, int reg, AVXRegister256 value) {
+    if (cpu_has_exception(ctx)) return;
     set_xmm128(ctx, reg, value.low);
     set_ymm_upper128(ctx, reg, value.high);
     clear_zmm_upper256(ctx, reg);
@@ -415,6 +427,10 @@ static XMMRegister read_avx_int_rm128(CPU_CONTEXT* ctx, const DecodedInstruction
 
 static XMMRegister read_avx_movdqa_rm128(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     validate_avx_movaps_alignment(ctx, inst, false);
+    if (cpu_has_exception(ctx)) {
+        XMMRegister zero = {};
+        return zero;
+    }
     return read_avx_int_rm128(ctx, inst);
 }
 
@@ -433,6 +449,9 @@ static void write_avx_int_rm128(CPU_CONTEXT* ctx, const DecodedInstruction* inst
 
 static void write_avx_movdqa_rm128(CPU_CONTEXT* ctx, const DecodedInstruction* inst, XMMRegister value, bool clear_upper) {
     validate_avx_movaps_alignment(ctx, inst, false);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     write_avx_int_rm128(ctx, inst, value, clear_upper);
 }
 
@@ -442,7 +461,7 @@ static DecodedInstruction decode_avx_vex_modrm(CPU_CONTEXT* ctx, uint8_t* code, 
     uint8_t mandatory_prefix = avx_vex_mandatory_prefix(prefix);
     uint8_t map_select = avx_vex_map_select(prefix);
     inst.opcode = opcode;
-    inst.address_size = ctx->cs.descriptor.long_mode ? 64 : 32;
+    inst.address_size = cpu_decode_default_address_size(ctx);
 
     size_t offset = prefix->modrm_offset;
     switch (opcode) {
@@ -639,8 +658,10 @@ static DecodedInstruction decode_avx_vex_modrm(CPU_CONTEXT* ctx, uint8_t* code, 
         break;
     case 0x70:
         decode_modrm_sse_shuffle(ctx, &inst, code, code_size, &offset, false);
+        if (cpu_has_exception(ctx)) return inst;
         if (offset >= code_size) {
             raise_gp_ctx(ctx, 0);
+            return inst;
         }
         inst.immediate = code[offset++];
         inst.imm_size = 1;
@@ -687,16 +708,20 @@ static DecodedInstruction decode_avx_vex_modrm(CPU_CONTEXT* ctx, uint8_t* code, 
     case 0xF2:
     case 0xF3:
         decode_modrm_sse2_shift(ctx, &inst, code, code_size, &offset, false);
+        if (cpu_has_exception(ctx)) return inst;
         if (opcode == 0x71 || opcode == 0x72) {
             uint8_t group = (inst.modrm >> 3) & 0x07;
             if (((inst.modrm >> 6) & 0x03) != 0x03) {
                 raise_ud_ctx(ctx);
+                return inst;
             }
             if (group != 2 && group != 4 && group != 6) {
                 raise_ud_ctx(ctx);
+                return inst;
             }
             if (offset >= code_size) {
                 raise_gp_ctx(ctx, 0);
+                return inst;
             }
             inst.immediate = code[offset++];
             inst.imm_size = 1;
@@ -705,12 +730,15 @@ static DecodedInstruction decode_avx_vex_modrm(CPU_CONTEXT* ctx, uint8_t* code, 
             uint8_t group = (inst.modrm >> 3) & 0x07;
             if (((inst.modrm >> 6) & 0x03) != 0x03) {
                 raise_ud_ctx(ctx);
+                return inst;
             }
             if (group != 2 && group != 3 && group != 6 && group != 7) {
                 raise_ud_ctx(ctx);
+                return inst;
             }
             if (offset >= code_size) {
                 raise_gp_ctx(ctx, 0);
+                return inst;
             }
             inst.immediate = code[offset++];
             inst.imm_size = 1;
@@ -820,8 +848,10 @@ static DecodedInstruction decode_avx_vex_modrm(CPU_CONTEXT* ctx, uint8_t* code, 
         break;
     case 0xC6:
         decode_modrm_sse_shuffle(ctx, &inst, code, code_size, &offset, false);
+        if (cpu_has_exception(ctx)) return inst;
         if (offset >= code_size) {
             raise_gp_ctx(ctx, 0);
+            return inst;
         }
         inst.immediate = code[offset++];
         inst.imm_size = 1;
@@ -830,13 +860,17 @@ static DecodedInstruction decode_avx_vex_modrm(CPU_CONTEXT* ctx, uint8_t* code, 
     case 0xC5:
         if (map_select != 0x01 || mandatory_prefix != 1) {
             raise_ud_ctx(ctx);
+            return inst;
         }
         decode_modrm_sse2_mov_int(ctx, &inst, code, code_size, &offset, false);
+        if (cpu_has_exception(ctx)) return inst;
         if (opcode == 0xC5 && ((inst.modrm >> 6) & 0x03) != 0x03) {
             raise_ud_ctx(ctx);
+            return inst;
         }
         if (offset >= code_size) {
             raise_gp_ctx(ctx, 0);
+            return inst;
         }
         inst.immediate = code[offset++];
         inst.imm_size = 1;
@@ -848,8 +882,10 @@ static DecodedInstruction decode_avx_vex_modrm(CPU_CONTEXT* ctx, uint8_t* code, 
         else {
             decode_modrm_sse_cmp(ctx, &inst, code, code_size, &offset, false);
         }
+        if (cpu_has_exception(ctx)) return inst;
         if (offset >= code_size) {
             raise_gp_ctx(ctx, 0);
+            return inst;
         }
         inst.immediate = code[offset++];
         inst.imm_size = 1;
@@ -879,10 +915,11 @@ static DecodedInstruction decode_avx_vex_0f3a_modrm_imm(CPU_CONTEXT* ctx, uint8_
     uint8_t opcode = prefix->opcode;
     uint8_t mandatory_prefix = avx_vex_mandatory_prefix(prefix);
     inst.opcode = opcode;
-    inst.address_size = ctx->cs.descriptor.long_mode ? 64 : 32;
+    inst.address_size = cpu_decode_default_address_size(ctx);
 
     if (mandatory_prefix != 1) {
         raise_ud_ctx(ctx);
+        return inst;
     }
 
     size_t offset = prefix->modrm_offset;
@@ -934,10 +971,16 @@ static DecodedInstruction decode_avx_vex_0f3a_modrm_imm(CPU_CONTEXT* ctx, uint8_
         break;
     default:
         raise_ud_ctx(ctx);
+        return inst;
+    }
+
+    if (cpu_has_exception(ctx)) {
+        return inst;
     }
 
     if (offset >= code_size) {
         raise_gp_ctx(ctx, 0);
+        return inst;
     }
 
     inst.immediate = code[offset++];
@@ -971,6 +1014,9 @@ static AVXRegister256 read_avx_movaps_rm256(CPU_CONTEXT* ctx, const DecodedInstr
         return get_ymm256(ctx, avx_vex_rm_index(ctx, inst->modrm));
     }
     validate_avx_movaps_alignment(ctx, inst, true);
+    if (cpu_has_exception(ctx)) {
+        return {};
+    }
     return read_ymm_memory(ctx, inst->mem_address);
 }
 
@@ -981,6 +1027,9 @@ static void write_avx_movaps_rm256(CPU_CONTEXT* ctx, const DecodedInstruction* i
         return;
     }
     validate_avx_movaps_alignment(ctx, inst, true);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     write_ymm_memory(ctx, inst->mem_address, value);
 }
 
@@ -1114,18 +1163,17 @@ static AVXRegister256 apply_avx_cvtps2pd256(XMMRegister source) {
     return result;
 }
 
-static XMMRegister apply_avx_cvtpd2ps128(XMMRegister source) {
+static XMMRegister apply_avx_cvtpd2ps128(XMMRegister source, uint32_t mxcsr) {
     XMMRegister result = {};
-    sse2_convert_set_ps_lane_bits(&result, 0, sse2_convert_float_to_bits((float)sse2_convert_bits_to_double(source.low)));
-    sse2_convert_set_ps_lane_bits(&result, 1, sse2_convert_float_to_bits((float)sse2_convert_bits_to_double(source.high)));
+    sse2_convert_set_ps_lane_bits(&result, 0, sse2_convert_double_bits_to_float_bits_mxcsr(source.low, mxcsr));
+    sse2_convert_set_ps_lane_bits(&result, 1, sse2_convert_double_bits_to_float_bits_mxcsr(source.high, mxcsr));
     return result;
 }
 
-static XMMRegister apply_avx_cvtpd2ps256(AVXRegister256 source) {
+static XMMRegister apply_avx_cvtpd2ps256(AVXRegister256 source, uint32_t mxcsr) {
     XMMRegister result = {};
     for (int lane = 0; lane < 4; ++lane) {
-        double value = sse2_convert_bits_to_double(get_ymm_pd_lane_bits(source, lane));
-        sse2_convert_set_ps_lane_bits(&result, lane, sse2_convert_float_to_bits((float)value));
+        sse2_convert_set_ps_lane_bits(&result, lane, sse2_convert_double_bits_to_float_bits_mxcsr(get_ymm_pd_lane_bits(source, lane), mxcsr));
     }
     return result;
 }
@@ -1872,17 +1920,17 @@ static AVXRegister256 apply_avx_permilps_var256(AVXRegister256 source, AVXRegist
 
 static XMMRegister apply_avx_permilpd_var128(XMMRegister source, XMMRegister control) {
     XMMRegister result = {};
-    result.low = (control.low & 0x01ULL) != 0 ? source.high : source.low;
-    result.high = (control.high & 0x01ULL) != 0 ? source.high : source.low;
+    result.low = (control.low & 0x02ULL) != 0 ? source.high : source.low;
+    result.high = (control.high & 0x02ULL) != 0 ? source.high : source.low;
     return result;
 }
 
 static AVXRegister256 apply_avx_permilpd_var256(AVXRegister256 source, AVXRegister256 control) {
     AVXRegister256 result = {};
-    result.low.low = (control.low.low & 0x01ULL) != 0 ? source.low.high : source.low.low;
-    result.low.high = (control.low.high & 0x01ULL) != 0 ? source.low.high : source.low.low;
-    result.high.low = (control.high.low & 0x01ULL) != 0 ? source.high.high : source.high.low;
-    result.high.high = (control.high.high & 0x01ULL) != 0 ? source.high.high : source.high.low;
+    result.low.low = (control.low.low & 0x02ULL) != 0 ? source.low.high : source.low.low;
+    result.low.high = (control.low.high & 0x02ULL) != 0 ? source.low.high : source.low.low;
+    result.high.low = (control.high.low & 0x02ULL) != 0 ? source.high.high : source.high.low;
+    result.high.high = (control.high.high & 0x02ULL) != 0 ? source.high.high : source.high.low;
     return result;
 }
 
@@ -2187,6 +2235,7 @@ static void avx_write_masked_dwords(CPU_CONTEXT* ctx, uint64_t address, const ui
     }
 
     cpu_commit_masked_write_elements(bytes, element_mask, (size_t)lanes, 4, byte_ptrs);
+    mm_notify_guest_write(ctx->mem_mgr, address, (size_t)lanes * 4);
 }
 
 static void avx_write_masked_qwords(CPU_CONTEXT* ctx, uint64_t address, const uint64_t* values, const bool* element_mask, int lanes) {
@@ -2210,6 +2259,7 @@ static void avx_write_masked_qwords(CPU_CONTEXT* ctx, uint64_t address, const ui
     }
 
     cpu_commit_masked_write_elements(bytes, element_mask, (size_t)lanes, 8, byte_ptrs);
+    mm_notify_guest_write(ctx->mem_mgr, address, (size_t)lanes * 8);
 }
 
 static void execute_avx_maskmov_store_ps128(CPU_CONTEXT* ctx, uint64_t address, XMMRegister mask, XMMRegister source) {
@@ -2250,41 +2300,6 @@ static void execute_avx_maskmov_store_pd256(CPU_CONTEXT* ctx, uint64_t address, 
         (mask.high.high & 0x8000000000000000ULL) != 0
     };
     avx_write_masked_qwords(ctx, address, values, element_mask, 4);
-}
-
-static XMMRegister apply_avx2_pmaskmov_load128(XMMRegister mask, XMMRegister source, bool is_qword) {
-    XMMRegister result = {};
-    if (is_qword) {
-        result.low = (mask.low & 0x8000000000000000ULL) != 0 ? source.low : 0;
-        result.high = (mask.high & 0x8000000000000000ULL) != 0 ? source.high : 0;
-        return result;
-    }
-
-    for (int lane = 0; lane < 4; lane++) {
-        if ((get_xmm_lane_bits(mask, lane) & 0x80000000U) != 0) {
-            set_xmm_lane_bits(&result, lane, get_xmm_lane_bits(source, lane));
-        }
-    }
-    return result;
-}
-
-static AVXRegister256 apply_avx2_pmaskmov_load256(AVXRegister256 mask, AVXRegister256 source, bool is_qword) {
-    AVXRegister256 result = {};
-    if (is_qword) {
-        for (int lane = 0; lane < 4; lane++) {
-            if ((get_ymm_pd_lane_bits(mask, lane) & 0x8000000000000000ULL) != 0) {
-                set_ymm_pd_lane_bits(&result, lane, get_ymm_pd_lane_bits(source, lane));
-            }
-        }
-        return result;
-    }
-
-    for (int lane = 0; lane < 8; lane++) {
-        if ((get_ymm_lane_bits(mask, lane) & 0x80000000U) != 0) {
-            set_ymm_lane_bits(&result, lane, get_ymm_lane_bits(source, lane));
-        }
-    }
-    return result;
 }
 
 static void execute_avx2_pmaskmov_store128(CPU_CONTEXT* ctx, uint64_t address, XMMRegister mask, XMMRegister source, bool is_qword) {
@@ -2337,20 +2352,20 @@ static void set_avx_test_flags(CPU_CONTEXT* ctx, bool zf, bool cf) {
     set_flag(ctx, RFLAGS_PF, false);
 }
 
-static bool compute_avx_test_zf128(XMMRegister lhs, XMMRegister rhs) {
-    return ((lhs.low & rhs.low) == 0) && ((lhs.high & rhs.high) == 0);
+static bool compute_avx_test_zf128(XMMRegister lhs, XMMRegister rhs, uint64_t lane_mask = ~0ULL) {
+    return (((lhs.low & rhs.low) & lane_mask) == 0) && (((lhs.high & rhs.high) & lane_mask) == 0);
 }
 
-static bool compute_avx_test_cf128(XMMRegister lhs, XMMRegister rhs) {
-    return ((((~lhs.low) & rhs.low) == 0) && (((~lhs.high) & rhs.high) == 0));
+static bool compute_avx_test_cf128(XMMRegister lhs, XMMRegister rhs, uint64_t lane_mask = ~0ULL) {
+    return (((((~lhs.low) & rhs.low) & lane_mask) == 0) && ((((~lhs.high) & rhs.high) & lane_mask) == 0));
 }
 
-static bool compute_avx_test_zf256(AVXRegister256 lhs, AVXRegister256 rhs) {
-    return compute_avx_test_zf128(lhs.low, rhs.low) && compute_avx_test_zf128(lhs.high, rhs.high);
+static bool compute_avx_test_zf256(AVXRegister256 lhs, AVXRegister256 rhs, uint64_t lane_mask = ~0ULL) {
+    return compute_avx_test_zf128(lhs.low, rhs.low, lane_mask) && compute_avx_test_zf128(lhs.high, rhs.high, lane_mask);
 }
 
-static bool compute_avx_test_cf256(AVXRegister256 lhs, AVXRegister256 rhs) {
-    return compute_avx_test_cf128(lhs.low, rhs.low) && compute_avx_test_cf128(lhs.high, rhs.high);
+static bool compute_avx_test_cf256(AVXRegister256 lhs, AVXRegister256 rhs, uint64_t lane_mask = ~0ULL) {
+    return compute_avx_test_cf128(lhs.low, rhs.low, lane_mask) && compute_avx_test_cf128(lhs.high, rhs.high, lane_mask);
 }
 
 static XMMRegister apply_avx_int_cmp128(CPU_CONTEXT* ctx, uint8_t opcode, XMMRegister lhs, XMMRegister rhs) {
@@ -2766,10 +2781,11 @@ static XMMRegister read_avx2_pmov_source(CPU_CONTEXT* ctx, const DecodedInstruct
 static int avx_vsib_index_register(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     if (!inst->has_sib) {
         raise_ud_ctx(ctx);
+        return 0;
     }
 
     int index = (inst->sib >> 3) & 0x07;
-    if (ctx->rex_x && inst->address_size == 64) {
+    if (ctx->rex_x && cpu_is_64bit_code(ctx)) {
         index |= 0x08;
     }
     return index;
@@ -2778,11 +2794,13 @@ static int avx_vsib_index_register(CPU_CONTEXT* ctx, const DecodedInstruction* i
 static uint64_t avx_vsib_base_address(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     if (!inst->has_sib) {
         raise_ud_ctx(ctx);
+        return 0;
     }
 
     uint8_t mod = (inst->modrm >> 6) & 0x03;
     if (mod == 0x03) {
         raise_ud_ctx(ctx);
+        return 0;
     }
 
     uint8_t raw_base = inst->sib & 0x07;
@@ -2799,7 +2817,7 @@ static uint64_t avx_vsib_base_address(CPU_CONTEXT* ctx, const DecodedInstruction
     }
     else {
         int base = raw_base;
-        if (ctx->rex_b && inst->address_size == 64) {
+        if (ctx->rex_b && cpu_is_64bit_code(ctx)) {
             base |= 0x08;
         }
         address = ctx->regs[base];
@@ -2821,12 +2839,19 @@ static uint64_t avx_vsib_base_address(CPU_CONTEXT* ctx, const DecodedInstruction
     return address;
 }
 
-static uint64_t avx_vsib_element_address(uint64_t base_address, uint8_t sib, int64_t index, int address_size) {
-    int64_t scale = 1LL << ((sib >> 6) & 0x03);
+static uint64_t avx_vsib_element_address(CPU_CONTEXT* ctx, uint64_t base_address, const DecodedInstruction* inst, int64_t index) {
+    int64_t scale = 1LL << ((inst->sib >> 6) & 0x03);
     uint64_t address = base_address + (uint64_t)(index * scale);
-    if (address_size == 32) {
+    if (inst->address_size == 32) {
         address &= 0xFFFFFFFFULL;
     }
+    const int default_segment = cpu_default_segment_for_memory_operand(ctx, inst->modrm, true, inst->sib, inst->address_size);
+    const int segment_index = cpu_effective_segment_override_or_default(ctx, default_segment);
+    address += cpu_segment_base_for_addressing(ctx, segment_index);
+    if (!ctx->cs.descriptor.long_mode) {
+        address &= 0xFFFFFFFFULL;
+    }
+    cpu_validate_linear_address(ctx, address, segment_index);
     return address;
 }
 
@@ -2834,6 +2859,7 @@ static void validate_avx_gather_operands(CPU_CONTEXT* ctx, const AVXVexPrefix* p
     uint8_t mod = (inst->modrm >> 6) & 0x03;
     if (mod == 0x03 || !inst->has_sib) {
         raise_ud_ctx(ctx);
+        return;
     }
 
     int dest = avx_vex_dest_index(ctx, inst->modrm);
@@ -2846,11 +2872,17 @@ static void validate_avx_gather_operands(CPU_CONTEXT* ctx, const AVXVexPrefix* p
 
 static void execute_avx_gather_dps(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix, const DecodedInstruction* inst, bool is_256) {
     validate_avx_gather_operands(ctx, prefix, inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     int dest = avx_vex_dest_index(ctx, inst->modrm);
     int mask_reg = avx_vex_source1_index(prefix);
     int index_reg = avx_vsib_index_register(ctx, inst);
     uint64_t base_address = avx_vsib_base_address(ctx, inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     if (is_256) {
         AVXRegister256 result = get_ymm256(ctx, dest);
@@ -2858,8 +2890,15 @@ static void execute_avx_gather_dps(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
         AVXRegister256 indices = get_ymm256(ctx, index_reg);
         for (int lane = 0; lane < 8; lane++) {
             if ((get_ymm_lane_bits(mask, lane) & 0x80000000U) != 0) {
-                uint64_t address = avx_vsib_element_address(base_address, inst->sib, (int64_t)(int32_t)get_ymm_lane_bits(indices, lane), inst->address_size);
-                set_ymm_lane_bits(&result, lane, read_memory_dword(ctx, address));
+                uint64_t address = avx_vsib_element_address(ctx, base_address, inst, (int64_t)(int32_t)get_ymm_lane_bits(indices, lane));
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                uint32_t val = read_memory_dword(ctx, address);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                set_ymm_lane_bits(&result, lane, val);
             }
         }
         set_ymm256(ctx, dest, result);
@@ -2872,8 +2911,15 @@ static void execute_avx_gather_dps(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
     XMMRegister indices = get_xmm128(ctx, index_reg);
     for (int lane = 0; lane < 4; lane++) {
         if ((get_xmm_lane_bits(mask, lane) & 0x80000000U) != 0) {
-            uint64_t address = avx_vsib_element_address(base_address, inst->sib, (int64_t)(int32_t)get_xmm_lane_bits(indices, lane), inst->address_size);
-            set_xmm_lane_bits(&result, lane, read_memory_dword(ctx, address));
+            uint64_t address = avx_vsib_element_address(ctx, base_address, inst, (int64_t)(int32_t)get_xmm_lane_bits(indices, lane));
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            uint32_t val = read_memory_dword(ctx, address);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            set_xmm_lane_bits(&result, lane, val);
         }
     }
     set_xmm128(ctx, dest, result);
@@ -2884,11 +2930,17 @@ static void execute_avx_gather_dps(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
 
 static void execute_avx_gather_dpd(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix, const DecodedInstruction* inst, bool is_256) {
     validate_avx_gather_operands(ctx, prefix, inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     int dest = avx_vex_dest_index(ctx, inst->modrm);
     int mask_reg = avx_vex_source1_index(prefix);
     int index_reg = avx_vsib_index_register(ctx, inst);
     uint64_t base_address = avx_vsib_base_address(ctx, inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     if (is_256) {
         AVXRegister256 result = get_ymm256(ctx, dest);
@@ -2896,8 +2948,15 @@ static void execute_avx_gather_dpd(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
         XMMRegister indices = get_xmm128(ctx, index_reg);
         for (int lane = 0; lane < 4; lane++) {
             if ((get_ymm_pd_lane_bits(mask, lane) >> 63) != 0) {
-                uint64_t address = avx_vsib_element_address(base_address, inst->sib, (int64_t)(int32_t)get_xmm_lane_bits(indices, lane), inst->address_size);
-                set_ymm_pd_lane_bits(&result, lane, read_memory_qword(ctx, address));
+                uint64_t address = avx_vsib_element_address(ctx, base_address, inst, (int64_t)(int32_t)get_xmm_lane_bits(indices, lane));
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                uint64_t val = read_memory_qword(ctx, address);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                set_ymm_pd_lane_bits(&result, lane, val);
             }
         }
         set_ymm256(ctx, dest, result);
@@ -2910,8 +2969,15 @@ static void execute_avx_gather_dpd(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
     XMMRegister indices = get_xmm128(ctx, index_reg);
     for (int lane = 0; lane < 2; lane++) {
         if ((get_sse2_arith_pd_lane_bits(mask, lane) >> 63) != 0) {
-            uint64_t address = avx_vsib_element_address(base_address, inst->sib, (int64_t)(int32_t)get_xmm_lane_bits(indices, lane), inst->address_size);
-            set_sse2_arith_pd_lane_bits(&result, lane, read_memory_qword(ctx, address));
+            uint64_t address = avx_vsib_element_address(ctx, base_address, inst, (int64_t)(int32_t)get_xmm_lane_bits(indices, lane));
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            uint64_t val = read_memory_qword(ctx, address);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            set_sse2_arith_pd_lane_bits(&result, lane, val);
         }
     }
     set_xmm128(ctx, dest, result);
@@ -2922,11 +2988,17 @@ static void execute_avx_gather_dpd(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
 
 static void execute_avx_gather_qps(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix, const DecodedInstruction* inst, bool is_256) {
     validate_avx_gather_operands(ctx, prefix, inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     int dest = avx_vex_dest_index(ctx, inst->modrm);
     int mask_reg = avx_vex_source1_index(prefix);
     int index_reg = avx_vsib_index_register(ctx, inst);
     uint64_t base_address = avx_vsib_base_address(ctx, inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     XMMRegister result = get_xmm128(ctx, dest);
     XMMRegister mask = get_xmm128(ctx, mask_reg);
@@ -2941,8 +3013,15 @@ static void execute_avx_gather_qps(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
         AVXRegister256 indices = get_ymm256(ctx, index_reg);
         for (int lane = 0; lane < active_lanes; lane++) {
             if ((get_xmm_lane_bits(mask, lane) & 0x80000000U) != 0) {
-                uint64_t address = avx_vsib_element_address(base_address, inst->sib, (int64_t)get_ymm_pd_lane_bits(indices, lane), inst->address_size);
-                set_xmm_lane_bits(&result, lane, read_memory_dword(ctx, address));
+                uint64_t address = avx_vsib_element_address(ctx, base_address, inst, (int64_t)get_ymm_pd_lane_bits(indices, lane));
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                uint32_t val = read_memory_dword(ctx, address);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                set_xmm_lane_bits(&result, lane, val);
             }
         }
     }
@@ -2950,8 +3029,15 @@ static void execute_avx_gather_qps(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
         XMMRegister indices = get_xmm128(ctx, index_reg);
         for (int lane = 0; lane < active_lanes; lane++) {
             if ((get_xmm_lane_bits(mask, lane) & 0x80000000U) != 0) {
-                uint64_t address = avx_vsib_element_address(base_address, inst->sib, (int64_t)get_sse2_arith_pd_lane_bits(indices, lane), inst->address_size);
-                set_xmm_lane_bits(&result, lane, read_memory_dword(ctx, address));
+                uint64_t address = avx_vsib_element_address(ctx, base_address, inst, (int64_t)get_sse2_arith_pd_lane_bits(indices, lane));
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                uint32_t val = read_memory_dword(ctx, address);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                set_xmm_lane_bits(&result, lane, val);
             }
         }
     }
@@ -2964,11 +3050,17 @@ static void execute_avx_gather_qps(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
 
 static void execute_avx_gather_qpd(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix, const DecodedInstruction* inst, bool is_256) {
     validate_avx_gather_operands(ctx, prefix, inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     int dest = avx_vex_dest_index(ctx, inst->modrm);
     int mask_reg = avx_vex_source1_index(prefix);
     int index_reg = avx_vsib_index_register(ctx, inst);
     uint64_t base_address = avx_vsib_base_address(ctx, inst);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     if (is_256) {
         AVXRegister256 result = get_ymm256(ctx, dest);
@@ -2976,8 +3068,15 @@ static void execute_avx_gather_qpd(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
         AVXRegister256 indices = get_ymm256(ctx, index_reg);
         for (int lane = 0; lane < 4; lane++) {
             if ((get_ymm_pd_lane_bits(mask, lane) >> 63) != 0) {
-                uint64_t address = avx_vsib_element_address(base_address, inst->sib, (int64_t)get_ymm_pd_lane_bits(indices, lane), inst->address_size);
-                set_ymm_pd_lane_bits(&result, lane, read_memory_qword(ctx, address));
+                uint64_t address = avx_vsib_element_address(ctx, base_address, inst, (int64_t)get_ymm_pd_lane_bits(indices, lane));
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                uint64_t val = read_memory_qword(ctx, address);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                set_ymm_pd_lane_bits(&result, lane, val);
             }
         }
         set_ymm256(ctx, dest, result);
@@ -2990,8 +3089,15 @@ static void execute_avx_gather_qpd(CPU_CONTEXT* ctx, const AVXVexPrefix* prefix,
     XMMRegister indices = get_xmm128(ctx, index_reg);
     for (int lane = 0; lane < 2; lane++) {
         if ((get_sse2_arith_pd_lane_bits(mask, lane) >> 63) != 0) {
-            uint64_t address = avx_vsib_element_address(base_address, inst->sib, (int64_t)get_sse2_arith_pd_lane_bits(indices, lane), inst->address_size);
-            set_sse2_arith_pd_lane_bits(&result, lane, read_memory_qword(ctx, address));
+            uint64_t address = avx_vsib_element_address(ctx, base_address, inst, (int64_t)get_sse2_arith_pd_lane_bits(indices, lane));
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            uint64_t val = read_memory_qword(ctx, address);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            set_sse2_arith_pd_lane_bits(&result, lane, val);
         }
     }
     set_xmm128(ctx, dest, result);
@@ -3536,25 +3642,40 @@ static AVXRegister256 apply_avx_shift256(CPU_CONTEXT* ctx, uint8_t opcode, uint8
     return result;
 }
 
+static uint32_t apply_avx2_shiftvar_dword_lane(CPU_CONTEXT* ctx, uint8_t opcode, uint32_t value, uint32_t count) {
+    if (opcode == 0x47) {
+        return count >= 32U ? 0U : (value << count);
+    }
+    if (opcode == 0x45) {
+        return count >= 32U ? 0U : (value >> count);
+    }
+    if (opcode == 0x46) {
+        if (count >= 32U) {
+            return ((int32_t)value < 0) ? 0xFFFFFFFFU : 0U;
+        }
+        return (uint32_t)(((int32_t)value) >> count);
+    }
+    raise_ud_ctx(ctx);
+    return 0;
+}
+
+static uint64_t apply_avx2_shiftvar_qword_lane(CPU_CONTEXT* ctx, uint8_t opcode, uint64_t value, uint64_t count) {
+    if (opcode == 0x47) {
+        return count >= 64ULL ? 0ULL : (value << count);
+    }
+    if (opcode == 0x45) {
+        return count >= 64ULL ? 0ULL : (value >> count);
+    }
+    raise_ud_ctx(ctx);
+    return 0;
+}
+
 static XMMRegister apply_avx2_shiftvar_dword128(CPU_CONTEXT* ctx, uint8_t opcode, XMMRegister src, XMMRegister counts) {
     XMMRegister result = {};
     for (int lane = 0; lane < 4; lane++) {
         uint32_t value = get_xmm_lane_bits(src, lane);
-        uint32_t count = get_xmm_lane_bits(counts, lane) & 0x1FU;
-        uint32_t shifted = 0;
-        if (opcode == 0x47) {
-            shifted = value << count;
-        }
-        else if (opcode == 0x45) {
-            shifted = value >> count;
-        }
-        else if (opcode == 0x46) {
-            shifted = (uint32_t)(((int32_t)value) >> count);
-        }
-        else {
-            raise_ud_ctx(ctx);
-        }
-        set_xmm_lane_bits(&result, lane, shifted);
+        uint32_t count = get_xmm_lane_bits(counts, lane);
+        set_xmm_lane_bits(&result, lane, apply_avx2_shiftvar_dword_lane(ctx, opcode, value, count));
     }
     return result;
 }
@@ -3563,64 +3684,25 @@ static AVXRegister256 apply_avx2_shiftvar_dword256(CPU_CONTEXT* ctx, uint8_t opc
     AVXRegister256 result = {};
     for (int lane = 0; lane < 8; lane++) {
         uint32_t value = get_ymm_lane_bits(src, lane);
-        uint32_t count = get_ymm_lane_bits(counts, lane) & 0x1FU;
-        uint32_t shifted = 0;
-        if (opcode == 0x47) {
-            shifted = value << count;
-        }
-        else if (opcode == 0x45) {
-            shifted = value >> count;
-        }
-        else if (opcode == 0x46) {
-            shifted = (uint32_t)(((int32_t)value) >> count);
-        }
-        else {
-            raise_ud_ctx(ctx);
-        }
-        set_ymm_lane_bits(&result, lane, shifted);
+        uint32_t count = get_ymm_lane_bits(counts, lane);
+        set_ymm_lane_bits(&result, lane, apply_avx2_shiftvar_dword_lane(ctx, opcode, value, count));
     }
     return result;
 }
 
 static XMMRegister apply_avx2_shiftvar_qword128(CPU_CONTEXT* ctx, uint8_t opcode, XMMRegister src, XMMRegister counts) {
     XMMRegister result = {};
-    uint64_t low_count = counts.low & 0x3FULL;
-    uint64_t high_count = counts.high & 0x3FULL;
-    if (opcode == 0x47) {
-        result.low = src.low << low_count;
-        result.high = src.high << high_count;
-    }
-    else if (opcode == 0x45) {
-        result.low = src.low >> low_count;
-        result.high = src.high >> high_count;
-    }
-    else {
-        raise_ud_ctx(ctx);
-    }
+    result.low = apply_avx2_shiftvar_qword_lane(ctx, opcode, src.low, counts.low);
+    result.high = apply_avx2_shiftvar_qword_lane(ctx, opcode, src.high, counts.high);
     return result;
 }
 
 static AVXRegister256 apply_avx2_shiftvar_qword256(CPU_CONTEXT* ctx, uint8_t opcode, AVXRegister256 src, AVXRegister256 counts) {
     AVXRegister256 result = {};
-    uint64_t count0 = counts.low.low & 0x3FULL;
-    uint64_t count1 = counts.low.high & 0x3FULL;
-    uint64_t count2 = counts.high.low & 0x3FULL;
-    uint64_t count3 = counts.high.high & 0x3FULL;
-    if (opcode == 0x47) {
-        result.low.low = src.low.low << count0;
-        result.low.high = src.low.high << count1;
-        result.high.low = src.high.low << count2;
-        result.high.high = src.high.high << count3;
-    }
-    else if (opcode == 0x45) {
-        result.low.low = src.low.low >> count0;
-        result.low.high = src.low.high >> count1;
-        result.high.low = src.high.low >> count2;
-        result.high.high = src.high.high >> count3;
-    }
-    else {
-        raise_ud_ctx(ctx);
-    }
+    result.low.low = apply_avx2_shiftvar_qword_lane(ctx, opcode, src.low.low, counts.low.low);
+    result.low.high = apply_avx2_shiftvar_qword_lane(ctx, opcode, src.low.high, counts.low.high);
+    result.high.low = apply_avx2_shiftvar_qword_lane(ctx, opcode, src.high.low, counts.high.low);
+    result.high.high = apply_avx2_shiftvar_qword_lane(ctx, opcode, src.high.high, counts.high.high);
     return result;
 }
 
@@ -3891,6 +3973,7 @@ static XMMRegister apply_avx_sqrt_sd128(XMMRegister src1, uint64_t rhs_bits) {
 }
 
 void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
+    CpuMxcsrRoundingGuard mxcsr_guard(ctx);
     if (try_execute_vex_bmi(ctx, code, code_size)) {
         return;
     }
@@ -3901,6 +3984,9 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         return;
     }
     AVXVexPrefix prefix = decode_avx_vex_prefix(ctx, code, code_size);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     uint8_t opcode = prefix.opcode;
     uint8_t mandatory_prefix = avx_vex_mandatory_prefix(&prefix);
     bool is_256 = avx_vex_is_256(&prefix);
@@ -3911,9 +3997,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if ((opcode == 0x14 || opcode == 0x15 || opcode == 0x16) && mandatory_prefix == 1) {
             if (is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             XMMRegister source = get_xmm128(ctx, avx_vex_dest_index(ctx, inst.modrm));
             uint8_t mod = (inst.modrm >> 6) & 0x03;
             uint8_t imm8 = (uint8_t)inst.immediate;
@@ -3978,43 +4066,58 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x04 || opcode == 0x05) {
-            if (avx_vex_requires_reserved_vvvv(&prefix)) {
+            if (mandatory_prefix != 1 || ctx->rex_w || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             uint8_t imm8 = (uint8_t)inst.immediate;
             if (opcode == 0x04) {
                 if (is_256) {
-                    set_ymm256(ctx, dest, apply_avx_permilps_imm256(read_avx_rm256(ctx, &inst), imm8));
+                    AVXRegister256 val = read_avx_rm256(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    set_ymm256(ctx, dest, apply_avx_permilps_imm256(val, imm8));
                 }
                 else {
-                    set_xmm128(ctx, dest, apply_avx_permilps_imm128(read_avx_int_rm128(ctx, &inst), imm8));
+                    XMMRegister val = read_avx_int_rm128(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    set_xmm128(ctx, dest, apply_avx_permilps_imm128(val, imm8));
                     clear_ymm_upper128(ctx, dest);
                 }
             }
             else {
                 if (is_256) {
-                    set_ymm256(ctx, dest, apply_avx_permilpd_imm256(read_avx_rm256(ctx, &inst), imm8));
+                    AVXRegister256 val = read_avx_rm256(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    set_ymm256(ctx, dest, apply_avx_permilpd_imm256(val, imm8));
                 }
                 else {
-                    set_xmm128(ctx, dest, apply_avx_permilpd_imm128(read_avx_int_rm128(ctx, &inst), imm8));
+                    XMMRegister val = read_avx_int_rm128(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    set_xmm128(ctx, dest, apply_avx_permilpd_imm128(val, imm8));
                     clear_ymm_upper128(ctx, dest);
                 }
             }
             return;
         }
         if (opcode == 0x00 || opcode == 0x01) {
-            if (mandatory_prefix != 1 || !is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
+            if (mandatory_prefix != 1 || !is_256 || !ctx->rex_w || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             set_ymm256(ctx, dest, apply_avx2_permq256(read_avx_rm256(ctx, &inst), (uint8_t)inst.immediate));
             return;
         }
         if (opcode == 0x0F) {
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             uint8_t imm8 = (uint8_t)inst.immediate;
             if (is_256) {
@@ -4027,10 +4130,12 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x06 || opcode == 0x46) {
-            if (!is_256) {
+            if (!is_256 || ctx->rex_w) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             AVXRegister256 src1 = get_ymm256(ctx, avx_vex_source1_index(&prefix));
             AVXRegister256 src2 = read_avx_rm256(ctx, &inst);
@@ -4039,17 +4144,19 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         if (opcode == 0x08 || opcode == 0x09 || opcode == 0x0A || opcode == 0x0B) {
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             uint8_t imm8 = (uint8_t)inst.immediate;
             if (opcode == 0x08) {
                 if (avx_vex_requires_reserved_vvvv(&prefix)) {
                     raise_ud_ctx(ctx);
+                    return;
                 }
                 if (is_256) {
                     set_ymm256(ctx, dest, apply_avx_round_ps256(read_avx_rm256(ctx, &inst), imm8, ctx->mxcsr));
                 }
                 else {
-                    set_xmm128(ctx, dest, apply_avx_round_ps128(read_sse_arith_source_operand(ctx, &inst), imm8, ctx->mxcsr));
+                    set_xmm128(ctx, dest, apply_avx_round_ps128(read_avx_int_rm128(ctx, &inst), imm8, ctx->mxcsr));
                     clear_ymm_upper128(ctx, dest);
                 }
                 return;
@@ -4057,27 +4164,22 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             if (opcode == 0x09) {
                 if (avx_vex_requires_reserved_vvvv(&prefix)) {
                     raise_ud_ctx(ctx);
+                    return;
                 }
                 if (is_256) {
                     set_ymm256(ctx, dest, apply_avx_round_pd256(read_avx_rm256(ctx, &inst), imm8, ctx->mxcsr));
                 }
                 else {
-                    set_xmm128(ctx, dest, apply_avx_round_pd128(read_sse2_arith_pd_packed_source(ctx, &inst), imm8, ctx->mxcsr));
+                    set_xmm128(ctx, dest, apply_avx_round_pd128(read_avx_int_rm128(ctx, &inst), imm8, ctx->mxcsr));
                     clear_ymm_upper128(ctx, dest);
                 }
                 return;
             }
             if (opcode == 0x0A) {
-                if (is_256) {
-                    raise_ud_ctx(ctx);
-                }
                 XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
                 set_xmm128(ctx, dest, apply_avx_round_ss128(src1, sse_convert_read_scalar_float_bits(ctx, &inst), imm8, ctx->mxcsr));
                 clear_ymm_upper128(ctx, dest);
                 return;
-            }
-            if (is_256) {
-                raise_ud_ctx(ctx);
             }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_round_sd128(src1, read_sse2_arith_pd_scalar_source_bits(ctx, &inst), imm8, ctx->mxcsr));
@@ -4087,8 +4189,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x02 || opcode == 0x0E || opcode == 0x0C || opcode == 0x0D || opcode == 0x4C) {
             if (opcode == 0x4C && ctx->rex_w) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             uint8_t imm8 = (uint8_t)inst.immediate;
             if (opcode == 0x02) {
@@ -4127,7 +4231,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 }
                 else {
                     XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                    XMMRegister rhs = read_sse_arith_source_operand(ctx, &inst);
+                    XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                     set_xmm128(ctx, dest, apply_avx_blend_ps128(lhs, rhs, imm8));
                     clear_ymm_upper128(ctx, dest);
                 }
@@ -4141,7 +4245,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 }
                 else {
                     XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                    XMMRegister rhs = read_sse2_arith_pd_packed_source(ctx, &inst);
+                    XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                     set_xmm128(ctx, dest, apply_avx_blend_pd128(lhs, rhs, imm8));
                     clear_ymm_upper128(ctx, dest);
                 }
@@ -4166,8 +4270,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x21) {
             if (is_256) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             uint8_t imm8 = (uint8_t)inst.immediate;
@@ -4184,9 +4290,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0xDF) {
             if (is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             XMMRegister source = read_avx_int_rm128(ctx, &inst);
             set_xmm128(ctx, dest, apply_aeskeygenassist128(source, (uint8_t)inst.immediate));
@@ -4196,9 +4304,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x20 || opcode == 0x22) {
             if (is_256) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             uint8_t mod = (inst.modrm >> 6) & 0x03;
             uint8_t imm8 = (uint8_t)inst.immediate;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
@@ -4217,6 +4327,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             if (ctx->rex_w) {
                 if (!ctx->cs.descriptor.long_mode) {
                     raise_ud_ctx(ctx);
+                    return;
                 }
                 uint64_t value = mod == 0x03
                     ? get_reg64(ctx, src2)
@@ -4235,8 +4346,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x17) {
             if (is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             uint32_t value = get_xmm_lane_bits(get_xmm128(ctx, avx_vex_dest_index(ctx, inst.modrm)),
                                                (int)((uint8_t)inst.immediate & 0x03));
             if (((inst.modrm >> 6) & 0x03) == 0x03) {
@@ -4249,6 +4362,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         if (opcode == 0x42) {
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             uint8_t imm8 = (uint8_t)inst.immediate;
             if (is_256) {
@@ -4267,16 +4381,25 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x60 || opcode == 0x61 || opcode == 0x62 || opcode == 0x63) {
             if (mandatory_prefix != 1 || is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
             uint8_t imm8 = (uint8_t)inst.immediate;
             __m128i lhs = avx_xmm_to_m128i(get_xmm128(ctx, avx_vex_dest_index(ctx, inst.modrm)));
-            __m128i rhs = avx_xmm_to_m128i(read_avx_int_rm128(ctx, &inst));
+            XMMRegister rhs_xmm = read_avx_int_rm128(ctx, &inst);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            __m128i rhs = avx_xmm_to_m128i(rhs_xmm);
 
             if (opcode == 0x60 || opcode == 0x61) {
-                int length_a = avx_pcmpestr_length(ctx, REG_RAX, ctx->rex_w, imm8);
-                int length_b = avx_pcmpestr_length(ctx, REG_RDX, ctx->rex_w, imm8);
+                const bool w64 = cpu_is_64bit_code(ctx) && ctx->rex_w;
+                int length_a = avx_pcmpestr_length(ctx, REG_RAX, w64, imm8);
+                int length_b = avx_pcmpestr_length(ctx, REG_RDX, w64, imm8);
                 AVXPcmpstrResult result = avx_execute_pcmpestr(lhs, length_a, rhs, length_b, imm8);
                 update_avx_pcmpstr_flags(ctx, result.cf, result.zf, result.sf, result.of);
                 if (opcode == 0x60) {
@@ -4301,23 +4424,34 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x18 || opcode == 0x38) {
-            if (mandatory_prefix != 1 || !is_256) {
+            if (mandatory_prefix != 1 || !is_256 || ctx->rex_w) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             AVXRegister256 src1 = get_ymm256(ctx, avx_vex_source1_index(&prefix));
             XMMRegister insert_value = ((inst.modrm >> 6) & 0x03) == 0x03
                 ? get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm))
                 : read_xmm_memory(ctx, inst.mem_address);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
             set_ymm256(ctx, dest, apply_avx_insertf128_256(src1, insert_value, (uint8_t)inst.immediate));
             return;
         }
         if (opcode == 0x19 || opcode == 0x39) {
-            if (mandatory_prefix != 1 || !is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
+            if (mandatory_prefix != 1 || !is_256 || ctx->rex_w || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
             XMMRegister extracted = apply_avx_extractf128_256(get_ymm256(ctx, avx_vex_dest_index(ctx, inst.modrm)), (uint8_t)inst.immediate);
             if (((inst.modrm >> 6) & 0x03) == 0x03) {
                 int dest = avx_vex_rm_index(ctx, inst.modrm);
@@ -4332,8 +4466,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x4A || opcode == 0x4B) {
             if (ctx->rex_w) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             int mask_reg = avx_vex_is4_source_index(ctx, (uint8_t)inst.immediate);
             if (opcode == 0x4A) {
@@ -4345,7 +4481,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 }
                 else {
                     XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                    XMMRegister rhs = read_sse_arith_source_operand(ctx, &inst);
+                    XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                     XMMRegister mask = get_xmm128(ctx, mask_reg);
                     set_xmm128(ctx, dest, apply_avx_blendv_ps128(lhs, rhs, mask));
                     clear_ymm_upper128(ctx, dest);
@@ -4360,7 +4496,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_arith_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 XMMRegister mask = get_xmm128(ctx, mask_reg);
                 set_xmm128(ctx, dest, apply_avx_blendv_pd128(lhs, rhs, mask));
                 clear_ymm_upper128(ctx, dest);
@@ -4368,34 +4504,51 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x40 || opcode == 0x41) {
-            if (is_256) {
+            if (opcode == 0x41 && is_256) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_0f3a_modrm_imm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (opcode == 0x40) {
+                if (is_256) {
+                    AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
+                    AVXRegister256 rhs = read_avx_rm256(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    AVXRegister256 res = {};
+                    res.low  = apply_avx_dpps128(lhs.low,  rhs.low,  (uint8_t)inst.immediate);
+                    res.high = apply_avx_dpps128(lhs.high, rhs.high, (uint8_t)inst.immediate);
+                    set_ymm256(ctx, dest, res);
+                    return;
+                }
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse_arith_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
+                if (cpu_has_exception(ctx)) return;
                 set_xmm128(ctx, dest, apply_avx_dpps128(lhs, rhs, (uint8_t)inst.immediate));
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_arith_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
+                if (cpu_has_exception(ctx)) return;
                 set_xmm128(ctx, dest, apply_avx_dppd128(lhs, rhs, (uint8_t)inst.immediate));
             }
             clear_ymm_upper128(ctx, dest);
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (map_select == 0x02) {
         if (opcode == 0xDB) {
             if (mandatory_prefix != 1 || is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             XMMRegister source = read_avx_int_rm128(ctx, &inst);
             set_xmm128(ctx, dest, apply_aesimc128(source));
@@ -4405,9 +4558,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x41) {
             if (mandatory_prefix != 1 || is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             set_xmm128(ctx, dest, apply_avx_phminposuw128(read_avx_int_rm128(ctx, &inst)));
             clear_ymm_upper128(ctx, dest);
@@ -4416,9 +4571,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0xDC) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 state = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4439,9 +4596,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0xDD) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 state = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4462,9 +4621,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0xDE) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 state = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4485,9 +4646,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0xDF) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 state = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4508,8 +4671,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x00) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 set_ymm256(ctx, dest, apply_avx2_pshufb256(get_ymm256(ctx, avx_vex_source1_index(&prefix)), read_avx_rm256(ctx, &inst)));
@@ -4521,10 +4686,12 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x16 || opcode == 0x36) {
-            if (mandatory_prefix != 1 || !is_256) {
+            if (mandatory_prefix != 1 || !is_256 || ctx->rex_w) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             AVXRegister256 control = get_ymm256(ctx, avx_vex_source1_index(&prefix));
             AVXRegister256 data = read_avx_rm256(ctx, &inst);
@@ -4532,11 +4699,13 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x45 || opcode == 0x46 || opcode == 0x47) {
-            if (mandatory_prefix != 1) {
+            if (mandatory_prefix != 1 || (opcode == 0x46 && ctx->rex_w)) {
                 raise_ud_ctx(ctx);
+                return;
             }
-            bool is_qword = ctx->rex_w && opcode != 0x46;
+            bool is_qword = ctx->rex_w;
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 src = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4564,18 +4733,28 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x2A) {
             if (mandatory_prefix != 1 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             if (((inst.modrm >> 6) & 0x03) == 0x03) {
                 raise_ud_ctx(ctx);
+                return;
             }
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             validate_avx_movaps_alignment(ctx, &inst, is_256);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
             if (is_256) {
-                set_ymm256(ctx, dest, read_ymm_memory(ctx, inst.mem_address));
+                AVXRegister256 val = read_ymm_memory(ctx, inst.mem_address);
+                if (cpu_has_exception(ctx)) return;
+                set_ymm256(ctx, dest, val);
             }
             else {
-                set_xmm128(ctx, dest, read_xmm_memory(ctx, inst.mem_address));
+                XMMRegister val = read_xmm_memory(ctx, inst.mem_address);
+                if (cpu_has_exception(ctx)) return;
+                set_xmm128(ctx, dest, val);
                 clear_ymm_upper128(ctx, dest);
             }
             return;
@@ -4583,8 +4762,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode >= 0x90 && opcode <= 0x93) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             if (opcode == 0x90 || opcode == 0x92) {
                 if (ctx->rex_w) {
                     execute_avx_gather_dpd(ctx, &prefix, &inst, is_256);
@@ -4606,8 +4787,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x99 || opcode == 0xA9 || opcode == 0xB9) {
             if (mandatory_prefix != 1 || !ctx->rex_w) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             XMMRegister src1 = get_xmm128(ctx, dest);
             XMMRegister src2 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
@@ -4619,10 +4802,13 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x8C || opcode == 0x8E) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             if (((inst.modrm >> 6) & 0x03) == 0x03) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
             int reg = avx_vex_dest_index(ctx, inst.modrm);
@@ -4633,13 +4819,57 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             if (!is_store) {
                 if (is_256) {
                     AVXRegister256 mask = get_ymm256(ctx, mask_reg);
-                    AVXRegister256 memory_value = read_ymm_memory(ctx, inst.mem_address);
-                    set_ymm256(ctx, reg, apply_avx2_pmaskmov_load256(mask, memory_value, is_qword));
+                    AVXRegister256 loaded = {};
+                    if (is_qword) {
+                        for (int lane = 0; lane < 4; lane++) {
+                            if ((get_ymm_pd_lane_bits(mask, lane) >> 63) != 0) {
+                                uint64_t val = read_memory_qword(ctx, inst.mem_address + (uint64_t)lane * 8ULL);
+                                if (cpu_has_exception(ctx)) {
+                                    return;
+                                }
+                                set_ymm_pd_lane_bits(&loaded, lane, val);
+                            }
+                        }
+                    }
+                    else {
+                        for (int lane = 0; lane < 8; lane++) {
+                            if ((get_ymm_lane_bits(mask, lane) & 0x80000000U) != 0) {
+                                uint32_t val = read_memory_dword(ctx, inst.mem_address + (uint64_t)lane * 4ULL);
+                                if (cpu_has_exception(ctx)) {
+                                    return;
+                                }
+                                set_ymm_lane_bits(&loaded, lane, val);
+                            }
+                        }
+                    }
+                    set_ymm256(ctx, reg, loaded);
                 }
                 else {
                     XMMRegister mask = get_xmm128(ctx, mask_reg);
-                    XMMRegister memory_value = read_xmm_memory(ctx, inst.mem_address);
-                    set_xmm128(ctx, reg, apply_avx2_pmaskmov_load128(mask, memory_value, is_qword));
+                    XMMRegister loaded = {};
+                    if (is_qword) {
+                        for (int lane = 0; lane < 2; lane++) {
+                            if ((get_sse2_arith_pd_lane_bits(mask, lane) >> 63) != 0) {
+                                uint64_t val = read_memory_qword(ctx, inst.mem_address + (uint64_t)lane * 8ULL);
+                                if (cpu_has_exception(ctx)) {
+                                    return;
+                                }
+                                set_sse2_arith_pd_lane_bits(&loaded, lane, val);
+                            }
+                        }
+                    }
+                    else {
+                        for (int lane = 0; lane < 4; lane++) {
+                            if ((get_xmm_lane_bits(mask, lane) & 0x80000000U) != 0) {
+                                uint32_t val = read_memory_dword(ctx, inst.mem_address + (uint64_t)lane * 4ULL);
+                                if (cpu_has_exception(ctx)) {
+                                    return;
+                                }
+                                set_xmm_lane_bits(&loaded, lane, val);
+                            }
+                        }
+                    }
+                    set_xmm128(ctx, reg, loaded);
                     clear_ymm_upper128(ctx, reg);
                 }
             }
@@ -4656,8 +4886,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if ((opcode >= 0x20 && opcode <= 0x25) || (opcode >= 0x30 && opcode <= 0x35)) {
             if (mandatory_prefix != 1 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             XMMRegister source = read_avx2_pmov_source(ctx, &inst, opcode, is_256);
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
@@ -4670,10 +4902,12 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x58 || opcode == 0x59 || opcode == 0x78 || opcode == 0x79) {
-            if (mandatory_prefix != 1 || avx_vex_requires_reserved_vvvv(&prefix)) {
+            if (mandatory_prefix != 1 || ctx->rex_w || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             uint8_t mod = (inst.modrm >> 6) & 0x03;
             XMMRegister src = mod == 0x03 ? get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm)) : XMMRegister{};
             AVXRegister256 result = {};
@@ -4704,30 +4938,65 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x18 || opcode == 0x19 || opcode == 0x1A || opcode == 0x5A) {
-            if (mandatory_prefix != 1 || !is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
+            if (mandatory_prefix != 1 || ctx->rex_w || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
+            }
+            if (opcode != 0x18 && !is_256) {
+                raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
-            if (((inst.modrm >> 6) & 0x03) == 0x03) {
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            uint8_t mod = (inst.modrm >> 6) & 0x03;
+            if ((opcode == 0x1A || opcode == 0x5A) && mod == 0x03) {
                 raise_ud_ctx(ctx);
+                return;
             }
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (opcode == 0x18) {
-                set_ymm256(ctx, dest, broadcast_avx_ss256(read_memory_dword(ctx, inst.mem_address)));
+                uint32_t value = (mod == 0x03)
+                    ? get_xmm_lane_bits(get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm)), 0)
+                    : read_memory_dword(ctx, inst.mem_address);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                AVXRegister256 bcast = broadcast_avx_ss256(value);
+                if (is_256) {
+                    set_ymm256(ctx, dest, bcast);
+                }
+                else {
+                    set_xmm128(ctx, dest, bcast.low);
+                    clear_ymm_upper128(ctx, dest);
+                }
             }
             else if (opcode == 0x19) {
-                set_ymm256(ctx, dest, broadcast_avx_sd256(read_memory_qword(ctx, inst.mem_address)));
+                uint64_t value = (mod == 0x03)
+                    ? get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm)).low
+                    : read_memory_qword(ctx, inst.mem_address);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                set_ymm256(ctx, dest, broadcast_avx_sd256(value));
             }
             else {
-                set_ymm256(ctx, dest, broadcast_avx_f128_256(read_xmm_memory(ctx, inst.mem_address)));
+                XMMRegister val = read_xmm_memory(ctx, inst.mem_address);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+                set_ymm256(ctx, dest, broadcast_avx_f128_256(val));
             }
             return;
         }
         if (opcode == 0x0C || opcode == 0x0D) {
-            if (mandatory_prefix != 1) {
+            if (mandatory_prefix != 1 || ctx->rex_w) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (opcode == 0x0C) {
                 if (is_256) {
@@ -4750,29 +5019,64 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x2C || opcode == 0x2D || opcode == 0x2E || opcode == 0x2F) {
-            if (mandatory_prefix != 1) {
+            if (mandatory_prefix != 1 || ctx->rex_w) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             if (((inst.modrm >> 6) & 0x03) == 0x03) {
                 raise_ud_ctx(ctx);
+                return;
             }
             int reg = avx_vex_dest_index(ctx, inst.modrm);
             int mask_reg = avx_vex_source1_index(&prefix);
             bool is_store = opcode == 0x2E || opcode == 0x2F;
             bool is_pd = opcode == 0x2D || opcode == 0x2F;
             if (!is_store) {
+                const size_t elem = is_pd ? 8u : 4u;
+                const size_t lanes = (size_t)(is_256 ? 32u : 16u) / elem;
+                uint8_t mask_bytes[32] = {};
+                uint8_t out_bytes[32] = {};
                 if (is_256) {
-                    AVXRegister256 memory_value = read_ymm_memory(ctx, inst.mem_address);
                     AVXRegister256 mask = get_ymm256(ctx, mask_reg);
-                    set_ymm256(ctx, reg, is_pd ? apply_avx_maskmov_load_pd256(mask, memory_value)
-                                                : apply_avx_maskmov_load_ps256(mask, memory_value));
+                    cpu_store_u64_le(mask_bytes + 0,  mask.low.low);
+                    cpu_store_u64_le(mask_bytes + 8,  mask.low.high);
+                    cpu_store_u64_le(mask_bytes + 16, mask.high.low);
+                    cpu_store_u64_le(mask_bytes + 24, mask.high.high);
                 }
                 else {
-                    XMMRegister memory_value = read_xmm_memory(ctx, inst.mem_address);
                     XMMRegister mask = get_xmm128(ctx, mask_reg);
-                    set_xmm128(ctx, reg, is_pd ? apply_avx_maskmov_load_pd128(mask, memory_value)
-                                               : apply_avx_maskmov_load_ps128(mask, memory_value));
+                    cpu_store_u64_le(mask_bytes + 0, mask.low);
+                    cpu_store_u64_le(mask_bytes + 8, mask.high);
+                }
+                for (size_t i = 0; i < lanes; ++i) {
+                    if ((mask_bytes[i * elem + elem - 1] & 0x80u) != 0) {
+                        if (is_pd) {
+                            const uint64_t v = read_memory_qword(ctx, inst.mem_address + (uint64_t)(i * 8u));
+                            if (cpu_has_exception(ctx)) return;
+                            cpu_store_u64_le(out_bytes + i * 8u, v);
+                        }
+                        else {
+                            const uint32_t v = read_memory_dword(ctx, inst.mem_address + (uint64_t)(i * 4u));
+                            if (cpu_has_exception(ctx)) return;
+                            cpu_store_u32_le(out_bytes + i * 4u, v);
+                        }
+                    }
+                }
+                if (is_256) {
+                    AVXRegister256 res = {};
+                    res.low.low   = cpu_load_u64_le(out_bytes + 0);
+                    res.low.high  = cpu_load_u64_le(out_bytes + 8);
+                    res.high.low  = cpu_load_u64_le(out_bytes + 16);
+                    res.high.high = cpu_load_u64_le(out_bytes + 24);
+                    set_ymm256(ctx, reg, res);
+                }
+                else {
+                    XMMRegister res = {};
+                    res.low  = cpu_load_u64_le(out_bytes + 0);
+                    res.high = cpu_load_u64_le(out_bytes + 8);
+                    set_xmm128(ctx, reg, res);
                     clear_ymm_upper128(ctx, reg);
                 }
             }
@@ -4801,28 +5105,36 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (opcode == 0x0E || opcode == 0x0F || opcode == 0x17) {
-            if (mandatory_prefix != 1 || avx_vex_requires_reserved_vvvv(&prefix)) {
+            if (mandatory_prefix != 1 || ctx->rex_w || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
+            const uint64_t lane_mask = (opcode == 0x0E) ? 0x8000000080000000ULL
+                                     : (opcode == 0x0F) ? 0x8000000000000000ULL : ~0ULL;
             int src1 = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 lhs = get_ymm256(ctx, src1);
                 AVXRegister256 rhs = read_avx_rm256(ctx, &inst);
-                set_avx_test_flags(ctx, compute_avx_test_zf256(lhs, rhs), compute_avx_test_cf256(lhs, rhs));
+                if (cpu_has_exception(ctx)) return;
+                set_avx_test_flags(ctx, compute_avx_test_zf256(lhs, rhs, lane_mask), compute_avx_test_cf256(lhs, rhs, lane_mask));
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, src1);
                 XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
-                set_avx_test_flags(ctx, compute_avx_test_zf128(lhs, rhs), compute_avx_test_cf128(lhs, rhs));
+                if (cpu_has_exception(ctx)) return;
+                set_avx_test_flags(ctx, compute_avx_test_zf128(lhs, rhs, lane_mask), compute_avx_test_cf128(lhs, rhs, lane_mask));
             }
             return;
         }
         if (opcode == 0x04 || opcode == 0x0B || opcode == 0x28 || opcode == 0x40) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4831,7 +5143,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_int_arith_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_int_arith128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -4840,8 +5152,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x01 || opcode == 0x02 || opcode == 0x03 || opcode == 0x05 || opcode == 0x06 || opcode == 0x07) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4850,7 +5164,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_pack_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx2_horizontal128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -4859,8 +5173,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x29 || opcode == 0x37) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4869,7 +5185,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_int_cmp_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_int_cmp128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -4878,8 +5194,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x2B) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4888,7 +5206,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_pack_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_pack128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -4897,8 +5215,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x38 || opcode == 0x39 || opcode == 0x3A || opcode == 0x3B || opcode == 0x3C || opcode == 0x3D || opcode == 0x3E || opcode == 0x3F) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4907,7 +5227,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_pack_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_int_minmax128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -4916,8 +5236,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x08 || opcode == 0x09 || opcode == 0x0A) {
             if (mandatory_prefix != 1) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -4926,7 +5248,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_pack_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx2_sign128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -4935,28 +5257,33 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (opcode == 0x1C || opcode == 0x1D || opcode == 0x1E) {
             if (mandatory_prefix != 1 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+            if (cpu_has_exception(ctx)) return;
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             if (is_256) {
                 set_ymm256(ctx, dest, apply_avx2_abs256(ctx, opcode, read_avx_rm256(ctx, &inst)));
             }
             else {
-                set_xmm128(ctx, dest, apply_avx2_abs128(ctx, opcode, read_sse2_pack_source_operand(ctx, &inst)));
+                set_xmm128(ctx, dest, apply_avx2_abs128(ctx, opcode, read_avx_int_rm128(ctx, &inst)));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (map_select != 0x01) {
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x77) {
         if (mandatory_prefix != 0 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         if (is_256) {
             clear_all_avx_registers(ctx);
@@ -4970,11 +5297,13 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     if (opcode == 0x10 || opcode == 0x11) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int reg = avx_vex_dest_index(ctx, inst.modrm);
         uint8_t mod = (inst.modrm >> 6) & 0x03;
         if (mandatory_prefix == 0) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (opcode == 0x10) {
                 if (is_256) {
@@ -4991,6 +5320,9 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 }
                 else {
                     write_movups_rm128(ctx, &inst, get_xmm128(ctx, reg));
+                    if (mod == 3) {
+                        clear_ymm_upper128(ctx, avx_vex_rm_index(ctx, inst.modrm));
+                    }
                 }
             }
             return;
@@ -4998,6 +5330,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (mandatory_prefix == 1) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (opcode == 0x10) {
                 if (is_256) {
@@ -5014,14 +5347,14 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 }
                 else {
                     write_sse2_mov_pd_rm128(ctx, &inst, get_xmm128(ctx, reg));
+                    if (mod == 3) {
+                        clear_ymm_upper128(ctx, avx_vex_rm_index(ctx, inst.modrm));
+                    }
                 }
             }
             return;
         }
         if (mandatory_prefix == 2) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             if (opcode == 0x10) {
                 if (mod == 3) {
                     XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
@@ -5030,6 +5363,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 else {
                     if (avx_vex_requires_reserved_vvvv(&prefix)) {
                         raise_ud_ctx(ctx);
+                        return;
                     }
                     XMMRegister zero = {};
                     set_xmm128(ctx, reg, apply_avx_movss_load128(zero, sse_convert_read_scalar_float_bits(ctx, &inst)));
@@ -5047,6 +5381,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 else {
                     if (avx_vex_requires_reserved_vvvv(&prefix)) {
                         raise_ud_ctx(ctx);
+                        return;
                     }
                     write_memory_dword(ctx, inst.mem_address, get_xmm_lane_bits(src, 0));
                 }
@@ -5054,9 +5389,6 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         if (mandatory_prefix == 3) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             if (opcode == 0x10) {
                 XMMRegister result = {};
                 if (mod == 3) {
@@ -5067,6 +5399,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 else {
                     if (avx_vex_requires_reserved_vvvv(&prefix)) {
                         raise_ud_ctx(ctx);
+                        return;
                     }
                     result.low = read_memory_qword(ctx, inst.mem_address);
                     result.high = 0;
@@ -5086,6 +5419,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 else {
                     if (avx_vex_requires_reserved_vvvv(&prefix)) {
                         raise_ud_ctx(ctx);
+                        return;
                     }
                     write_memory_qword(ctx, inst.mem_address, src.low);
                 }
@@ -5093,21 +5427,25 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x12 || opcode == 0x13 || opcode == 0x16 || opcode == 0x17) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         uint8_t mod = (inst.modrm >> 6) & 0x03;
         int reg = avx_vex_dest_index(ctx, inst.modrm);
 
         if (map_select == 0x01 && (mandatory_prefix == 2 || mandatory_prefix == 3)) {
             if (opcode == 0x13 || opcode == 0x17 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
 
-            if (mandatory_prefix == 2) {
+            if (mandatory_prefix == 3) {
                 if (opcode != 0x12) {
                     raise_ud_ctx(ctx);
+                    return;
                 }
                 if (is_256) {
                     set_ymm256(ctx, reg, apply_avx_movddup256(read_avx_rm256(ctx, &inst)));
@@ -5116,8 +5454,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                     XMMRegister result = mod == 0x03
                         ? apply_avx_movddup128(get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm)))
                         : apply_avx_movddup_load128(read_memory_qword(ctx, inst.mem_address));
-                    set_xmm128(ctx, reg, result);
-                    clear_ymm_upper128(ctx, reg);
+                    if (!cpu_has_exception(ctx)) {
+                        set_xmm128(ctx, reg, result);
+                        clear_ymm_upper128(ctx, reg);
+                    }
                 }
                 return;
             }
@@ -5145,11 +5485,13 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
 
             raise_ud_ctx(ctx);
+            return;
         }
 
         if (mandatory_prefix == 0) {
             if (is_256) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (opcode == 0x12) {
                 XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
@@ -5171,6 +5513,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             if (mod == 3 || avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             XMMRegister src = get_xmm128(ctx, reg);
             write_memory_qword(ctx, inst.mem_address, opcode == 0x13 ? src.low : src.high);
@@ -5179,9 +5522,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
         if (mandatory_prefix != 1 || is_256) {
             raise_ud_ctx(ctx);
+            return;
         }
         if (mod == 3) {
             raise_ud_ctx(ctx);
+            return;
         }
         if (opcode == 0x12) {
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
@@ -5197,6 +5542,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         if (avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         XMMRegister src = get_xmm128(ctx, reg);
         write_memory_qword(ctx, inst.mem_address, opcode == 0x13 ? src.low : src.high);
@@ -5205,17 +5551,25 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     if ((opcode == 0x28 || opcode == 0x29) && !(opcode == 0x28 && map_select == 0x02 && mandatory_prefix == 1)) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         int reg = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (opcode == 0x28) {
                 if (is_256) {
-                    set_ymm256(ctx, reg, read_avx_movaps_rm256(ctx, &inst));
+                    AVXRegister256 val = read_avx_movaps_rm256(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    set_ymm256(ctx, reg, val);
                 }
                 else {
-                    set_xmm128(ctx, reg, read_movaps_rm128(ctx, &inst));
+                    XMMRegister val = read_movaps_rm128(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    set_xmm128(ctx, reg, val);
                     clear_ymm_upper128(ctx, reg);
                 }
             }
@@ -5225,6 +5579,9 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 }
                 else {
                     write_movaps_rm128(ctx, &inst, get_xmm128(ctx, reg));
+                    if (!cpu_has_exception(ctx) && ((inst.modrm >> 6) & 0x03) == 3) {
+                        clear_ymm_upper128(ctx, avx_vex_rm_index(ctx, inst.modrm));
+                    }
                 }
             }
             return;
@@ -5232,14 +5589,20 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (mandatory_prefix == 1) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (opcode == 0x28) {
                 if (is_256) {
-                    set_ymm256(ctx, reg, read_avx_movaps_rm256(ctx, &inst));
+                    AVXRegister256 val = read_avx_movaps_rm256(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    set_ymm256(ctx, reg, val);
                 }
                 else {
                     validate_avx_movaps_alignment(ctx, &inst, false);
-                    set_xmm128(ctx, reg, read_sse2_mov_pd_rm128(ctx, &inst));
+                    if (cpu_has_exception(ctx)) return;
+                    XMMRegister val = read_sse2_mov_pd_rm128(ctx, &inst);
+                    if (cpu_has_exception(ctx)) return;
+                    set_xmm128(ctx, reg, val);
                     clear_ymm_upper128(ctx, reg);
                 }
             }
@@ -5249,23 +5612,31 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 }
                 else {
                     validate_avx_movaps_alignment(ctx, &inst, false);
+                    if (cpu_has_exception(ctx)) return;
                     write_sse2_mov_pd_rm128(ctx, &inst, get_xmm128(ctx, reg));
+                    if (!cpu_has_exception(ctx) && ((inst.modrm >> 6) & 0x03) == 3) {
+                        clear_ymm_upper128(ctx, avx_vex_rm_index(ctx, inst.modrm));
+                    }
                 }
             }
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x7E && map_select == 0x01 && mandatory_prefix == 2 && !is_256) {
         if (avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         XMMRegister result = {};
         result.low = read_movdq_xmm_low_or_mem64(ctx, &inst);
+        if (cpu_has_exception(ctx)) return;
         result.high = 0;
         set_xmm128(ctx, dest, result);
         clear_ymm_upper128(ctx, dest);
@@ -5275,15 +5646,18 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0x6E || opcode == 0x7E) {
         if (map_select != 0x01 || mandatory_prefix != 1 || is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int operand_size = (ctx->cs.descriptor.long_mode && ctx->rex_w) ? 64 : 32;
 
         if (opcode == 0x6E) {
             XMMRegister result = {};
             int dest = avx_vex_dest_index(ctx, inst.modrm);
             result.low = read_movdq_gpr_or_mem(ctx, &inst, operand_size);
+            if (cpu_has_exception(ctx)) return;
             result.high = 0;
             set_xmm128(ctx, dest, result);
             clear_ymm_upper128(ctx, dest);
@@ -5298,17 +5672,22 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0xAE) {
         if (map_select != 0x01 || mandatory_prefix != 0 || is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         uint8_t reg = (inst.modrm >> 3) & 0x07;
         if (((inst.modrm >> 6) & 0x03) == 0x03) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         if (reg == 2) {
             uint32_t value = read_memory_dword(ctx, inst.mem_address);
+            if (cpu_has_exception(ctx)) return;
             sse_state_validate_mxcsr(ctx, value);
+            if (cpu_has_exception(ctx)) return;
             ctx->mxcsr = value & 0x0000FFFFU;
             return;
         }
@@ -5319,10 +5698,12 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
 
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0xD0) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 1) {
             if (is_256) {
@@ -5332,7 +5713,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_math_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_addsub_pd128(lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -5346,25 +5727,32 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse_math_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_addsub_ps128(lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x2B) {
         if (avx_vex_requires_reserved_vvvv(&prefix) || (mandatory_prefix != 0 && mandatory_prefix != 1)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         if (((inst.modrm >> 6) & 0x03) == 0x03) {
             raise_ud_ctx(ctx);
+            return;
         }
         int src = avx_vex_dest_index(ctx, inst.modrm);
         validate_avx_movaps_alignment(ctx, &inst, is_256);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         if (is_256) {
             write_ymm_memory(ctx, inst.mem_address, get_ymm256(ctx, src));
         }
@@ -5375,9 +5763,11 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     }
     if (opcode == 0x6F || opcode == 0x7F) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int reg = avx_vex_dest_index(ctx, inst.modrm);
         if (avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         if (mandatory_prefix == 1) {
             if (opcode == 0x6F) {
@@ -5420,18 +5810,25 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0xE7) {
         if (mandatory_prefix != 1 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         if (((inst.modrm >> 6) & 0x03) == 0x03) {
             raise_ud_ctx(ctx);
+            return;
         }
         int src = avx_vex_dest_index(ctx, inst.modrm);
         validate_avx_movaps_alignment(ctx, &inst, is_256);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         if (is_256) {
             write_ymm_memory(ctx, inst.mem_address, get_ymm256(ctx, src));
         }
@@ -5443,8 +5840,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     if (opcode == 0x50) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         if (((inst.modrm >> 6) & 0x03) != 0x03) {
             raise_ud_ctx(ctx);
+            return;
         }
         int dest = decode_sse2_mov_pd_gpr_reg_index(ctx, inst.modrm);
         int src = avx_vex_rm_index(ctx, inst.modrm);
@@ -5452,6 +5851,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (mandatory_prefix == 0) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             mask = is_256 ? compute_avx_movmskps256(get_ymm256(ctx, src))
                           : compute_avx_movmskps128(get_xmm128(ctx, src));
@@ -5459,12 +5859,14 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         else if (mandatory_prefix == 1) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             mask = is_256 ? compute_avx_movmskpd256(get_ymm256(ctx, src))
                           : compute_avx_movmskpd128(get_xmm128(ctx, src));
         }
         else {
             raise_ud_ctx(ctx);
+            return;
         }
         set_reg32(ctx, dest, mask);
         return;
@@ -5473,10 +5875,13 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0xD7) {
         if (mandatory_prefix != 1 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         if (((inst.modrm >> 6) & 0x03) != 0x03) {
             raise_ud_ctx(ctx);
+            return;
         }
         int dest = decode_sse2_mov_pd_gpr_reg_index(ctx, inst.modrm);
         int src = avx_vex_rm_index(ctx, inst.modrm);
@@ -5488,15 +5893,25 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0xF0) {
         if (mandatory_prefix != 3 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
+        if (((inst.modrm >> 6) & 0x03) == 0x03) {
+            raise_ud_ctx(ctx);
+            return;
+        }
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (is_256) {
-            set_ymm256(ctx, dest, read_ymm_memory(ctx, inst.mem_address));
+            AVXRegister256 val = read_ymm_memory(ctx, inst.mem_address);
+            if (!cpu_has_exception(ctx)) set_ymm256(ctx, dest, val);
         }
         else {
-            set_xmm128(ctx, dest, read_xmm_memory(ctx, inst.mem_address));
-            clear_ymm_upper128(ctx, dest);
+            XMMRegister val = read_xmm_memory(ctx, inst.mem_address);
+            if (!cpu_has_exception(ctx)) {
+                set_xmm128(ctx, dest, val);
+                clear_ymm_upper128(ctx, dest);
+            }
         }
         return;
     }
@@ -5504,10 +5919,13 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0xF7) {
         if (mandatory_prefix != 1 || is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         if (((inst.modrm >> 6) & 0x03) != 0x03) {
             raise_ud_ctx(ctx);
+            return;
         }
         int src = avx_vex_dest_index(ctx, inst.modrm);
         int mask = avx_vex_rm_index(ctx, inst.modrm);
@@ -5522,6 +5940,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     if (opcode == 0x14 || opcode == 0x15) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             if (is_256) {
@@ -5531,7 +5950,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse_shuffle_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_unpack_ps128(opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -5545,17 +5964,19 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_arith_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_unpack_pd128(opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0xC6) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         uint8_t imm8 = (uint8_t)inst.immediate;
         if (mandatory_prefix == 0) {
@@ -5566,7 +5987,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse_shuffle_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_shufps128(lhs, rhs, imm8));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -5580,21 +6001,24 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_arith_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_shufpd128(lhs, rhs, imm8));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0xC4) {
         if (map_select != 0x01 || mandatory_prefix != 1 || is_256) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         uint8_t mod = (inst.modrm >> 6) & 0x03;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         int src2 = decode_movdq_gpr_rm_index(ctx, inst.modrm);
@@ -5610,10 +6034,18 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     }
 
     if (opcode == 0xC5) {
-        if (map_select != 0x01 || mandatory_prefix != 1 || is_256 || ctx->rex_w || avx_vex_requires_reserved_vvvv(&prefix)) {
+        if (map_select != 0x01 || mandatory_prefix != 1 || is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        if (((inst.modrm >> 6) & 0x03) != 0x03) {
+            raise_ud_ctx(ctx);
+            return;
+        }
         int dest_gpr = decode_sse2_mov_pd_gpr_reg_index(ctx, inst.modrm);
         XMMRegister source = get_xmm128(ctx, avx_vex_rm_index(ctx, inst.modrm));
         uint8_t source_bytes[16] = {};
@@ -5626,6 +6058,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     if (opcode == 0x54 || opcode == 0x55 || opcode == 0x56 || opcode == 0x57) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             if (is_256) {
@@ -5635,7 +6068,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = (opcode == 0x57) ? read_xorps_source_operand(ctx, &inst) : read_sse_logic_source_operand(ctx, &inst);
+                XMMRegister rhs = (opcode == 0x57) ? read_avx_int_rm128(ctx, &inst) : read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_logic128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -5649,20 +6082,23 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_logic_pd_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_logic128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0xDB || opcode == 0xDF || opcode == 0xEB || opcode == 0xEF) {
         if (mandatory_prefix != 1) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (is_256) {
             AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -5671,7 +6107,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         else {
             XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-            XMMRegister rhs = read_sse2_int_logic_source_operand(ctx, &inst);
+            XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
             set_xmm128(ctx, dest, apply_avx_int_logic128(ctx, opcode, lhs, rhs));
             clear_ymm_upper128(ctx, dest);
         }
@@ -5680,13 +6116,15 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     if (opcode == 0x5A) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (is_256) {
-                set_ymm256(ctx, dest, apply_avx_cvtps2pd256(sse2_convert_read_xmm_source(ctx, &inst)));
+                set_ymm256(ctx, dest, apply_avx_cvtps2pd256(read_avx_int_rm128(ctx, &inst)));
             }
             else {
                 set_xmm128(ctx, dest, apply_avx_cvtps2pd128(sse2_convert_read_low64_source(ctx, &inst)));
@@ -5697,49 +6135,47 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (mandatory_prefix == 1) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (is_256) {
-                set_xmm128(ctx, dest, apply_avx_cvtpd2ps256(read_avx_rm256(ctx, &inst)));
+                set_xmm128(ctx, dest, apply_avx_cvtpd2ps256(read_avx_rm256(ctx, &inst), ctx->mxcsr));
             }
             else {
-                set_xmm128(ctx, dest, apply_avx_cvtpd2ps128(sse2_convert_read_xmm_source(ctx, &inst)));
+                set_xmm128(ctx, dest, apply_avx_cvtpd2ps128(read_avx_int_rm128(ctx, &inst), ctx->mxcsr));
             }
             clear_ymm_upper128(ctx, dest);
             return;
         }
         if (mandatory_prefix == 2) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_cvtss2sd128(src1, sse_convert_read_scalar_float_bits(ctx, &inst)));
             clear_ymm_upper128(ctx, dest);
             return;
         }
         if (mandatory_prefix == 3) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_cvtsd2ss128(src1, sse2_scalar_convert_read_scalar_double_bits(ctx, &inst)));
             clear_ymm_upper128(ctx, dest);
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x5B) {
         if (avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             if (is_256) {
                 set_ymm256(ctx, dest, apply_avx_cvtdq2ps256(read_avx_rm256(ctx, &inst)));
             }
             else {
-                set_xmm128(ctx, dest, apply_avx_cvtdq2ps128(sse2_convert_read_xmm_source(ctx, &inst)));
+                set_xmm128(ctx, dest, apply_avx_cvtdq2ps128(read_avx_int_rm128(ctx, &inst)));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
@@ -5750,23 +6186,26 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 set_ymm256(ctx, dest, apply_avx_cvtps2dq256(read_avx_rm256(ctx, &inst), truncate, ctx->mxcsr));
             }
             else {
-                set_xmm128(ctx, dest, apply_avx_cvtps2dq128(sse2_convert_read_xmm_source(ctx, &inst), truncate, ctx->mxcsr));
+                set_xmm128(ctx, dest, apply_avx_cvtps2dq128(read_avx_int_rm128(ctx, &inst), truncate, ctx->mxcsr));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0xE6) {
         if (avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 2) {
             if (is_256) {
-                set_ymm256(ctx, dest, apply_avx_cvtdq2pd256(sse2_convert_read_xmm_source(ctx, &inst)));
+                set_ymm256(ctx, dest, apply_avx_cvtdq2pd256(read_avx_int_rm128(ctx, &inst)));
             }
             else {
                 set_xmm128(ctx, dest, apply_avx_cvtdq2pd128(sse2_convert_read_low64_source(ctx, &inst)));
@@ -5780,21 +6219,20 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
                 set_xmm128(ctx, dest, apply_avx_cvtpd2dq256(read_avx_rm256(ctx, &inst), truncate, ctx->mxcsr));
             }
             else {
-                set_xmm128(ctx, dest, apply_avx_cvtpd2dq128(sse2_convert_read_xmm_source(ctx, &inst), truncate, ctx->mxcsr));
+                set_xmm128(ctx, dest, apply_avx_cvtpd2dq128(read_avx_int_rm128(ctx, &inst), truncate, ctx->mxcsr));
             }
             clear_ymm_upper128(ctx, dest);
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x2A) {
-        if (is_256) {
-            raise_ud_ctx(ctx);
-        }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
-        int source_bits = ctx->rex_w ? 64 : 32;
+        int source_bits = (cpu_is_64bit_code(ctx) && ctx->rex_w) ? 64 : 32;
         if (mandatory_prefix == 2) {
             int64_t source_value = sse_convert_read_signed_integer_source(ctx, &inst, source_bits);
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
@@ -5810,18 +6248,23 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x2C || opcode == 0x2D) {
-        if (is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
+        if (avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
-        int dest_bits = ctx->rex_w ? 64 : 32;
+        if (cpu_has_exception(ctx)) return;
+        int dest_bits = (cpu_is_64bit_code(ctx) && ctx->rex_w) ? 64 : 32;
         bool truncate = opcode == 0x2C;
         if (mandatory_prefix == 2) {
             int dest = decode_sse_convert_gpr_reg_index(ctx, inst.modrm);
-            float source = sse_convert_bits_to_float(sse_convert_read_scalar_float_bits(ctx, &inst));
+            uint32_t bits = sse_convert_read_scalar_float_bits(ctx, &inst);
+            if (cpu_has_exception(ctx)) return;
+            float source = sse_convert_bits_to_float(bits);
             int64_t integer_value = 0;
             bool success = sse_convert_round_float_to_integer(source, dest_bits, truncate, ctx->mxcsr, &integer_value);
             sse_convert_write_integer_destination(ctx, dest, dest_bits, success, integer_value);
@@ -5829,17 +6272,21 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         if (mandatory_prefix == 3) {
             int dest = decode_sse2_scalar_convert_gpr_reg_index(ctx, inst.modrm);
-            double source = sse2_convert_bits_to_double(sse2_scalar_convert_read_scalar_double_bits(ctx, &inst));
+            uint64_t bits = sse2_scalar_convert_read_scalar_double_bits(ctx, &inst);
+            if (cpu_has_exception(ctx)) return;
+            double source = sse2_convert_bits_to_double(bits);
             int64_t integer_value = 0;
             bool success = sse2_convert_round_fp_to_integer(source, dest_bits, truncate, ctx->mxcsr, &integer_value);
             sse2_scalar_convert_write_integer_destination(ctx, dest, dest_bits, success, integer_value);
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0xC2) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         uint8_t predicate = (uint8_t)inst.immediate;
         if (mandatory_prefix == 0) {
@@ -5850,7 +6297,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse_cmp_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_cmpps128(lhs, rhs, predicate));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -5864,59 +6311,69 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_cmp_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_cmppd128(lhs, rhs, predicate));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         if (mandatory_prefix == 2) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_cmpss128(src1, read_sse_cmp_scalar_source_bits(ctx, &inst), predicate));
             clear_ymm_upper128(ctx, dest);
             return;
         }
         if (mandatory_prefix == 3) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_cmpsd128(src1, read_sse2_cmp_pd_scalar_source_bits(ctx, &inst), predicate));
             clear_ymm_upper128(ctx, dest);
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x2E || opcode == 0x2F) {
-        if (is_256 || avx_vex_requires_reserved_vvvv(&prefix)) {
+        if (avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             float lhs = sse_cmp_bits_to_float(get_xmm_lane_bits(get_xmm128(ctx, dest), 0));
-            float rhs = sse_cmp_bits_to_float(read_sse_cmp_scalar_source_bits(ctx, &inst));
+            uint32_t rhs_bits = read_sse_cmp_scalar_source_bits(ctx, &inst);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            float rhs = sse_cmp_bits_to_float(rhs_bits);
             update_flags_comiss_ucomiss(ctx, lhs, rhs);
             return;
         }
         if (mandatory_prefix == 1) {
             double lhs = sse2_cmp_pd_bits_to_double(get_xmm128(ctx, dest).low);
-            double rhs = sse2_cmp_pd_bits_to_double(read_sse2_cmp_pd_scalar_source_bits(ctx, &inst));
+            uint64_t rhs_bits = read_sse2_cmp_pd_scalar_source_bits(ctx, &inst);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            double rhs = sse2_cmp_pd_bits_to_double(rhs_bits);
             update_flags_comisd_ucomisd(ctx, lhs, rhs);
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x60 || opcode == 0x61 || opcode == 0x62 || opcode == 0x63 || opcode == 0x67 || opcode == 0x68 || opcode == 0x69 || opcode == 0x6A || opcode == 0x6B || opcode == 0x6C || opcode == 0x6D) {
         if (mandatory_prefix != 1) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (is_256) {
             AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -5925,7 +6382,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         else {
             XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-            XMMRegister rhs = read_sse2_pack_source_operand(ctx, &inst);
+            XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
             set_xmm128(ctx, dest, apply_avx_pack128(ctx, opcode, lhs, rhs));
             clear_ymm_upper128(ctx, dest);
         }
@@ -5935,8 +6392,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0x64 || opcode == 0x65 || opcode == 0x66 || opcode == 0x74 || opcode == 0x75 || opcode == 0x76) {
         if (mandatory_prefix != 1) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (is_256) {
             AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -5945,7 +6404,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         else {
             XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-            XMMRegister rhs = read_sse2_int_cmp_source_operand(ctx, &inst);
+            XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
             set_xmm128(ctx, dest, apply_avx_int_cmp128(ctx, opcode, lhs, rhs));
             clear_ymm_upper128(ctx, dest);
         }
@@ -5955,8 +6414,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0x70) {
         if (mandatory_prefix < 1 || mandatory_prefix > 3 || avx_vex_requires_reserved_vvvv(&prefix)) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         uint8_t imm8 = (uint8_t)inst.immediate;
         if (is_256) {
@@ -5972,7 +6433,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
         }
         else {
-            XMMRegister source = read_sse2_pack_source_operand(ctx, &inst);
+            XMMRegister source = read_avx_int_rm128(ctx, &inst);
             if (mandatory_prefix == 1) {
                 set_xmm128(ctx, dest, apply_avx_pshufd128(source, imm8));
             }
@@ -5990,8 +6451,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0xDA || opcode == 0xDE || opcode == 0xEA || opcode == 0xEE) {
         if (mandatory_prefix != 1) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (is_256) {
             AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -6000,7 +6463,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         else {
             XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-            XMMRegister rhs = read_sse2_pack_source_operand(ctx, &inst);
+            XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
             set_xmm128(ctx, dest, apply_avx_int_minmax128(ctx, opcode, lhs, rhs));
             clear_ymm_upper128(ctx, dest);
         }
@@ -6010,8 +6473,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0xD4 || opcode == 0xD5 || opcode == 0xD8 || opcode == 0xD9 || opcode == 0xDC || opcode == 0xDD || opcode == 0xE0 || opcode == 0xE3 || opcode == 0xE4 || opcode == 0xE5 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEC || opcode == 0xED || opcode == 0xF4 || opcode == 0xF5 || opcode == 0xF6 || opcode == 0xF8 || opcode == 0xF9 || opcode == 0xFA || opcode == 0xFB || opcode == 0xFC || opcode == 0xFD || opcode == 0xFE) {
         if (mandatory_prefix != 1) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (is_256) {
             AVXRegister256 lhs = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -6020,7 +6485,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
         else {
             XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-            XMMRegister rhs = read_sse2_int_arith_source_operand(ctx, &inst);
+            XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
             set_xmm128(ctx, dest, apply_avx_int_arith128(ctx, opcode, lhs, rhs));
             clear_ymm_upper128(ctx, dest);
         }
@@ -6030,8 +6495,10 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (opcode == 0x71 || opcode == 0x72 || opcode == 0x73 || opcode == 0xD1 || opcode == 0xD2 || opcode == 0xD3 || opcode == 0xE1 || opcode == 0xE2 || opcode == 0xF1 || opcode == 0xF2 || opcode == 0xF3) {
         if (mandatory_prefix != 1) {
             raise_ud_ctx(ctx);
+            return;
         }
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         uint64_t count = 0;
         uint8_t group = (inst.modrm >> 3) & 0x07;
         if (opcode == 0x71 || opcode == 0x72 || opcode == 0x73) {
@@ -6051,7 +6518,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         }
 
         int dest = avx_vex_dest_index(ctx, inst.modrm);
-        XMMRegister count_source = read_sse2_shift_source_operand(ctx, &inst);
+        XMMRegister count_source = read_avx_int_rm128(ctx, &inst);
         count = count_source.low;
         if (is_256) {
             AVXRegister256 src = get_ymm256(ctx, avx_vex_source1_index(&prefix));
@@ -6067,16 +6534,18 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     if (opcode == 0x51 || opcode == 0x52 || opcode == 0x53) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (is_256) {
                 set_ymm256(ctx, dest, apply_avx_unary_math256(ctx, opcode, read_avx_rm256(ctx, &inst)));
             }
             else {
-                set_xmm128(ctx, dest, apply_avx_unary_math128(ctx, opcode, read_sse_math_packed_source(ctx, &inst)));
+                set_xmm128(ctx, dest, apply_avx_unary_math128(ctx, opcode, read_avx_int_rm128(ctx, &inst)));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
@@ -6084,23 +6553,22 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (mandatory_prefix == 1) {
             if (opcode != 0x51) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (avx_vex_requires_reserved_vvvv(&prefix)) {
                 raise_ud_ctx(ctx);
+                return;
             }
             if (is_256) {
                 set_ymm256(ctx, dest, apply_avx_sqrt_pd256(read_avx_rm256(ctx, &inst)));
             }
             else {
-                set_xmm128(ctx, dest, apply_avx_sqrt_pd128(read_sse2_math_pd_packed_source(ctx, &inst)));
+                set_xmm128(ctx, dest, apply_avx_sqrt_pd128(read_avx_int_rm128(ctx, &inst)));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         if (mandatory_prefix == 2) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_unary_math_ss128(ctx, opcode, src1, read_sse_math_scalar_source_bits(ctx, &inst)));
             clear_ymm_upper128(ctx, dest);
@@ -6109,9 +6577,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         if (mandatory_prefix == 3) {
             if (opcode != 0x51) {
                 raise_ud_ctx(ctx);
-            }
-            if (is_256) {
-                raise_ud_ctx(ctx);
+                return;
             }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_sqrt_sd128(src1, read_sse2_math_pd_scalar_source_bits(ctx, &inst)));
@@ -6119,10 +6585,12 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x5D || opcode == 0x5F) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             if (is_256) {
@@ -6132,7 +6600,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse_math_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_minmax128(opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -6146,35 +6614,31 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_math_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_minmax_pd128(opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         if (mandatory_prefix == 2) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_minmax_ss128(opcode, src1, read_sse_math_scalar_source_bits(ctx, &inst)));
             clear_ymm_upper128(ctx, dest);
             return;
         }
         if (mandatory_prefix == 3) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_minmax_sd128(opcode, src1, read_sse2_math_pd_scalar_source_bits(ctx, &inst)));
             clear_ymm_upper128(ctx, dest);
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x58 || opcode == 0x59 || opcode == 0x5C || opcode == 0x5E) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 0) {
             if (is_256) {
@@ -6184,7 +6648,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse_arith_source_operand(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_arith128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -6198,35 +6662,31 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_arith_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_arith_pd128(ctx, opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         if (mandatory_prefix == 2) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_arith_ss128(ctx, opcode, src1, sse_convert_read_scalar_float_bits(ctx, &inst)));
             clear_ymm_upper128(ctx, dest);
             return;
         }
         if (mandatory_prefix == 3) {
-            if (is_256) {
-                raise_ud_ctx(ctx);
-            }
             XMMRegister src1 = get_xmm128(ctx, avx_vex_source1_index(&prefix));
             set_xmm128(ctx, dest, apply_avx_arith_sd128(ctx, opcode, src1, read_sse2_arith_pd_scalar_source_bits(ctx, &inst)));
             clear_ymm_upper128(ctx, dest);
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (opcode == 0x7C || opcode == 0x7D) {
         DecodedInstruction inst = decode_avx_vex_modrm(ctx, code, code_size, &prefix);
+        if (cpu_has_exception(ctx)) return;
         int dest = avx_vex_dest_index(ctx, inst.modrm);
         if (mandatory_prefix == 1) {
             if (is_256) {
@@ -6236,7 +6696,7 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse2_math_pd_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_haddhsub_pd128(opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
@@ -6250,14 +6710,16 @@ void execute_avx_vex(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             }
             else {
                 XMMRegister lhs = get_xmm128(ctx, avx_vex_source1_index(&prefix));
-                XMMRegister rhs = read_sse_math_packed_source(ctx, &inst);
+                XMMRegister rhs = read_avx_int_rm128(ctx, &inst);
                 set_xmm128(ctx, dest, apply_avx_haddhsub_ps128(opcode, lhs, rhs));
                 clear_ymm_upper128(ctx, dest);
             }
             return;
         }
         raise_ud_ctx(ctx);
+        return;
     }
 
     raise_ud_ctx(ctx);
+    return;
 }

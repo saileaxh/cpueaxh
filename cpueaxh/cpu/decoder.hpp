@@ -218,13 +218,20 @@ inline uint8_t cpu_decoder_classify_escape(
 
     bool has_lock = false;
     bool has_f3 = false;
+    bool has_67 = false;
     bool rex_w = false;
     const bool allow_rex = cpu_allows_rex_prefix(ctx);
     for (int i = 0; i < prefix_len; ++i) {
         const uint8_t p = buf[i];
-        if (p == 0xF0) has_lock = true;
-        else if (p == 0xF3) has_f3 = true;
-        else if (allow_rex && p >= 0x40 && p <= 0x4F) rex_w = ((p & 0x08) != 0);
+        if (allow_rex && p >= 0x40 && p <= 0x4F) {
+            rex_w = ((p & 0x08) != 0);
+        }
+        else {
+            rex_w = false;
+            if (p == 0xF0) has_lock = true;
+            else if (p == 0xF3) has_f3 = true;
+            else if (p == 0x67) has_67 = true;
+        }
     }
 
     auto finish = [&](uint8_t id, int req_len) -> uint8_t {
@@ -294,17 +301,26 @@ inline uint8_t cpu_decoder_classify_escape(
                 // INVLPG m (ModRM + optional SIB + disp)
                 int len = prefix_len + 3;
                 const uint8_t rm = ext & 0x07u;
-                bool has_sib = (rm == 4u && cpu_is_64bit_code(ctx));
-                if (has_sib) {
-                    if (fetched <= len) { *out_truncated = true; return CPUEAXH_ESCAPE_INSN_NONE; }
-                    const uint8_t sib = buf[len++];
-                    if (mod == 0u && (sib & 0x07u) == 5u) len += 4;
+                const int def_addr = cpu_default_address_size(ctx);
+                const bool addr16 = (def_addr == 16) ? !has_67 : (def_addr == 32 && has_67);
+                if (addr16) {
+                    if (mod == 0u && rm == 6u) len += 2;
+                    else if (mod == 1u) len += 1;
+                    else if (mod == 2u) len += 2;
                 }
-                else if (mod == 0u && rm == 5u) {
-                    len += 4;
+                else {
+                    const bool has_sib = (rm == 4u);
+                    if (has_sib) {
+                        if (fetched <= len) { *out_truncated = true; return CPUEAXH_ESCAPE_INSN_NONE; }
+                        const uint8_t sib = buf[len++];
+                        if (mod == 0u && (sib & 0x07u) == 5u) len += 4;
+                    }
+                    else if (mod == 0u && rm == 5u) {
+                        len += 4;
+                    }
+                    if (mod == 1u) len += 1;
+                    else if (mod == 2u) len += 4;
                 }
-                if (mod == 1u) len += 1;
-                else if (mod == 2u) len += 4;
                 return finish(CPUEAXH_ESCAPE_INSN_INVLPG, len);
             }
         }
@@ -627,6 +643,10 @@ inline void cpu_decode_instruction(
         const uint8_t* const vbuf = buf + vex_pos;
         const size_t vrem = (size_t)fetched - vex_pos;
         if (cpu_is_vex_or_evex_at(ctx, buf, (size_t)fetched, vex_pos, 0x62)) {
+            if (vrem < 6) {
+                dec->byte_count = 0;
+                return;
+            }
             if (is_evex_palignr_instruction(vbuf, vrem)) {
                 dec->segment_override = (int8_t)vex_seg;
                 dec->handler = execute_evex_palignr;
@@ -660,6 +680,11 @@ inline void cpu_decode_instruction(
         }
         if (cpu_is_vex_or_evex_at(ctx, buf, (size_t)fetched, vex_pos, 0xC5) ||
             cpu_is_vex_or_evex_at(ctx, buf, (size_t)fetched, vex_pos, 0xC4)) {
+            const size_t min_vex = (vbuf[0] == 0xC4) ? 4u : 3u;
+            if (vrem < min_vex) {
+                dec->byte_count = 0;
+                return;
+            }
             dec->segment_override = (int8_t)vex_seg;
             dec->handler = execute_avx_vex;
             dec->flags |= DECODED_FLAG_TOUCHES_VECTOR;
@@ -669,7 +694,7 @@ inline void cpu_decode_instruction(
 
     int prefix_len = 0;
     uint16_t opc = peek_opcode(ctx, buf, fetched, &prefix_len);
-    if (opc == 0xFFFF) {
+    if (opc == 0xFFFF || (opc == 0x000F && prefix_len + 1 >= fetched)) {
         dec->byte_count = 0;
         return;
     }
@@ -684,12 +709,12 @@ inline void cpu_decode_instruction(
     const uint8_t repeat_prefix = peek_repeat_prefix(buf, prefix_len);
     const uint8_t mandatory_prefix = peek_mandatory_prefix(buf, prefix_len);
 
-    // Replicates cpu_step_with_prefetch's REX.B detection.
+    // Per Intel SDM Vol. 2A §2.2.1, a REX prefix is only active when it
+    // immediately precedes the opcode (any subsequent legacy prefix invalidates it).
     uint8_t last_rex_prefix = 0;
-    for (int i = 0; i < prefix_len; i++) {
-        if (cpu_allows_rex_prefix(ctx) && buf[i] >= 0x40 && buf[i] <= 0x4F) {
-            last_rex_prefix = buf[i];
-        }
+    if (prefix_len > 0 && cpu_allows_rex_prefix(ctx) &&
+        buf[prefix_len - 1] >= 0x40 && buf[prefix_len - 1] <= 0x4F) {
+        last_rex_prefix = buf[prefix_len - 1];
     }
     const bool rex_b_prefix = (last_rex_prefix & 0x01) != 0;
 
@@ -740,16 +765,27 @@ inline void cpu_decode_instruction(
     // tightest possible loop on hot return paths).
     if (opc == 0x00C3) {
         int near_ret_prefix_len = 0;
-        const int operand_size = decode_near_ret_operand_size(ctx, buf, fetched, &near_ret_prefix_len);
+        bool has_lock = false;
+        const int operand_size = decode_near_ret_operand_size(ctx, buf, fetched, &near_ret_prefix_len, &has_lock);
+        if (has_lock) {
+            dec->flags |= DECODED_FLAG_UD;
+            return;
+        }
         cpu_decoder_set_inline_ret(dec, (uint8_t)near_ret_prefix_len, operand_size, 0, false);
         return;
     }
     if (opc == 0x00C2) {
         int near_ret_prefix_len = 0;
-        const int operand_size = decode_near_ret_operand_size(ctx, buf, fetched, &near_ret_prefix_len);
-        if (fetched < near_ret_prefix_len + 3) {
-            // Not enough bytes; signal as UD rather than executing partial.
+        bool has_lock = false;
+        const int operand_size = decode_near_ret_operand_size(ctx, buf, fetched, &near_ret_prefix_len, &has_lock);
+        if (has_lock) {
             dec->flags |= DECODED_FLAG_UD;
+            return;
+        }
+        if (fetched < near_ret_prefix_len + 3) {
+            // Truncated imm16: signal truncation so caller promotes cross-page
+            // #PF or raises #GP(0) when >15 bytes.
+            dec->byte_count = 0;
             return;
         }
         const uint16_t imm16 = (uint16_t)buf[near_ret_prefix_len + 1] |
@@ -796,36 +832,49 @@ inline void cpu_decode_instruction(
     }
 
     // Pre-compute group /reg fields once per decode so the lookups below
-    // remain O(1).
+    // remain O(1). Only inspect 1-byte opcodes (opc <= 0x00FF) so 2-byte
+    // 0x0F xx opcodes never collide with 1-byte group encodings.
     uint8_t group_reg = 0xFF;
     uint8_t group3_reg = 0xFF;
     uint8_t fe_reg = 0xFF;
     uint8_t ff_reg = 0xFF;
     uint8_t group2_reg = 0xFF;
-    if (raw_opc == 0x80 || raw_opc == 0x81 || raw_opc == 0x83) {
-        group_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
-    }
-    if (raw_opc == 0xF6 || raw_opc == 0xF7) {
-        group3_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
-    }
-    if (raw_opc == 0xFE) {
-        fe_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
-    }
-    if (raw_opc == 0xFF) {
-        ff_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
-        // Override branch flag: only the indirect call/jmp variants are
-        // branches, not INC/DEC/PUSH r/m.
-        const bool is_branch_ff = (ff_reg == 2 || ff_reg == 3 || ff_reg == 4 || ff_reg == 5);
-        if (is_branch_ff) {
-            dec->flags |= DECODED_FLAG_BRANCH;
+    if ((opc & 0xFF00u) == 0u) {
+        if (raw_opc == 0x80 || raw_opc == 0x81 || raw_opc == 0x82 || raw_opc == 0x83) {
+            if (fetched <= prefix_len + 1) { dec->byte_count = 0; return; }
+            group_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
         }
-        else {
-            dec->flags = (uint16_t)(dec->flags & ~(uint16_t)DECODED_FLAG_BRANCH);
+        if (raw_opc == 0xF6 || raw_opc == 0xF7) {
+            if (fetched <= prefix_len + 1) { dec->byte_count = 0; return; }
+            group3_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
+        }
+        if (raw_opc == 0xFE) {
+            if (fetched <= prefix_len + 1) { dec->byte_count = 0; return; }
+            fe_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
+        }
+        if (raw_opc == 0xFF) {
+            if (fetched <= prefix_len + 1) { dec->byte_count = 0; return; }
+            ff_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
+            // Override branch flag: only the indirect call/jmp variants are
+            // branches, not INC/DEC/PUSH r/m.
+            const bool is_branch_ff = (ff_reg == 2 || ff_reg == 3 || ff_reg == 4 || ff_reg == 5);
+            if (is_branch_ff) {
+                dec->flags |= DECODED_FLAG_BRANCH;
+            }
+            else {
+                dec->flags = (uint16_t)(dec->flags & ~(uint16_t)DECODED_FLAG_BRANCH);
+            }
+        }
+        if (raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
+            raw_opc == 0xC0 || raw_opc == 0xC1) {
+            if (fetched <= prefix_len + 1) { dec->byte_count = 0; return; }
+            group2_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
         }
     }
-    if (raw_opc == 0xD0 || raw_opc == 0xD1 || raw_opc == 0xD2 || raw_opc == 0xD3 ||
-        raw_opc == 0xC0 || raw_opc == 0xC1) {
-        group2_reg = peek_modrm_reg_field(buf, fetched, prefix_len, 1);
+    else if ((opc == 0x0F00 || opc == 0x0F01 || opc == 0x0F1E || opc == 0x0F38 || opc == 0x0F3A) &&
+             fetched <= prefix_len + 2) {
+        dec->byte_count = 0;
+        return;
     }
 
     DecodedExecuteFn handler = NULL;
@@ -1040,10 +1089,10 @@ inline void cpu_decode_instruction(
             dec->length = dec->escape_length;
             return;
         }
-        else if (is_endbr_instruction(buf, (size_t)fetched)) {
+        else if (opc == 0x0F1E && is_endbr_instruction(buf, (size_t)fetched, cpu_is_64bit_code(ctx))) {
             handler = execute_endbr;
         }
-        else if (is_rdssp_instruction(buf, (size_t)fetched)) {
+        else if (opc == 0x0F1E && is_rdssp_instruction(buf, (size_t)fetched, NULL, NULL, cpu_is_64bit_code(ctx))) {
             handler = execute_rdssp;
         }
         else if (opc == 0x0F1E && (prefix_len + 2) < fetched) {
@@ -1053,8 +1102,15 @@ inline void cpu_decode_instruction(
                 dec->flags |= DECODED_FLAG_UD;
                 return;
             }
-            // 0x0F 0x1E NOP-like form, no handler dispatched in legacy path.
-            handler = NULL;
+            // Standard hintable multi-byte NOP (0x0F 0x1E /r).
+            handler = execute_nop;
+        }
+        else if (opc == 0x0F1F) {
+            handler = execute_nop;
+        }
+        else if ((opc & 0xFF00u) != 0u) {
+            dec->flags |= DECODED_FLAG_UD;
+            return;
         }
         else if (raw_opc == 0xFA || raw_opc == 0xFB) {
             handler = execute_system_cli_sti;
@@ -1084,9 +1140,6 @@ inline void cpu_decode_instruction(
         }
         else if (raw_opc == 0x90 && repeat_prefix == 0xF3 && !rex_b_prefix) {
             handler = execute_pause;
-        }
-        else if (opc == 0x0F1F) {
-            handler = execute_nop;
         }
         else if (raw_opc == 0x90 && repeat_prefix == 0x00 && !rex_b_prefix) {
             handler = execute_nop;
@@ -1239,8 +1292,7 @@ inline void cpu_decode_instruction(
     // Only set the flag when no other side-channel forces us to keep the
     // scalar snapshot (UD / BP / vector dispatch handle their own state).
     if ((dec->flags & (DECODED_FLAG_UD | DECODED_FLAG_BP | DECODED_FLAG_TOUCHES_VECTOR | DECODED_FLAG_INLINE_RET)) == 0) {
-        if (handler == execute_inc ||
-            cpu_decoder_classify_no_fault(buf, fetched, prefix_len, opc,
+        if (cpu_decoder_classify_no_fault(buf, fetched, prefix_len, opc,
                 group_reg, group3_reg, fe_reg, ff_reg, group2_reg)) {
             dec->flags |= DECODED_FLAG_NO_FAULT;
         }

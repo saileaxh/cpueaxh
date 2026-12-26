@@ -1,6 +1,6 @@
 // instrusments/rdssp.hpp - RDSSPD/RDSSPQ instruction implementation
 
-inline bool probe_rdssp_instruction(const uint8_t* code, size_t code_size, bool* is_64bit = NULL, uint32_t* instruction_size = NULL) {
+inline bool probe_rdssp_instruction(const uint8_t* code, size_t code_size, bool* is_64bit = NULL, uint32_t* instruction_size = NULL, bool allow_rex = true) {
     if (!code) {
         return false;
     }
@@ -17,7 +17,7 @@ inline bool probe_rdssp_instruction(const uint8_t* code, size_t code_size, bool*
             prefix == 0x64 || prefix == 0x65 || prefix == 0xF2) {
             offset++;
         }
-        else if (prefix >= 0x40 && prefix <= 0x4F) {
+        else if (allow_rex && prefix >= 0x40 && prefix <= 0x4F) {
             rex_w = ((prefix >> 3) & 1) != 0;
             offset++;
         }
@@ -79,26 +79,26 @@ inline bool decode_rdssp_common(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0xF3) {
             has_f3_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -131,8 +131,8 @@ inline bool decode_rdssp_common(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     return !cpu_has_exception(ctx);
 }
 
-bool is_rdssp_instruction(const uint8_t* code, size_t code_size, bool* is_64bit = NULL, uint32_t* instruction_size = NULL) {
-    return probe_rdssp_instruction(code, code_size, is_64bit, instruction_size);
+bool is_rdssp_instruction(const uint8_t* code, size_t code_size, bool* is_64bit = NULL, uint32_t* instruction_size = NULL, bool allow_rex = true) {
+    return probe_rdssp_instruction(code, code_size, is_64bit, instruction_size, allow_rex);
 }
 
 inline DecodedInstruction decode_rdssp_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
@@ -152,7 +152,7 @@ inline void execute_rdssp(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     }
 
     uint32_t instruction_size = 0;
-    if (!probe_rdssp_instruction(code, code_size, NULL, &instruction_size)) {
+    if (!probe_rdssp_instruction(code, code_size, NULL, &instruction_size, cpu_is_64bit_code(ctx))) {
         raise_ud_ctx(ctx);
         return;
     }

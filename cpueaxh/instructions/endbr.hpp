@@ -1,6 +1,6 @@
 // instrusments/endbr.hpp - ENDBR32/ENDBR64 instruction implementation
 
-inline bool probe_endbr_instruction(const uint8_t* code, size_t code_size) {
+inline bool probe_endbr_instruction(const uint8_t* code, size_t code_size, bool allow_rex = true) {
     if (!code) {
         return false;
     }
@@ -12,7 +12,7 @@ inline bool probe_endbr_instruction(const uint8_t* code, size_t code_size) {
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0x67 ||
-            (prefix >= 0x40 && prefix <= 0x4F) ||
+            (allow_rex && prefix >= 0x40 && prefix <= 0x4F) ||
             prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
             prefix == 0x64 || prefix == 0x65 || prefix == 0xF2) {
             offset++;
@@ -61,26 +61,26 @@ inline bool decode_endbr_common(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0xF3) {
             has_f3_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -109,8 +109,8 @@ inline bool decode_endbr_common(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     return !cpu_has_exception(ctx);
 }
 
-inline bool is_endbr_instruction(const uint8_t* code, size_t code_size) {
-    return probe_endbr_instruction(code, code_size);
+inline bool is_endbr_instruction(const uint8_t* code, size_t code_size, bool allow_rex = true) {
+    return probe_endbr_instruction(code, code_size, allow_rex);
 }
 
 inline DecodedInstruction decode_endbr_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
@@ -129,7 +129,8 @@ inline void execute_endbr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         return;
     }
 
-    if (!probe_endbr_instruction(code, code_size)) {
+    const bool allow_rex = cpu_is_64bit_code(ctx);
+    if (!probe_endbr_instruction(code, code_size, allow_rex)) {
         raise_ud_ctx(ctx);
         return;
     }
@@ -138,7 +139,7 @@ inline void execute_endbr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0x67 ||
-            (prefix >= 0x40 && prefix <= 0x4F) ||
+            (allow_rex && prefix >= 0x40 && prefix <= 0x4F) ||
             prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
             prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
             offset++;

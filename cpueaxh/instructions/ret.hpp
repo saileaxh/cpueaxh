@@ -2,7 +2,7 @@
 
 int decode_ret_far_operand_size(CPU_CONTEXT* ctx) {
     if (cpu_is_64bit_code(ctx)) {
-        return ctx->operand_size_override ? 16 : 64;
+        return ctx->rex_w ? 64 : (ctx->operand_size_override ? 16 : 32);
     }
     return ctx->operand_size_override ? 16 : 32;
 }
@@ -81,22 +81,22 @@ DecodedInstruction decode_ret_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -208,22 +208,22 @@ DecodedInstruction decode_iret_instruction(CPU_CONTEXT* ctx, uint8_t* code, size
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -263,31 +263,18 @@ void execute_iret(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     uint16_t new_ss = 0;
     uint64_t stack_values[5] = {};
     uint64_t stack_after_pops = 0;
-    if (inst.operand_size == 64) {
-        if (!peek_stack_values(ctx, 8, 5, stack_values, &stack_after_pops)) {
-            return;
-        }
-        new_rip = stack_values[0];
-        new_selector = (uint16_t)stack_values[1];
-        new_rflags = stack_values[2];
+    const bool in_64bit_mode = cpu_is_64bit_code(ctx);
+    const size_t slot_bytes = (inst.operand_size == 64) ? 8 : ((inst.operand_size == 32) ? 4 : 2);
+    const size_t slot_count = in_64bit_mode ? 5 : 3;
+    if (!peek_stack_values(ctx, slot_bytes, slot_count, stack_values, &stack_after_pops)) {
+        return;
+    }
+    new_rip = stack_values[0];
+    new_selector = (uint16_t)stack_values[1];
+    new_rflags = stack_values[2];
+    if (in_64bit_mode) {
         new_rsp = stack_values[3];
         new_ss = (uint16_t)stack_values[4];
-    }
-    else if (inst.operand_size == 32) {
-        if (!peek_stack_values(ctx, 4, 3, stack_values, &stack_after_pops)) {
-            return;
-        }
-        new_rip = stack_values[0];
-        new_selector = (uint16_t)stack_values[1];
-        new_rflags = stack_values[2];
-    }
-    else {
-        if (!peek_stack_values(ctx, 2, 3, stack_values, &stack_after_pops)) {
-            return;
-        }
-        new_rip = stack_values[0];
-        new_selector = (uint16_t)stack_values[1];
-        new_rflags = stack_values[2];
     }
 
     SegmentDescriptor new_desc = {};
@@ -300,21 +287,46 @@ void execute_iret(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         return;
     }
 
+    SegmentDescriptor ss_desc = {};
+    const bool load_ss_desc = in_64bit_mode && !is_null_selector(new_ss);
+    if (load_ss_desc) {
+        ss_desc = load_descriptor_from_table(ctx, new_ss);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+    }
+
     ctx->cs.selector = (new_selector & 0xFFFC) | ctx->cpl;
     ctx->cs.descriptor = new_desc;
-    ctx->rflags = new_rflags;
+    {
+        uint64_t writable_mask = (inst.operand_size == 16)
+            ? 0x0000000000007FD5ULL
+            : 0x00000000003F7FD5ULL;
+        const uint64_t iopl = (ctx->rflags >> 12) & 0x3ULL;
+        if (ctx->cpl != 0) {
+            writable_mask &= ~0x0000000000003000ULL; // IOPL
+            if ((uint64_t)ctx->cpl > iopl) {
+                writable_mask &= ~0x0000000000000200ULL; // IF
+            }
+            writable_mask &= ~0x0000000000180000ULL; // VIF, VIP
+        }
+        ctx->rflags = (((ctx->rflags & ~writable_mask) | (new_rflags & writable_mask)) & 0x00000000003FFFFFULL) | 2ULL;
+    }
     ctx->cached_mode_key_valid = 0;
-    if (target_operand_size == 16) {
+    if (in_64bit_mode) {
+        if (load_ss_desc) {
+            ctx->ss.descriptor = ss_desc;
+        }
+        ctx->ss.selector = new_ss;
+        ctx->regs[REG_RSP] = new_rsp;
+        ctx->rip = (target_operand_size == 64) ? new_rip : cpu_mask_code_offset(new_rip, target_operand_size);
+    }
+    else if (target_operand_size == 16) {
         cpu_set_stack_pointer_value(ctx, inst.address_size, stack_after_pops);
         ctx->rip = cpu_mask_code_offset(new_rip, 16);
     }
-    else if (target_operand_size == 32) {
+    else {
         cpu_set_stack_pointer_value(ctx, inst.address_size, stack_after_pops);
         ctx->rip = cpu_mask_code_offset(new_rip, 32);
-    }
-    else {
-        ctx->rip = new_rip;
-        ctx->regs[REG_RSP] = new_rsp;
-        ctx->ss.selector = new_ss;
     }
 }

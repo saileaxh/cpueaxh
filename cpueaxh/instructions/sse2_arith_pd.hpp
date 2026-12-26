@@ -37,7 +37,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -97,28 +97,33 @@ DecodedInstruction decode_sse2_arith_pd_instruction(CPU_CONTEXT* ctx, uint8_t* c
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3) {
-            if (*mandatory_prefix == 0 || *mandatory_prefix == prefix) {
-                *mandatory_prefix = prefix;
+            if (prefix == 0xF2 || prefix == 0xF3) {
+                if (*mandatory_prefix == 0 || *mandatory_prefix == 0x66 || *mandatory_prefix == prefix) {
+                    *mandatory_prefix = prefix;
+                }
+                else {
+                    has_unsupported_simd_prefix = true;
+                }
             }
-            else {
-                has_unsupported_simd_prefix = true;
+            else if (*mandatory_prefix == 0) {
+                *mandatory_prefix = 0x66;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -190,22 +195,38 @@ uint64_t sse2_arith_pd_double_to_bits(double value) {
 double apply_sse2_arith_pd_scalar(CPU_CONTEXT* ctx, uint8_t opcode, double lhs, double rhs) {
     // Use SSE2 scalar intrinsics directly so the host compiler never swaps
     // commutative operands under /O2, preserving exact x86 SNaN/QNaN payload
-    // propagation order (src1 vs src2).
+    // propagation order (src1 vs src2), and honor guest MXCSR rounding mode.
+    const unsigned int old_rm = _MM_GET_ROUNDING_MODE();
+    unsigned int new_rm = _MM_ROUND_NEAREST;
+    switch ((ctx->mxcsr >> 13) & 0x03u) {
+    case 1u: new_rm = _MM_ROUND_DOWN; break;
+    case 2u: new_rm = _MM_ROUND_UP; break;
+    case 3u: new_rm = _MM_ROUND_TOWARD_ZERO; break;
+    default: new_rm = _MM_ROUND_NEAREST; break;
+    }
+    _MM_SET_ROUNDING_MODE(new_rm);
     const __m128d a = _mm_set_sd(lhs);
     const __m128d b = _mm_set_sd(rhs);
+    double out = 0.0;
     switch (opcode) {
-    case 0x58: return _mm_cvtsd_f64(_mm_add_sd(a, b));
-    case 0x59: return _mm_cvtsd_f64(_mm_mul_sd(a, b));
-    case 0x5C: return _mm_cvtsd_f64(_mm_sub_sd(a, b));
-    case 0x5E: return _mm_cvtsd_f64(_mm_div_sd(a, b));
-    default: raise_ud_ctx(ctx); return 0.0;
+    case 0x58: out = _mm_cvtsd_f64(_mm_add_sd(a, b)); break;
+    case 0x59: out = _mm_cvtsd_f64(_mm_mul_sd(a, b)); break;
+    case 0x5C: out = _mm_cvtsd_f64(_mm_sub_sd(a, b)); break;
+    case 0x5E: out = _mm_cvtsd_f64(_mm_div_sd(a, b)); break;
+    default: _MM_SET_ROUNDING_MODE(old_rm); raise_ud_ctx(ctx); return 0.0;
     }
+    _MM_SET_ROUNDING_MODE(old_rm);
+    return out;
 }
 
 XMMRegister read_sse2_arith_pd_packed_source(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     uint8_t mod = (inst->modrm >> 6) & 0x03;
     if (mod == 3) {
         return get_xmm128(ctx, decode_sse2_arith_pd_xmm_rm_index(ctx, inst->modrm));
+    }
+    if ((inst->mem_address & 0x0FULL) != 0ULL) {
+        raise_gp_ctx(ctx, 0);
+        return XMMRegister{};
     }
 
     return read_xmm_memory(ctx, inst->mem_address);
@@ -229,13 +250,18 @@ inline void execute_sse2_arith_pd_with_decoded(CPU_CONTEXT* ctx, const DecodedIn
     if (mandatory_prefix == 0xF2) {
         XMMRegister result = lhs;
         double lhs0 = sse2_arith_pd_bits_to_double(lhs.low);
-        double rhs0 = sse2_arith_pd_bits_to_double(read_sse2_arith_pd_scalar_source_bits(ctx, &inst));
+        uint64_t rhs0_bits = read_sse2_arith_pd_scalar_source_bits(ctx, &inst);
+        if (cpu_has_exception(ctx)) return;
+        double rhs0 = sse2_arith_pd_bits_to_double(rhs0_bits);
         result.low = sse2_arith_pd_double_to_bits(apply_sse2_arith_pd_scalar(ctx, inst.opcode, lhs0, rhs0));
-        set_xmm128(ctx, dest, result);
+        if (!cpu_has_exception(ctx)) {
+            set_xmm128(ctx, dest, result);
+        }
         return;
     }
 
     XMMRegister rhs = read_sse2_arith_pd_packed_source(ctx, &inst);
+    if (cpu_has_exception(ctx)) return;
     XMMRegister result = {};
     for (int lane = 0; lane < 2; lane++) {
         double lhs_lane = sse2_arith_pd_bits_to_double(get_sse2_arith_pd_lane_bits(lhs, lane));
@@ -243,7 +269,9 @@ inline void execute_sse2_arith_pd_with_decoded(CPU_CONTEXT* ctx, const DecodedIn
         set_sse2_arith_pd_lane_bits(&result, lane, sse2_arith_pd_double_to_bits(apply_sse2_arith_pd_scalar(ctx, inst.opcode, lhs_lane, rhs_lane)));
     }
 
-    set_xmm128(ctx, dest, result);
+    if (!cpu_has_exception(ctx)) {
+        set_xmm128(ctx, dest, result);
+    }
 }
 
 inline DecodedInstruction decode_sse2_arith_pd_instruction_no_aux(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {

@@ -41,22 +41,22 @@ static inline DecodedInstruction decode_pinsr_instruction(CPU_CONTEXT* ctx, uint
             if (prefix == 0x66) {
                 ctx->operand_size_override = true;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -112,7 +112,7 @@ static inline DecodedInstruction decode_pinsr_instruction(CPU_CONTEXT* ctx, uint
 
 static inline uint8_t read_pinsr_source_byte(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     if (((inst->modrm >> 6) & 0x03) == 0x03) {
-        return get_reg8(ctx, decode_movdq_gpr_rm_index(ctx, inst->modrm));
+        return (uint8_t)get_reg32(ctx, decode_movdq_gpr_rm_index(ctx, inst->modrm));
     }
     return read_memory_byte(ctx, inst->mem_address);
 }
@@ -134,16 +134,22 @@ static inline uint64_t read_pinsr_source_qword(CPU_CONTEXT* ctx, const DecodedIn
 static inline void execute_pinsr_common(CPU_CONTEXT* ctx, const DecodedInstruction* inst, XMMRegister base, bool use_qword) {
     const uint8_t imm8 = (uint8_t)inst->immediate;
     if (inst->opcode == 0x20) {
-        set_xmm128(ctx, decode_movdq_xmm_reg_index(ctx, inst->modrm), apply_avx_pinsrb128(base, read_pinsr_source_byte(ctx, inst), imm8));
+        uint8_t val = read_pinsr_source_byte(ctx, inst);
+        if (cpu_has_exception(ctx)) return;
+        set_xmm128(ctx, decode_movdq_xmm_reg_index(ctx, inst->modrm), apply_avx_pinsrb128(base, val, imm8));
         return;
     }
 
     if (use_qword) {
-        set_xmm128(ctx, decode_movdq_xmm_reg_index(ctx, inst->modrm), apply_avx_pinsrq128(base, read_pinsr_source_qword(ctx, inst), imm8));
+        uint64_t val = read_pinsr_source_qword(ctx, inst);
+        if (cpu_has_exception(ctx)) return;
+        set_xmm128(ctx, decode_movdq_xmm_reg_index(ctx, inst->modrm), apply_avx_pinsrq128(base, val, imm8));
         return;
     }
 
-    set_xmm128(ctx, decode_movdq_xmm_reg_index(ctx, inst->modrm), apply_avx_pinsrd128(base, read_pinsr_source_dword(ctx, inst), imm8));
+    uint32_t val = read_pinsr_source_dword(ctx, inst);
+    if (cpu_has_exception(ctx)) return;
+    set_xmm128(ctx, decode_movdq_xmm_reg_index(ctx, inst->modrm), apply_avx_pinsrd128(base, val, imm8));
 }
 
 static inline void execute_pinsr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
@@ -187,6 +193,10 @@ static inline void execute_evex_pinsr(CPU_CONTEXT* ctx, uint8_t* code, size_t co
         return;
     }
 
+    if (opcode == 0x22 && ctx->rex_w && !ctx->cs.descriptor.long_mode) {
+        raise_ud_ctx(ctx);
+        return;
+    }
     const bool use_qword = opcode == 0x22 && ctx->cs.descriptor.long_mode && ctx->rex_w;
     execute_pinsr_common(ctx, &inst, get_xmm128(ctx, info.source1), use_qword);
     if (cpu_has_exception(ctx)) {

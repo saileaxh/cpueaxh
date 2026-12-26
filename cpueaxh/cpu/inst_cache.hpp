@@ -184,6 +184,28 @@ inline bool cpu_resolve_exec_code_tag(
     uint64_t* out_version)
 {
     if (!mgr->paging_enabled) {
+        if (cpl == 3u) {
+            // Cross-page instructions in the last 14 bytes may span into a
+            // supervisor-only next page; force cold fetch to validate both pages.
+            if ((rip & (CPUEAXH_PAGE_SIZE - 1)) > (CPUEAXH_PAGE_SIZE - 15ULL)) {
+                return false;
+            }
+            const uint64_t page_base = rip & CPUEAXH_PAGE_MASK;
+            MM_PAGE_CACHE_ENTRY* e = &mgr->page_cache[mm_cache_slot(rip)];
+            if (!(e->valid && e->page_base == page_base)) {
+                MM_ACCESS_INFO info = {};
+                if (!mm_query(mgr, rip, &info, false) || !info.mapped) {
+                    return false;
+                }
+                e = &mgr->page_cache[mm_cache_slot(rip)];
+                if (!(e->valid && e->page_base == page_base)) {
+                    return false;
+                }
+            }
+            if ((e->perms & MM_PROT_EXEC) == 0 || (e->cpu_attrs & MM_CPU_ATTR_USER) == 0) {
+                return false;
+            }
+        }
         *out_phys_tag = rip;
         *out_version  = mm_get_page_code_version(mgr, rip);
         return true;
@@ -208,11 +230,12 @@ inline bool cpu_resolve_exec_code_tag(
         return false;
     }
     uint64_t phys_tag = e->phys_page_base | (rip & (CPUEAXH_PAGE_SIZE - 1));
-    const uint64_t ver = mm_get_page_code_version(mgr, phys_tag);
+    uint64_t ver = mm_get_page_code_version(mgr, phys_tag);
 
     // If an instruction starts in the last 14 bytes of a 4KB page, it may span
     // into the next virtual page: bind the next virtual page's physical mapping
-    // into phys_tag so cross-page instructions cannot alias across CR3s.
+    // and its code version into (phys_tag, ver) so cross-page instructions
+    // cannot alias across CR3s or miss SMC writes to an alias of PA2.
     if ((rip & (CPUEAXH_PAGE_SIZE - 1)) > (CPUEAXH_PAGE_SIZE - 15ULL)) {
         const uint64_t next_va = page_base + CPUEAXH_PAGE_SIZE;
         if (check_canonical && ((uint64_t)((int64_t)(next_va << 16) >> 16) != next_va)) {
@@ -234,6 +257,9 @@ inline bool cpu_resolve_exec_code_tag(
             return false;
         }
         phys_tag ^= ((ne->phys_page_base >> 12) << 44) | (1ULL << 63);
+        const uint64_t next_ver = mm_get_page_code_version(mgr, ne->phys_page_base);
+        ver ^= (next_ver * 0x9E3779B97F4A7C15ULL) ^ (next_ver >> 17);
+        mm_mark_phys_page_executed(mgr, ne->phys_page_base);
     }
 
     *out_phys_tag = phys_tag;
@@ -276,6 +302,7 @@ inline InstCacheEntry* cpu_inst_cache_lookup(
             ver == mgr->smc_last_new_ver &&
             len != 0 &&
             ((phys_tag & (1ULL << 63)) == 0) &&
+            (((phys_tag ^ mgr->smc_last_phys_start) & CPUEAXH_PAGE_MASK) == 0) &&
             (((phys_tag ^ (phys_tag + len - 1ULL)) & CPUEAXH_PAGE_MASK) == 0) &&
             (phys_tag + len <= mgr->smc_last_phys_start || phys_tag >= mgr->smc_last_phys_end));
         if (!survived) {
@@ -285,6 +312,7 @@ inline InstCacheEntry* cpu_inst_cache_lookup(
             return NULL;
         }
         slot->version = ver;
+        mm_mark_phys_page_executed(mgr, phys_tag);
     }
 #if defined(CPUEAXH_INST_CACHE_STATS)
     cache->hits++;

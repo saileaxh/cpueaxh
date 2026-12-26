@@ -12,7 +12,8 @@ struct BasicBlockCache;
 
 #define CPU_ACTIVE_ESCAPE_BIT (1u << 16)
 #define CPU_CODE_FETCH_HOOKS_MASK \
-    ((1u << CPUEAXH_HOOK_CODE_PRE) | (1u << CPUEAXH_HOOK_CODE_POST) | (1u << CPUEAXH_HOOK_MEM_FETCH))
+    ((1u << CPUEAXH_HOOK_CODE_PRE) | (1u << CPUEAXH_HOOK_CODE_POST) | (1u << CPUEAXH_HOOK_MEM_FETCH) | \
+     (1u << CPUEAXH_HOOK_MEM_FETCH_UNMAPPED) | (1u << CPUEAXH_HOOK_MEM_FETCH_PROT))
 #define CPU_MEM_CALLBACK_HOOKS_MASK \
     ((1u << CPUEAXH_HOOK_MEM_READ) | (1u << CPUEAXH_HOOK_MEM_WRITE) | \
      (1u << CPUEAXH_HOOK_MEM_READ_UNMAPPED) | (1u << CPUEAXH_HOOK_MEM_WRITE_UNMAPPED) | \
@@ -117,6 +118,7 @@ struct SegmentDescriptor {
     bool granularity;
     bool db;
     bool long_mode;
+    bool is_code_or_data;
 };
 
 struct SegmentRegister {
@@ -240,6 +242,8 @@ struct CPU_CONTEXT {
     uint8_t  fast_tlb_pad[7];
     CpuFastTlbEntry fast_tlb_r[CPU_FAST_TLB_SIZE];
     CpuFastTlbEntry fast_tlb_w[CPU_FAST_TLB_SIZE];
+    uint16_t ldtr_selector;
+    uint8_t  x87_mmx_active;
 };
 
 inline uint16_t cpu_x87_default_control_word() {
@@ -266,6 +270,7 @@ inline void cpu_reset_x87_state(CPU_CONTEXT* ctx) {
     ctx->x87_instruction_pointer = 0;
     ctx->x87_data_pointer = 0;
     ctx->x87_pending_exception = false;
+    ctx->x87_mmx_active = 0;
 }
 
 inline int cpu_effective_segment_override_or_default(const CPU_CONTEXT* ctx, int default_segment) {
@@ -559,6 +564,15 @@ inline bool cpu_allows_rex_prefix(const CPU_CONTEXT* ctx) {
     return cpu_is_64bit_code(ctx);
 }
 
+inline void cpu_clear_rex_prefix(CPU_CONTEXT* ctx) {
+    if (!ctx) return;
+    ctx->rex_present = false;
+    ctx->rex_w = false;
+    ctx->rex_r = false;
+    ctx->rex_x = false;
+    ctx->rex_b = false;
+}
+
 inline bool cpu_uses_flat_segment_bases(const CPU_CONTEXT* ctx) {
     return cpu_is_64bit_code(ctx);
 }
@@ -580,6 +594,9 @@ inline int cpu_default_address_size(const CPU_CONTEXT* ctx) {
 inline int cpu_default_operand_size(const CPU_CONTEXT* ctx) {
     if (!ctx) {
         return 16;
+    }
+    if (cpu_is_64bit_code(ctx)) {
+        return 32;
     }
     return ctx->cs.descriptor.db ? 32 : 16;
 }
@@ -648,6 +665,18 @@ inline uint64_t cpu_segment_base_for_addressing(const CPU_CONTEXT* ctx, int segm
     }
 
     return seg->descriptor.base;
+}
+
+inline uint64_t cpu_stack_linear_address(const CPU_CONTEXT* ctx, uint64_t offset, int stack_addr_size) {
+    if (stack_addr_size == 64) {
+        return offset;
+    }
+    uint64_t addr = (stack_addr_size == 32) ? (offset & 0xFFFFFFFFULL) : (offset & 0xFFFFULL);
+    addr += cpu_segment_base_for_addressing(ctx, SEG_SS);
+    if (!ctx->cs.descriptor.long_mode) {
+        addr &= 0xFFFFFFFFULL;
+    }
+    return addr;
 }
 
 inline void cpu_raise_noncanonical_address(CPU_CONTEXT* ctx, int segment_index) {

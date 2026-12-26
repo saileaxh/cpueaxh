@@ -103,7 +103,12 @@ uint64_t decrement_loop_count(CPU_CONTEXT* ctx, int addr_size) {
     if (addr_size == 32) {
         uint32_t ecx = (uint32_t)ctx->regs[REG_RCX];
         ecx--;
-        ctx->regs[REG_RCX] = (ctx->regs[REG_RCX] & ~0xFFFFFFFFULL) | ecx;
+        if (cpu_is_64bit_code(ctx)) {
+            ctx->regs[REG_RCX] = (uint64_t)ecx;
+        }
+        else {
+            ctx->regs[REG_RCX] = (ctx->regs[REG_RCX] & ~0xFFFFFFFFULL) | ecx;
+        }
         return ecx;
     }
 
@@ -145,11 +150,11 @@ void execute_jcc(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             rex_w = ctx->rex_w;
@@ -158,11 +163,11 @@ void execute_jcc(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
         else if (prefix == 0xF0) {
             // LOCK prefix is #UD for Jcc
             raise_ud_ctx(ctx);
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
             prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;

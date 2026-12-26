@@ -32,11 +32,25 @@ void write_movsxd_reg_operand(CPU_CONTEXT* ctx, uint8_t modrm, int64_t value) {
     set_reg64(ctx, reg, (uint64_t)value);
 }
 
-void movsxd_r64_rm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_t mem_addr) {
-    (void)sib;
-    (void)disp;
-    int32_t value = (int32_t)read_movsxd_rm_operand(ctx, modrm, mem_addr);
-    write_movsxd_reg_operand(ctx, modrm, value);
+void movsxd_r_rm(CPU_CONTEXT* ctx, uint8_t modrm, int operand_size, uint64_t mem_addr) {
+    uint8_t mod = (modrm >> 6) & 0x03;
+    int reg = decode_movsxd_reg_index(ctx, modrm);
+    int rm = decode_movsxd_rm_index(ctx, modrm);
+    if (operand_size == 64) {
+        int32_t value = (int32_t)read_movsxd_rm_operand(ctx, modrm, mem_addr);
+        if (cpu_has_exception(ctx)) return;
+        set_reg64(ctx, reg, (uint64_t)(int64_t)value);
+    }
+    else if (operand_size == 32) {
+        uint32_t value = (mod == 3) ? get_reg32(ctx, rm) : read_memory_dword(ctx, mem_addr);
+        if (cpu_has_exception(ctx)) return;
+        set_reg32(ctx, reg, value);
+    }
+    else {
+        uint16_t value = (mod == 3) ? get_reg16(ctx, rm) : read_memory_word(ctx, mem_addr);
+        if (cpu_has_exception(ctx)) return;
+        set_reg16(ctx, reg, value);
+    }
 }
 
 void decode_modrm_movsxd(CPU_CONTEXT* ctx, DecodedInstruction* inst, uint8_t* code, size_t code_size, size_t* offset, bool has_lock_prefix) {
@@ -60,7 +74,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -122,11 +136,7 @@ return inst;
         raise_ud_ctx(ctx);
     }
 
-    if (!ctx->rex_w || ctx->operand_size_override) {
-        raise_ud_ctx(ctx);
-    }
-
-    inst.operand_size = 64;
+    inst.operand_size = ctx->rex_w ? 64 : (ctx->operand_size_override ? 16 : 32);
     inst.address_size = ctx->address_size_override ? 32 : 64;
 
     decode_modrm_movsxd(ctx, &inst, code, code_size, &offset, has_lock_prefix);
@@ -138,7 +148,7 @@ return inst;
 
 inline void execute_movsxd_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction* inst_ptr) {
     const DecodedInstruction& inst = *inst_ptr;
-    movsxd_r64_rm32(ctx, inst.modrm, inst.sib, inst.displacement, inst.mem_address);
+    movsxd_r_rm(ctx, inst.modrm, inst.operand_size, inst.mem_address);
 }
 
 void execute_movsxd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {

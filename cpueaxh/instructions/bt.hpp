@@ -276,7 +276,20 @@ void execute_bt_operation(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
             int64_t source_index = sign_extend_bt_source(ctx, read_bt_source_register(ctx, inst->modrm, operand_bits), operand_bits);
             int64_t element_index = floor_div_bt_index(source_index, operand_bits);
             int64_t byte_offset = element_index * (operand_bits / 8);
-            target_address = add_bt_signed_offset(inst->mem_address, byte_offset);
+            const int default_seg = cpu_default_segment_for_memory_operand(ctx, inst->modrm, inst->has_sib, inst->sib, inst->address_size);
+            const int seg_index = cpu_effective_segment_override_or_default(ctx, default_seg);
+            const uint64_t seg_base = cpu_segment_base_for_addressing(ctx, seg_index);
+            uint64_t eff_off = add_bt_signed_offset(inst->mem_address - seg_base, byte_offset);
+            if (inst->address_size == 32) {
+                eff_off &= 0xFFFFFFFFULL;
+            }
+            else if (inst->address_size == 16) {
+                eff_off &= 0xFFFFULL;
+            }
+            target_address = eff_off + seg_base;
+            if (!ctx->cs.descriptor.long_mode) {
+                target_address &= 0xFFFFFFFFULL;
+            }
             bit_index = (unsigned int)((uint64_t)source_index & (uint64_t)(operand_bits - 1));
         }
 
@@ -287,7 +300,6 @@ void execute_bt_operation(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     }
 
     bool carry = ((target_value >> bit_index) & 0x1ULL) != 0;
-    set_flag(ctx, RFLAGS_CF, carry);
 
     if (inst->has_lock_prefix && mod != 3) {
         execute_locked_bt_memory(ctx, operation, target_address, operand_bits, bit_index);
@@ -298,6 +310,7 @@ void execute_bt_operation(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     uint64_t result = target_value;
     switch (operation) {
     case BIT_TEST_OP_BT:
+        set_flag(ctx, RFLAGS_CF, carry);
         return;
     case BIT_TEST_OP_BTS:
         result |= bit_mask;
@@ -310,6 +323,7 @@ void execute_bt_operation(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
         break;
     default:
         raise_ud_ctx(ctx);
+        return;
     }
 
     result &= operand_mask;
@@ -318,6 +332,9 @@ void execute_bt_operation(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     }
     else {
         write_bt_memory_value(ctx, target_address, operand_bits, result);
+    }
+    if (!cpu_has_exception(ctx)) {
+        set_flag(ctx, RFLAGS_CF, carry);
     }
 }
 
@@ -342,7 +359,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -396,22 +413,22 @@ DecodedInstruction decode_bt_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_t
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;

@@ -21,7 +21,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -77,26 +77,26 @@ static DecodedInstruction decode_x87_control_instruction(CPU_CONTEXT* ctx, uint8
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else if (prefix == 0xF2 || prefix == 0xF3) {
             has_rep_prefix = true;
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
             prefix == 0x64 || prefix == 0x65) {
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else {
             break;
@@ -156,10 +156,11 @@ void execute_x87_control(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     const uint8_t reg = (inst.modrm >> 3) & 0x07;
     if (reg == 5) {
-        ctx->x87_control_word = read_memory_word(ctx, inst.mem_address);
+        const uint16_t cw = read_memory_word(ctx, inst.mem_address);
         if (cpu_has_exception(ctx)) {
             return;
         }
+        ctx->x87_control_word = cw;
         cpu_x87_recompute_pending_exception(ctx);
         return;
     }

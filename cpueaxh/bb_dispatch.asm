@@ -1793,15 +1793,21 @@ ALIGN 16
     je    @tr_ret_ok
 @tr_no_until:
 
-    ; Range check: begin > end => wildcard match-all
+    ; Range check matching cpueaxh_range_contains:
+    ;   end == 0 => address >= begin (so (0, 0) matches all)
+    ;   end != 0 => address >= begin && address <= end
     mov   r9, qword ptr [r14 + TFRM_HOOK_BEGIN]
     mov   r10, qword ptr [r14 + TFRM_HOOK_END]
-    cmp   r9, r10
-    ja    @tr_fire_cb
+    test  r10, r10
+    jz    @tr_end_zero
     cmp   r8, r9
     jb    @tr_exec_op
     cmp   r8, r10
     ja    @tr_exec_op
+    jmp   @tr_fire_cb
+@tr_end_zero:
+    cmp   r8, r9
+    jb    @tr_exec_op
 
 @tr_fire_cb:
     mov   rcx, qword ptr [r14 + TFRM_ENGINE]

@@ -61,7 +61,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -121,28 +121,33 @@ DecodedInstruction decode_sse_convert_instruction(CPU_CONTEXT* ctx, uint8_t* cod
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3) {
-            if (*mandatory_prefix == 0 || *mandatory_prefix == prefix) {
-                *mandatory_prefix = prefix;
+            if (prefix == 0xF2 || prefix == 0xF3) {
+                if (*mandatory_prefix == 0 || *mandatory_prefix == 0x66 || *mandatory_prefix == prefix) {
+                    *mandatory_prefix = prefix;
+                }
+                else {
+                    has_unsupported_simd_prefix = true;
+                }
             }
-            else {
-                has_unsupported_simd_prefix = true;
+            else if (*mandatory_prefix == 0) {
+                *mandatory_prefix = 0x66;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -167,12 +172,7 @@ return inst;
         raise_ud_ctx(ctx);
     }
 
-    if (inst.opcode == 0x2C) {
-        if (*mandatory_prefix != 0xF3) {
-            raise_ud_ctx(ctx);
-        }
-    }
-    else if (*mandatory_prefix != 0 && *mandatory_prefix != 0xF3) {
+    if (*mandatory_prefix != 0 && *mandatory_prefix != 0xF3) {
         raise_ud_ctx(ctx);
     }
 
@@ -360,6 +360,7 @@ void sse_convert_write_integer_destination(CPU_CONTEXT* ctx, int dest, int dest_
 }
 
 inline void execute_sse_convert_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction* inst_ptr) {
+    CpuMxcsrRoundingGuard mxcsr_guard(ctx);
     const DecodedInstruction& inst = *inst_ptr;
     const uint8_t mandatory_prefix = inst.mandatory_prefix;
 
@@ -368,6 +369,9 @@ inline void execute_sse_convert_with_decoded(CPU_CONTEXT* ctx, const DecodedInst
             int dest = decode_sse_convert_xmm_reg_index(ctx, inst.modrm);
             int source_bits = ctx->rex_w ? 64 : 32;
             int64_t source_value = sse_convert_read_signed_integer_source(ctx, &inst, source_bits);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
             XMMRegister result = get_xmm128(ctx, dest);
             sse_convert_set_lane_bits(&result, 0, sse_convert_float_to_bits((float)source_value));
             set_xmm128(ctx, dest, result);
@@ -377,6 +381,9 @@ inline void execute_sse_convert_with_decoded(CPU_CONTEXT* ctx, const DecodedInst
         int dest_bits = ctx->rex_w ? 64 : 32;
         int dest = decode_sse_convert_gpr_reg_index(ctx, inst.modrm);
         float source = sse_convert_bits_to_float(sse_convert_read_scalar_float_bits(ctx, &inst));
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         int64_t integer_value = 0;
         bool success = sse_convert_round_float_to_integer(source, dest_bits, inst.opcode == 0x2C, ctx->mxcsr, &integer_value);
         sse_convert_write_integer_destination(ctx, dest, dest_bits, success, integer_value);
@@ -386,6 +393,9 @@ inline void execute_sse_convert_with_decoded(CPU_CONTEXT* ctx, const DecodedInst
     if (inst.opcode == 0x2A) {
         int dest = decode_sse_convert_xmm_reg_index(ctx, inst.modrm);
         uint64_t packed = sse_convert_read_mmx_packed_source(ctx, &inst);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         int32_t lane0 = (int32_t)(packed & 0xFFFFFFFFU);
         int32_t lane1 = (int32_t)(packed >> 32);
         XMMRegister result = get_xmm128(ctx, dest);
@@ -395,15 +405,19 @@ inline void execute_sse_convert_with_decoded(CPU_CONTEXT* ctx, const DecodedInst
         return;
     }
 
-    if (inst.opcode == 0x2D) {
+    if (inst.opcode == 0x2C || inst.opcode == 0x2D) {
         int dest = decode_sse_convert_mm_reg_index(inst.modrm);
         uint64_t packed = sse_convert_read_packed_ps_source(ctx, &inst);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        const bool truncate = (inst.opcode == 0x2C);
         float lane0_source = sse_convert_bits_to_float((uint32_t)(packed & 0xFFFFFFFFU));
         float lane1_source = sse_convert_bits_to_float((uint32_t)(packed >> 32));
         int64_t lane0_value = 0;
         int64_t lane1_value = 0;
-        bool lane0_ok = sse_convert_round_float_to_integer(lane0_source, 32, false, ctx->mxcsr, &lane0_value);
-        bool lane1_ok = sse_convert_round_float_to_integer(lane1_source, 32, false, ctx->mxcsr, &lane1_value);
+        bool lane0_ok = sse_convert_round_float_to_integer(lane0_source, 32, truncate, ctx->mxcsr, &lane0_value);
+        bool lane1_ok = sse_convert_round_float_to_integer(lane1_source, 32, truncate, ctx->mxcsr, &lane1_value);
         uint32_t lane0_bits = lane0_ok ? (uint32_t)((int32_t)lane0_value) : 0x80000000U;
         uint32_t lane1_bits = lane1_ok ? (uint32_t)((int32_t)lane1_value) : 0x80000000U;
         set_mm64(ctx, dest, (uint64_t)lane0_bits | ((uint64_t)lane1_bits << 32));

@@ -71,26 +71,78 @@ inline bool isa_vec_read_mem(CPU_CONTEXT* ctx, uint64_t addr, size_t bytes, uint
     return true;
 }
 
+inline bool isa_vec_masked_read_mem(CPU_CONTEXT* ctx, uint64_t addr, size_t elem, size_t lanes, uint64_t opmask, bool broadcast, uint8_t out[64]) {
+    const uint64_t full_mask = (lanes >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << lanes) - 1ULL);
+    const uint64_t eff_mask = opmask & full_mask;
+    if (eff_mask == 0ULL) {
+        return true;
+    }
+    if (broadcast) {
+        uint8_t scalar[8] = {};
+        if (!isa_vec_read_mem(ctx, addr, elem, scalar)) return false;
+        for (size_t i = 0; i < lanes; ++i) {
+            CPUEAXH_MEMCPY(out + i * elem, scalar, elem);
+        }
+        return true;
+    }
+    if (eff_mask == full_mask) {
+        return isa_vec_read_mem(ctx, addr, lanes * elem, out);
+    }
+    for (size_t i = 0; i < lanes; ++i) {
+        if ((eff_mask >> i) & 1ULL) {
+            if (!isa_vec_read_mem(ctx, addr + i * elem, elem, out + i * elem)) return false;
+        }
+    }
+    return true;
+}
+
 inline bool isa_vec_write_mem(CPU_CONTEXT* ctx, uint64_t addr, size_t bytes, const uint8_t in[64]) {
-    for (size_t i = 0; i < bytes; i += 8) {
-        const size_t rem = bytes - i;
-        if (rem >= 8) {
-            uint64_t q = 0;
-            CPUEAXH_MEMCPY(&q, in + i, 8);
-            write_memory_qword(ctx, addr + i, q);
-            if (cpu_has_exception(ctx)) return false;
+    if (bytes == 0) return true;
+    uint64_t hook_val = 0;
+    const size_t copy_n = bytes < 8 ? bytes : 8;
+    CPUEAXH_MEMCPY(&hook_val, in, copy_n);
+    cpu_write_linear_bytes(ctx, addr, in, bytes, hook_val);
+    return !cpu_has_exception(ctx);
+}
+
+inline bool isa_vec_masked_write_mem(CPU_CONTEXT* ctx, uint64_t base_addr, size_t elem, size_t lanes, uint64_t active_mask, const uint8_t src_buf[64]) {
+    bool elem_mask[16] = {};
+    uint64_t elem_vals[16] = {};
+    uint8_t* byte_ptrs[64] = {};
+    bool any_active = false;
+    for (size_t i = 0; i < lanes; ++i) {
+        if ((active_mask >> i) & 1ULL) {
+            elem_mask[i] = true;
+            CPUEAXH_MEMCPY(&elem_vals[i], src_buf + i * elem, elem);
+            any_active = true;
         }
-        else if (rem >= 4) {
-            uint32_t d = 0;
-            CPUEAXH_MEMCPY(&d, in + i, 4);
-            write_memory_dword(ctx, addr + i, d);
-            if (cpu_has_exception(ctx)) return false;
-        }
-        else {
-            for (size_t b = 0; b < rem; ++b) {
-                write_memory_byte(ctx, addr + i + b, in[i + b]);
+    }
+    if (!any_active) return true;
+    if (!cpu_resolve_masked_write_element_ptrs(ctx, base_addr, elem_mask, elem_vals, lanes, elem, byte_ptrs)) {
+        return false;
+    }
+    const uint64_t pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+    if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+        for (size_t i = 0; i < lanes; ++i) {
+            if (elem_mask[i]) {
+                cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, base_addr + (uint64_t)(i * elem), elem, elem_vals[i]);
                 if (cpu_has_exception(ctx)) return false;
             }
+        }
+        if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != pre_tlb) {
+            if (!cpu_resolve_masked_write_element_ptrs(ctx, base_addr, elem_mask, elem_vals, lanes, elem, byte_ptrs)) {
+                return false;
+            }
+        }
+    }
+    for (size_t i = 0; i < lanes; ++i) {
+        if (!elem_mask[i]) continue;
+        const uint8_t* src_p = src_buf + i * elem;
+        for (size_t b = 0; b < elem; ++b) {
+            *byte_ptrs[i * elem + b] = src_p[b];
+        }
+        if (ctx->mem_mgr) {
+            mm_notify_guest_write(ctx->mem_mgr, base_addr + (uint64_t)(i * elem), elem);
         }
     }
     return true;
@@ -179,15 +231,8 @@ inline void isa_exec_vec_binary_lane(CPU_CONTEXT* ctx,
     if (((modrm >> 6) & 0x03u) == 3u) {
         isa_vec_read_reg(ctx, isa_rm_index(ctx, modrm), bits, s2);
     }
-    else if (broadcast) {
-        LaneT scalar = {};
-        if (!isa_vec_read_mem(ctx, mem_addr, sizeof(LaneT), reinterpret_cast<uint8_t*>(&scalar))) return;
-        for (size_t i = 0; i < lanes; ++i) {
-            CPUEAXH_MEMCPY(s2 + i * sizeof(LaneT), &scalar, sizeof(LaneT));
-        }
-    }
     else {
-        if (!isa_vec_read_mem(ctx, mem_addr, bytes, s2)) return;
+        if (!isa_vec_masked_read_mem(ctx, mem_addr, sizeof(LaneT), lanes, opmask, broadcast, s2)) return;
     }
 
     for (size_t i = 0; i < lanes; ++i) {
@@ -262,15 +307,8 @@ inline void isa_exec_fma_packed(CPU_CONTEXT* ctx,
     if (((modrm >> 6) & 0x03u) == 3u) {
         isa_vec_read_reg(ctx, isa_rm_index(ctx, modrm), bits, op3);
     }
-    else if (broadcast) {
-        LaneT scalar = {};
-        if (!isa_vec_read_mem(ctx, mem_addr, sizeof(LaneT), reinterpret_cast<uint8_t*>(&scalar))) return;
-        for (size_t i = 0; i < lanes; ++i) {
-            CPUEAXH_MEMCPY(op3 + i * sizeof(LaneT), &scalar, sizeof(LaneT));
-        }
-    }
     else {
-        if (!isa_vec_read_mem(ctx, mem_addr, bytes, op3)) return;
+        if (!isa_vec_masked_read_mem(ctx, mem_addr, sizeof(LaneT), lanes, opmask, broadcast, op3)) return;
     }
 
     unsigned int old_rm = _MM_GET_ROUNDING_MODE();
@@ -327,7 +365,7 @@ inline void isa_exec_fma_scalar(CPU_CONTEXT* ctx,
         isa_vec_read_reg(ctx, isa_rm_index(ctx, modrm), 128, tmp);
         CPUEAXH_MEMCPY(&v3, tmp, sizeof(LaneT));
     }
-    else {
+    else if (opmask & 1ULL) {
         if (!isa_vec_read_mem(ctx, mem_addr, sizeof(LaneT), reinterpret_cast<uint8_t*>(&v3))) return;
     }
 
@@ -430,16 +468,22 @@ inline bool try_execute_vex_fma3(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
         ctx->segment_override = seg_ov;
     }
 
+    const bool is64 = cpu_is_64bit_code(ctx);
     const bool W = (b2 & 0x80u) != 0;
     const bool L = (b2 & 0x04u) != 0;
     const int bits = L ? 256 : 128;
-    const int vvvv = (int)((~(b2 >> 3)) & 0x0Fu);
+    const int raw_vvvv = (int)((~(b2 >> 3)) & 0x0Fu);
+    if (!is64 && (raw_vvvv & 0x08) != 0) {
+        raise_ud_ctx(ctx);
+        return true;
+    }
+    const int vvvv = is64 ? raw_vvvv : (raw_vvvv & 0x07);
 
     ctx->rex_present = true;
     ctx->rex_w = W;
-    ctx->rex_r = (b1 & 0x80u) == 0;
-    ctx->rex_x = (b1 & 0x40u) == 0;
-    ctx->rex_b = (b1 & 0x20u) == 0;
+    ctx->rex_r = is64 && ((b1 & 0x80u) == 0);
+    ctx->rex_x = is64 && ((b1 & 0x40u) == 0);
+    ctx->rex_b = is64 && ((b1 & 0x20u) == 0);
     ctx->operand_size_override = false;
     ctx->address_size_override = addr_ov;
 
@@ -476,8 +520,16 @@ inline bool is_evex_core_simd_instruction(const uint8_t* code, size_t code_size)
     const uint8_t opc = code[4];
     const uint8_t map = p0 & 0x03u;
     const uint8_t pp  = p1 & 0x03u;
+    if ((p0 & 0x0Cu) != 0) return false; // EVEX.P0[3:2] must be 00b
     if ((p1 & 0x04u) == 0) return false; // EVEX fixed bit must be 1
-    if ((p2 & 0x60u) == 0x60u) return false; // LL=11 reserved
+    bool is_scalar_fma = false;
+    if (map == 2u && pp == 1u) {
+        IsaFmaKind fk; IsaFmaOrder fo; bool sc = false;
+        if (isa_decode_fma_opcode(opc, &fk, &fo, &sc) && sc) {
+            is_scalar_fma = true;
+        }
+    }
+    if ((p2 & 0x60u) == 0x60u && (p2 & 0x10u) == 0 && !is_scalar_fma) return false; // LL=11 reserved unless EVEX.b=1 or EVEX.LLIG scalar FMA3
 
     if (map == 1u) { // 0F
         if (pp == 0u || pp == 1u) {
@@ -509,7 +561,7 @@ inline bool is_evex_core_simd_instruction(const uint8_t* code, size_t code_size)
             return true;
         }
     }
-    else if (map == 3u && (pp == 1u || pp == 3u) && (opc == 0x1E || opc == 0x1F || opc == 0x3E || opc == 0x3F)) {
+    else if (map == 3u && pp == 1u && (opc == 0x1E || opc == 0x1F || opc == 0x3E || opc == 0x3F)) {
         // VPCMPD/Q/UD/UQ (1F/1E), VPCMPB/W/UB/UW (3F/3E)
         return true;
     }
@@ -536,12 +588,44 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     const uint8_t pp  = p1 & 0x03u;
     const bool    W   = (p1 & 0x80u) != 0;
     const int     ll  = (p2 >> 5) & 0x03;
-    const int     bits = (ll == 0) ? 128 : (ll == 1) ? 256 : 512;
-    const int     vvvv = (int)((~(p1 >> 3)) & 0x0Fu);
+    const bool    bcast_bit = (p2 & 0x10u) != 0;
+    bool is_scalar_fma_op = false;
+    if (map == 2u && pp == 1u) {
+        IsaFmaKind fk; IsaFmaOrder fo; bool sc = false;
+        if (isa_decode_fma_opcode(opc, &fk, &fo, &sc) && sc) {
+            is_scalar_fma_op = true;
+        }
+    }
+    if (ll == 3 && !bcast_bit && !is_scalar_fma_op) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    int           bits = (ll == 0) ? 128 : (ll == 1) ? 256 : 512;
+    const bool    is64 = cpu_is_64bit_code(ctx);
+    const int     raw_vvvv = (int)((~(p1 >> 3)) & 0x0Fu);
+    if (!is64 && (raw_vvvv & 0x08) != 0) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    const int     vvvv = is64 ? raw_vvvv : (raw_vvvv & 0x07);
     const int     k_idx = (int)(p2 & 0x07u);
     const bool    zeroing = (p2 & 0x80u) != 0;
     const bool    bcast   = (p2 & 0x10u) != 0;
-    if (zeroing && k_idx == 0) {
+    const bool is_opmask_cmp = (map == 3u && (opc == 0x1E || opc == 0x1F || opc == 0x3E || opc == 0x3F)) ||
+                               (map == 1u && pp == 1u && (opc == 0x64 || opc == 0x65 || opc == 0x66 || opc == 0x74 || opc == 0x75 || opc == 0x76)) ||
+                               (map == 2u && pp == 1u && (opc == 0x29 || opc == 0x37));
+    if (zeroing && (k_idx == 0 || is_opmask_cmp)) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    const bool is_bw_no_bcast = (map == 3u && (opc == 0x3E || opc == 0x3F)) ||
+                                (map == 1u && pp == 1u && (opc == 0x64 || opc == 0x65 || opc == 0x74 || opc == 0x75 ||
+                                                           opc == 0xFC || opc == 0xFD || opc == 0xF8 || opc == 0xF9));
+    if (bcast && is_bw_no_bcast) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    if ((p0 & 0x0Cu) != 0 || (p2 & 0x08u) == 0 || (is64 && (p0 & 0x10u) == 0)) {
         raise_ud_ctx(ctx);
         return;
     }
@@ -549,9 +633,9 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
 
     ctx->rex_present = true;
     ctx->rex_w = W;
-    ctx->rex_r = (p0 & 0x80u) == 0;
-    ctx->rex_x = (p0 & 0x40u) == 0;
-    ctx->rex_b = (p0 & 0x20u) == 0;
+    ctx->rex_r = is64 && ((p0 & 0x80u) == 0);
+    ctx->rex_x = is64 && ((p0 & 0x40u) == 0);
+    ctx->rex_b = is64 && ((p0 & 0x20u) == 0);
     ctx->operand_size_override = false;
     ctx->address_size_override = addr_ov;
 
@@ -560,10 +644,27 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     inst.address_size = cpu_decode_default_address_size(ctx);
     size_t offset = pfx_off + 5;
     if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return;
+    const uint8_t evex_mod = (inst.modrm >> 6) & 0x03u;
+    if (ll == 3 && evex_mod != 3u && !is_scalar_fma_op) {
+        raise_ud_ctx(ctx);
+        return;
+    }
+    if (is64 && evex_mod == 3u && (p0 & 0x40u) == 0) {
+        raise_ud_ctx(ctx);
+        return;
+    }
     // Note: EVEX disp8*N scaling for compressed disp8 (mod=1):
     if (((inst.modrm >> 6) & 0x03u) == 1u) {
         const int elem_bytes = W ? 8 : 4;
-        const int scale = bcast ? elem_bytes : (bits / 8);
+        bool is_scalar_fma = false;
+        if (map == 2u && pp == 1u) {
+            IsaFmaKind fk; IsaFmaOrder fo;
+            if (isa_decode_fma_opcode(opc, &fk, &fo, &is_scalar_fma) && !is_scalar_fma) {
+                is_scalar_fma = false;
+            }
+        }
+        const bool is_tuple1_elem = bcast || is_scalar_fma || (map == 2u && (opc == 0x89 || opc == 0x8B));
+        const int scale = is_tuple1_elem ? elem_bytes : (bits / 8);
         inst.displacement = (int32_t)((int8_t)inst.displacement) * scale;
     }
     isa_finalize_ea(ctx, &inst, offset);
@@ -572,6 +673,7 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
 
     // EVEX VPCMP* -> opmask k0..k7 (map 3: 1E/1F/3E/3F; map 1: 64/65/66/74/75/76; map 2: 29/37)
     if (map == 3u && (opc == 0x1E || opc == 0x1F || opc == 0x3E || opc == 0x3F)) {
+        if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; }
         if (!isa_parse_imm(ctx, code, code_size, &offset, 1, false, &inst)) return;
         isa_finalize_ea(ctx, &inst, offset);
         const uint8_t imm = (uint8_t)inst.immediate & 7u;
@@ -582,12 +684,7 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
         uint8_t s1[64] = {}, s2[64] = {};
         isa_vec_read_reg(ctx, vvvv, bits, s1);
         if (((inst.modrm >> 6) & 0x03u) == 3u) isa_vec_read_reg(ctx, isa_rm_index(ctx, inst.modrm), bits, s2);
-        else if (bcast && elem >= 4u) {
-            uint8_t sc[8] = {};
-            if (!isa_vec_read_mem(ctx, inst.mem_address, elem, sc)) return;
-            for (size_t i = 0; i < lanes; ++i) CPUEAXH_MEMCPY(s2 + i * elem, sc, elem);
-        }
-        else if (!isa_vec_read_mem(ctx, inst.mem_address, bytes, s2)) return;
+        else if (!isa_vec_masked_read_mem(ctx, inst.mem_address, elem, lanes, opmask, bcast && elem >= 4u, s2)) return;
 
         uint64_t km = 0;
         for (size_t i = 0; i < lanes; ++i) {
@@ -616,21 +713,18 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
 
     if ((map == 1u && pp == 1u && (opc == 0x64 || opc == 0x65 || opc == 0x66 || opc == 0x74 || opc == 0x75 || opc == 0x76)) ||
         (map == 2u && pp == 1u && (opc == 0x29 || opc == 0x37))) {
+        if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; }
         const bool is_gt = (opc == 0x64 || opc == 0x65 || opc == 0x66 || opc == 0x37);
         const size_t elem = (opc == 0x64 || opc == 0x74) ? 1u
                           : (opc == 0x65 || opc == 0x75) ? 2u
                           : (opc == 0x66 || opc == 0x76) ? 4u : 8u;
+        if ((elem == 4u && W) || (elem == 8u && !W)) { raise_ud_ctx(ctx); return; }
         const size_t bytes = (size_t)(bits / 8);
         const size_t lanes = bytes / elem;
         uint8_t s1[64] = {}, s2[64] = {};
         isa_vec_read_reg(ctx, vvvv, bits, s1);
         if (((inst.modrm >> 6) & 0x03u) == 3u) isa_vec_read_reg(ctx, isa_rm_index(ctx, inst.modrm), bits, s2);
-        else if (bcast && elem >= 4u) {
-            uint8_t sc[8] = {};
-            if (!isa_vec_read_mem(ctx, inst.mem_address, elem, sc)) return;
-            for (size_t i = 0; i < lanes; ++i) CPUEAXH_MEMCPY(s2 + i * elem, sc, elem);
-        }
-        else if (!isa_vec_read_mem(ctx, inst.mem_address, bytes, s2)) return;
+        else if (!isa_vec_masked_read_mem(ctx, inst.mem_address, elem, lanes, opmask, bcast && elem >= 4u, s2)) return;
 
         uint64_t km = 0;
         for (size_t i = 0; i < lanes; ++i) {
@@ -648,6 +742,7 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
 
     // EVEX VPEXPANDD/Q (0F38 66 89) & VPCOMPRESSD/Q (0F38 66 8B)
     if (map == 2u && pp == 1u && (opc == 0x89 || opc == 0x8B)) {
+        if (vvvv != 0 || bcast) { raise_ud_ctx(ctx); return; }
         const size_t elem = W ? 8u : 4u;
         const size_t bytes = (size_t)(bits / 8);
         const size_t lanes = bytes / elem;
@@ -671,21 +766,22 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
             isa_vec_write_reg(ctx, dst_reg, bits, res_buf, true);
         }
         else { // VPCOMPRESSD/Q dst/mem, src
+            if (is_mem && zeroing) { raise_ud_ctx(ctx); return; }
             isa_vec_read_reg(ctx, dst_reg, bits, src_buf);
             if (!is_mem && !zeroing) isa_vec_read_reg(ctx, isa_rm_index(ctx, inst.modrm), bits, res_buf);
             size_t k = 0;
             for (size_t i = 0; i < lanes; ++i) {
                 if ((opmask >> i) & 1ULL) {
-                    if (is_mem) {
-                        if (!isa_vec_write_mem(ctx, inst.mem_address + k * elem, elem, src_buf + i * elem)) return;
-                    }
-                    else {
-                        CPUEAXH_MEMCPY(res_buf + k * elem, src_buf + i * elem, elem);
-                    }
+                    CPUEAXH_MEMCPY(res_buf + k * elem, src_buf + i * elem, elem);
                     ++k;
                 }
             }
-            if (!is_mem) isa_vec_write_reg(ctx, isa_rm_index(ctx, inst.modrm), bits, res_buf, true);
+            if (is_mem) {
+                if (k > 0) isa_vec_write_mem(ctx, inst.mem_address, k * elem, res_buf);
+            }
+            else {
+                isa_vec_write_reg(ctx, isa_rm_index(ctx, inst.modrm), bits, res_buf, true);
+            }
         }
         return;
     }
@@ -696,25 +792,60 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
         IsaFmaOrder order = ISA_FMA_132;
         bool is_scalar = false;
         if (isa_decode_fma_opcode(opc, &kind, &order, &is_scalar)) {
+            const bool is_reg = ((inst.modrm >> 6) & 0x03u) == 3u;
+            if (is_scalar && !is_reg && bcast) {
+                raise_ud_ctx(ctx);
+                return;
+            }
+            const bool er = is_reg && bcast;
+            const int fma_bits = er ? 512 : bits;
+            const uint32_t saved_mxcsr = ctx->mxcsr;
+            if (er) {
+                ctx->mxcsr = (ctx->mxcsr & ~(3u << 13)) | ((uint32_t)ll << 13);
+            }
             if (is_scalar) {
                 if (W) isa_exec_fma_scalar<double>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, kind, order, opmask, zeroing);
                 else   isa_exec_fma_scalar<float> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, kind, order, opmask, zeroing);
             }
             else {
-                if (W) isa_exec_fma_packed<double>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, kind, order, opmask, zeroing, bcast);
-                else   isa_exec_fma_packed<float> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, kind, order, opmask, zeroing, bcast);
+                if (W) isa_exec_fma_packed<double>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, fma_bits, kind, order, opmask, zeroing, !is_reg && bcast);
+                else   isa_exec_fma_packed<float> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, fma_bits, kind, order, opmask, zeroing, !is_reg && bcast);
+            }
+            if (er) {
+                ctx->mxcsr = saved_mxcsr;
             }
             return;
         }
     }
 
     // EVEX Moves: VMOVUPS/PD (10/11), VMOVAPS/PD (28/29), VMOVDQA32/64 (66 6F/7F), VMOVDQU32/64 (F3 6F/7F)
+    const bool is_fp_packed_opc = (opc == 0x10 || opc == 0x11 || opc == 0x28 || opc == 0x29 ||
+                                   opc == 0x58 || opc == 0x59 || opc == 0x5C || opc == 0x5D ||
+                                   opc == 0x5E || opc == 0x5F);
+    if (map == 1u && is_fp_packed_opc) {
+        if (!((pp == 0u && !W) || (pp == 1u && W))) {
+            raise_ud_ctx(ctx);
+            return;
+        }
+    }
     if (opc == 0x10 || opc == 0x28 || opc == 0x6F) {
+        if (vvvv != 0 || bcast) { raise_ud_ctx(ctx); return; }
+        const size_t elem = W ? 8u : 4u;
+        const size_t lanes = (size_t)(bits / 8) / elem;
+        const uint64_t full_mask = (lanes >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << lanes) - 1ULL);
+        const bool is_aligned_op = (opc == 0x28) || (opc == 0x6F && pp == 1u);
+        if (is_aligned_op && ((inst.modrm >> 6) & 0x03u) != 3u &&
+            (opmask & full_mask) != 0ULL &&
+            (inst.mem_address & ((uint64_t)(bits / 8) - 1ULL)) != 0ULL) {
+            raise_gp_ctx(ctx, 0);
+            return;
+        }
         if (W) isa_exec_vec_binary_lane<uint64_t>(ctx, dst_reg, dst_reg, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint64_t, uint64_t b, size_t) { return b; });
         else   isa_exec_vec_binary_lane<uint32_t>(ctx, dst_reg, dst_reg, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint32_t, uint32_t b, size_t) { return b; });
         return;
     }
     if (opc == 0x11 || opc == 0x29 || opc == 0x7F) {
+        if (vvvv != 0 || bcast) { raise_ud_ctx(ctx); return; }
         uint8_t src_buf[64] = {};
         isa_vec_read_reg(ctx, dst_reg, bits, src_buf);
         if (((inst.modrm >> 6) & 0x03u) == 3u) {
@@ -723,21 +854,39 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
             else   isa_exec_vec_binary_lane<uint32_t>(ctx, rm_reg, dst_reg, (uint8_t)(0xC0u | (dst_reg & 7)), 0, bits, opmask, zeroing, false, true, [](uint32_t a, uint32_t, size_t) { return a; });
         }
         else {
+            if (zeroing) { raise_ud_ctx(ctx); return; }
             const size_t elem = W ? 8u : 4u;
             const size_t lanes = (size_t)(bits / 8) / elem;
-            for (size_t i = 0; i < lanes; ++i) {
-                if ((opmask >> i) & 1ULL) {
-                    if (!isa_vec_write_mem(ctx, inst.mem_address + i * elem, elem, src_buf + i * elem)) return;
-                }
+            const uint64_t full_mask = (lanes >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << lanes) - 1ULL);
+            const bool is_aligned_op = (opc == 0x29) || (opc == 0x7F && pp == 1u);
+            if (is_aligned_op && (opmask & full_mask) != 0ULL &&
+                (inst.mem_address & ((uint64_t)(bits / 8) - 1ULL)) != 0ULL) {
+                raise_gp_ctx(ctx, 0);
+                return;
             }
+            isa_vec_masked_write_mem(ctx, inst.mem_address, elem, lanes, opmask, src_buf);
         }
         return;
     }
 
     // EVEX Packed FP Arithmetic (58 ADD, 59 MUL, 5C SUB, 5D MIN, 5E DIV, 5F MAX)
     auto dispatch_fp = [&](auto op_f32, auto op_f64) {
-        if (W) isa_exec_vec_binary_lane<double>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, op_f64);
-        else   isa_exec_vec_binary_lane<float> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, op_f32);
+        const bool is_reg = ((inst.modrm >> 6) & 0x03u) == 3u;
+        const bool er = is_reg && bcast;
+        const int fp_bits = er ? 512 : bits;
+        const unsigned int old_rm = _MM_GET_ROUNDING_MODE();
+        const uint32_t rc = er ? (uint32_t)ll : ((ctx->mxcsr >> 13) & 3u);
+        unsigned int new_rm = _MM_ROUND_NEAREST;
+        switch (rc) {
+        case 1u: new_rm = _MM_ROUND_DOWN; break;
+        case 2u: new_rm = _MM_ROUND_UP; break;
+        case 3u: new_rm = _MM_ROUND_TOWARD_ZERO; break;
+        default: new_rm = _MM_ROUND_NEAREST; break;
+        }
+        _MM_SET_ROUNDING_MODE(new_rm);
+        if (W) isa_exec_vec_binary_lane<double>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, fp_bits, opmask, zeroing, !is_reg && bcast, true, op_f64);
+        else   isa_exec_vec_binary_lane<float> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, fp_bits, opmask, zeroing, !is_reg && bcast, true, op_f32);
+        _MM_SET_ROUNDING_MODE(old_rm);
     };
     switch (opc) {
     case 0x58: dispatch_fp([](float a, float b, size_t) { return a + b; }, [](double a, double b, size_t) { return a + b; }); return;
@@ -748,23 +897,26 @@ inline void execute_evex_core_simd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     case 0x5F: dispatch_fp([](float a, float b, size_t) { return (a > b) ? a : b; }, [](double a, double b, size_t) { return (a > b) ? a : b; }); return;
 
     // EVEX Packed Integer Add/Sub/Bitwise
-    case 0xFC: isa_exec_vec_binary_lane<uint8_t> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint8_t  a, uint8_t  b, size_t) { return (uint8_t)(a + b);  }); return;
-    case 0xFD: isa_exec_vec_binary_lane<uint16_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint16_t a, uint16_t b, size_t) { return (uint16_t)(a + b); }); return;
-    case 0xFE: isa_exec_vec_binary_lane<uint32_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint32_t a, uint32_t b, size_t) { return a + b; }); return;
-    case 0xD4: isa_exec_vec_binary_lane<uint64_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint64_t a, uint64_t b, size_t) { return a + b; }); return;
-    case 0xF8: isa_exec_vec_binary_lane<uint8_t> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint8_t  a, uint8_t  b, size_t) { return (uint8_t)(a - b);  }); return;
-    case 0xF9: isa_exec_vec_binary_lane<uint16_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint16_t a, uint16_t b, size_t) { return (uint16_t)(a - b); }); return;
-    case 0xFA: isa_exec_vec_binary_lane<uint32_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint32_t a, uint32_t b, size_t) { return a - b; }); return;
-    case 0xFB: isa_exec_vec_binary_lane<uint64_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint64_t a, uint64_t b, size_t) { return a - b; }); return;
+    case 0xFC: if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; } isa_exec_vec_binary_lane<uint8_t> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint8_t  a, uint8_t  b, size_t) { return (uint8_t)(a + b);  }); return;
+    case 0xFD: if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; } isa_exec_vec_binary_lane<uint16_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint16_t a, uint16_t b, size_t) { return (uint16_t)(a + b); }); return;
+    case 0xFE: if (W || (bcast && ((inst.modrm >> 6) & 0x03u) == 3u)) { raise_ud_ctx(ctx); return; } isa_exec_vec_binary_lane<uint32_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint32_t a, uint32_t b, size_t) { return a + b; }); return;
+    case 0xD4: if (!W || (bcast && ((inst.modrm >> 6) & 0x03u) == 3u)) { raise_ud_ctx(ctx); return; } isa_exec_vec_binary_lane<uint64_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint64_t a, uint64_t b, size_t) { return a + b; }); return;
+    case 0xF8: if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; } isa_exec_vec_binary_lane<uint8_t> (ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint8_t  a, uint8_t  b, size_t) { return (uint8_t)(a - b);  }); return;
+    case 0xF9: if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; } isa_exec_vec_binary_lane<uint16_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, false, true, [](uint16_t a, uint16_t b, size_t) { return (uint16_t)(a - b); }); return;
+    case 0xFA: if (W || (bcast && ((inst.modrm >> 6) & 0x03u) == 3u)) { raise_ud_ctx(ctx); return; } isa_exec_vec_binary_lane<uint32_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint32_t a, uint32_t b, size_t) { return a - b; }); return;
+    case 0xFB: if (!W || (bcast && ((inst.modrm >> 6) & 0x03u) == 3u)) { raise_ud_ctx(ctx); return; } isa_exec_vec_binary_lane<uint64_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint64_t a, uint64_t b, size_t) { return a - b; }); return;
     case 0xDB:
+        if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; }
         if (W) isa_exec_vec_binary_lane<uint64_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint64_t a, uint64_t b, size_t) { return a & b; });
         else   isa_exec_vec_binary_lane<uint32_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint32_t a, uint32_t b, size_t) { return a & b; });
         return;
     case 0xEB:
+        if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; }
         if (W) isa_exec_vec_binary_lane<uint64_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint64_t a, uint64_t b, size_t) { return a | b; });
         else   isa_exec_vec_binary_lane<uint32_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint32_t a, uint32_t b, size_t) { return a | b; });
         return;
     case 0xEF:
+        if (bcast && ((inst.modrm >> 6) & 0x03u) == 3u) { raise_ud_ctx(ctx); return; }
         if (W) isa_exec_vec_binary_lane<uint64_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint64_t a, uint64_t b, size_t) { return a ^ b; });
         else   isa_exec_vec_binary_lane<uint32_t>(ctx, dst_reg, vvvv, inst.modrm, inst.mem_address, bits, opmask, zeroing, bcast, true, [](uint32_t a, uint32_t b, size_t) { return a ^ b; });
         return;
@@ -795,12 +947,18 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
     if (is_c4 && code_size < pfx_off + 5) {
         return false;
     }
+    const bool is64 = cpu_is_64bit_code(ctx);
     const uint8_t map = is_c4 ? (code[pfx_off + 1] & 0x1Fu) : 1u;
     const uint8_t b_ctrl = is_c4 ? code[pfx_off + 2] : code[pfx_off + 1];
     const uint8_t pp  = b_ctrl & 0x03u;
     const bool    L   = (b_ctrl & 0x04u) != 0;
     const bool    W   = is_c4 && ((b_ctrl & 0x80u) != 0);
-    const int     vvvv = (int)((~(b_ctrl >> 3)) & 0x0Fu);
+    const int     raw_vvvv = (int)((~(b_ctrl >> 3)) & 0x0Fu);
+    if (!is64 && (raw_vvvv & 0x08) != 0) {
+        raise_ud_ctx(ctx);
+        return true;
+    }
+    const int     vvvv = is64 ? raw_vvvv : (raw_vvvv & 0x07);
     const uint8_t opc = is_c4 ? code[pfx_off + 3] : code[pfx_off + 2];
     size_t offset = pfx_off + (is_c4 ? 4u : 3u);
 
@@ -810,9 +968,9 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
         }
         ctx->rex_present = true;
         ctx->rex_w = W;
-        ctx->rex_r = (code[pfx_off + 1] & 0x80u) == 0;
-        ctx->rex_x = is_c4 && ((code[pfx_off + 1] & 0x40u) == 0);
-        ctx->rex_b = is_c4 && ((code[pfx_off + 1] & 0x20u) == 0);
+        ctx->rex_r = is64 && ((code[pfx_off + 1] & 0x80u) == 0);
+        ctx->rex_x = is64 && is_c4 && ((code[pfx_off + 1] & 0x40u) == 0);
+        ctx->rex_b = is64 && is_c4 && ((code[pfx_off + 1] & 0x20u) == 0);
         ctx->operand_size_override = false;
         ctx->address_size_override = addr_ov;
     };
@@ -825,6 +983,7 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
         const bool is_knot = (opc == 0x44);
         if ((is_kmov && L) || (is_knot && L)) return false;
         if (!is_kmov && !is_knot && !L) return false;
+        if ((is_kmov || is_knot) && vvvv != 0) { raise_ud_ctx(ctx); return true; }
 
         int kw = 16;
         if (is_kmov && (opc == 0x92 || opc == 0x93)) {
@@ -864,18 +1023,20 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
             isa_write_rm(ctx, inst.modrm, inst.mem_address, kw, ctx->opmask[kd] & kmask);
         }
         else if (opc == 0x92) { // KMOV k, r32/64
-            if (is_mem) { raise_ud_ctx(ctx); return true; }
+            if (is_mem || (kw == 64 && !is64)) { raise_ud_ctx(ctx); return true; }
             const uint64_t v = isa_read_reg(ctx, isa_rm_index(ctx, inst.modrm), (kw == 64) ? 64 : 32);
             ctx->opmask[kd] = v & kmask;
         }
         else if (opc == 0x93) { // KMOV r32/64, k
-            if (is_mem) { raise_ud_ctx(ctx); return true; }
+            if (is_mem || (kw == 64 && !is64)) { raise_ud_ctx(ctx); return true; }
             isa_write_reg(ctx, isa_reg_index(ctx, inst.modrm), (kw == 64) ? 64 : 32, ctx->opmask[km] & kmask);
         }
         else if (opc == 0x44) { // KNOT
+            if (is_mem) { raise_ud_ctx(ctx); return true; }
             ctx->opmask[kd] = (~ctx->opmask[km]) & kmask;
         }
         else {
+            if (is_mem || (vvvv & 8) != 0) { raise_ud_ctx(ctx); return true; }
             const uint64_t a = ctx->opmask[vvvv & 7] & kmask;
             const uint64_t b = ctx->opmask[km] & kmask;
             uint64_t res = 0;
@@ -890,6 +1051,7 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
     }
 
     if (is_c4 && map == 3u && pp == 1u && !L && (opc == 0x30 || opc == 0x31 || opc == 0x32 || opc == 0x33)) {
+        if (vvvv != 0) { raise_ud_ctx(ctx); return true; }
         // KSHIFTRB/W (30), KSHIFTRD/Q (31), KSHIFTLB/W (32), KSHIFTLD/Q (33)
         const int kw = (opc == 0x30 || opc == 0x32) ? (W ? 16 : 8) : (W ? 64 : 32);
         const bool is_left = (opc == 0x32 || opc == 0x33);
@@ -899,6 +1061,7 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
         inst.address_size = cpu_decode_default_address_size(ctx);
         if (!isa_parse_modrm_disp(ctx, code, code_size, &offset, &inst)) return true;
         if (!isa_parse_imm(ctx, code, code_size, &offset, 1, false, &inst)) return true;
+        if (((inst.modrm >> 6) & 0x03u) != 3u) { raise_ud_ctx(ctx); return true; }
         isa_finalize_ea(ctx, &inst, offset);
 
         const uint8_t cnt = (uint8_t)inst.immediate;
@@ -954,7 +1117,9 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
                           : (opc == 0x18 || opc == 0x58) ? 4u
                           : (opc == 0x19 || opc == 0x59) ? 8u : 16u;
         const bool is_mem = ((inst.modrm >> 6) & 0x03u) != 3u;
+        if (vvvv != 0) { raise_ud_ctx(ctx); return true; }
         if ((opc == 0x1A || opc == 0x5A) && (!L || !is_mem)) { raise_ud_ctx(ctx); return true; }
+        if (opc == 0x19 && !L) { raise_ud_ctx(ctx); return true; }
 
         uint8_t src[64] = {};
         uint8_t res[64] = {};
@@ -1001,6 +1166,8 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
     if (is_c4 && map == 3u && pp == 1u && (opc == 0x00 || opc == 0x01 || opc == 0x02 || opc == 0x44)) {
         const int bits = L ? 256 : 128;
         if ((opc == 0x00 || opc == 0x01) && (!L || !W)) return false;
+        if (opc == 0x02 && W) { raise_ud_ctx(ctx); return true; }
+        if ((opc == 0x00 || opc == 0x01) && vvvv != 0) { raise_ud_ctx(ctx); return true; }
         setup_vex_rex();
         DecodedInstruction inst = {};
         inst.opcode = opc;
@@ -1075,6 +1242,7 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
             isa_vec_write_reg(ctx, reg, 256, res, true);
         }
         else if (opc == 0x19 || opc == 0x39) { // VEXTRACTF128 / VEXTRACTI128
+            if (vvvv != 0) { raise_ud_ctx(ctx); return true; }
             uint8_t src[64] = {};
             isa_vec_read_reg(ctx, reg, 256, src);
             const uint8_t* chosen = src + ((imm & 1u) ? 16 : 0);
@@ -1132,12 +1300,13 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
         }
         else { // store
             isa_vec_read_reg(ctx, reg, bits, reg_buf);
+            uint64_t active_mask = 0;
             for (size_t i = 0; i < lanes; ++i) {
-                const bool active = (mask_buf[i * elem + elem - 1] & 0x80u) != 0;
-                if (active) {
-                    if (!isa_vec_write_mem(ctx, inst.mem_address + i * elem, elem, reg_buf + i * elem)) return true;
+                if ((mask_buf[i * elem + elem - 1] & 0x80u) != 0) {
+                    active_mask |= (1ULL << i);
                 }
             }
+            isa_vec_masked_write_mem(ctx, inst.mem_address, elem, lanes, active_mask, reg_buf);
         }
         return true;
     }
@@ -1170,6 +1339,9 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
         uint64_t base_addr = (mod == 0 && (inst.sib & 7u) == 5u) ? 0ULL : isa_read_reg(ctx, base_idx, inst.address_size);
         base_addr += (uint64_t)(int64_t)inst.displacement;
         const uint32_t scale = (inst.sib >> 6) & 3u;
+        const int default_seg = cpu_default_segment_for_memory_operand(ctx, inst.modrm, true, inst.sib, inst.address_size);
+        const int seg_index = cpu_effective_segment_override_or_default(ctx, default_seg);
+        const uint64_t seg_base = cpu_segment_base_for_addressing(ctx, seg_index);
 
         const size_t data_lanes = (size_t)(bits / 8) / data_elem;
         const size_t idx_lanes  = (size_t)(bits / 8) / idx_elem;
@@ -1186,7 +1358,17 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
                 int64_t idx_val = 0;
                 if (idx_is_64) { CPUEAXH_MEMCPY(&idx_val, idx_buf + i * 8, 8); }
                 else           { int32_t t = 0; CPUEAXH_MEMCPY(&t, idx_buf + i * 4, 4); idx_val = t; }
-                const uint64_t ea = base_addr + ((uint64_t)idx_val << scale);
+                uint64_t ea = base_addr + ((uint64_t)idx_val << scale);
+                if (inst.address_size == 32) {
+                    ea &= 0xFFFFFFFFULL;
+                }
+                ea += seg_base;
+                if (!ctx->cs.descriptor.long_mode) {
+                    ea &= 0xFFFFFFFFULL;
+                }
+                if (!cpu_validate_linear_address(ctx, ea, seg_index)) {
+                    return true;
+                }
                 if (!isa_vec_read_mem(ctx, ea, data_elem, dst_buf + i * data_elem)) return true;
                 CPUEAXH_MEMSET(mask_buf + i * data_elem, 0, data_elem);
             }
@@ -1195,6 +1377,8 @@ inline bool try_execute_vex_avx2_and_kops(CPU_CONTEXT* ctx, uint8_t* code, size_
         if (data_lanes > count) {
             CPUEAXH_MEMSET(dst_buf + count * data_elem, 0, (data_lanes - count) * data_elem);
         }
+        // Per Intel SDM, the entire mask register is zeroed on completion (including inactive lanes).
+        CPUEAXH_MEMSET(mask_buf, 0, (size_t)(bits / 8));
         isa_vec_write_reg(ctx, dst_reg, bits, dst_buf, true);
         isa_vec_write_reg(ctx, mask_reg, bits, mask_buf, true);
         return true;

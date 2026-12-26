@@ -61,7 +61,7 @@ inline bool cpu_has_invalid_memory_hooks_for_access(const CPU_CONTEXT* ctx, uint
 }
 
 inline MM_ACCESS_STATUS cpu_resolve_memory_access(CPU_CONTEXT* ctx, uint64_t address, uint32_t access, uint8_t** out_ptr,
-    uint64_t reported_address = 0, size_t reported_size = 1, uint64_t reported_value = 0) {
+    uint64_t reported_address = 0, size_t reported_size = 1, uint64_t reported_value = 0, bool allow_invalid_hooks = true) {
     if (!ctx || cpu_has_exception(ctx)) {
         if (out_ptr) {
             *out_ptr = NULL;
@@ -80,9 +80,10 @@ inline MM_ACCESS_STATUS cpu_resolve_memory_access(CPU_CONTEXT* ctx, uint64_t add
         return MM_ACCESS_PROT;
     }
 
-    if (!cpu_has_invalid_memory_hooks_for_access(ctx, access)) {
+    const bool is_supervisor = (ctx->cpl < 3);
+    if (!allow_invalid_hooks || !cpu_has_invalid_memory_hooks_for_access(ctx, access)) {
         uint32_t cpu_attrs = 0;
-        MM_ACCESS_STATUS status = mm_get_ptr_checked(ctx->mem_mgr, address, access, out_ptr, &cpu_attrs);
+        MM_ACCESS_STATUS status = mm_get_ptr_checked(ctx->mem_mgr, address, access, out_ptr, &cpu_attrs, is_supervisor);
         if (status == MM_ACCESS_UNMAPPED) {
             if (out_ptr) {
                 *out_ptr = NULL;
@@ -109,7 +110,7 @@ inline MM_ACCESS_STATUS cpu_resolve_memory_access(CPU_CONTEXT* ctx, uint64_t add
 
     for (int attempt = 0; attempt < 4; attempt++) {
         uint32_t cpu_attrs = 0;
-        MM_ACCESS_STATUS status = mm_get_ptr_checked(ctx->mem_mgr, address, access, out_ptr, &cpu_attrs);
+        MM_ACCESS_STATUS status = mm_get_ptr_checked(ctx->mem_mgr, address, access, out_ptr, &cpu_attrs, is_supervisor);
         if (status == MM_ACCESS_UNMAPPED) {
             if (out_ptr) {
                 *out_ptr = NULL;
@@ -198,12 +199,33 @@ inline uint8_t read_memory_byte(CPU_CONTEXT* ctx, uint64_t address) {
     return value;
 }
 
+inline bool cpu_resolve_write_byte_ptrs_stable(CPU_CONTEXT* ctx, uint64_t address, size_t size, uint8_t** byte_ptrs, uint64_t reported_value) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t start_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+        bool restarted = false;
+        for (size_t offset = 0; offset < size; ++offset) {
+            if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, size, reported_value) != MM_ACCESS_OK) {
+                return false;
+            }
+            if (offset != 0 && ctx->mem_mgr && ctx->mem_mgr->tlb_generation != start_tlb) {
+                restarted = true;
+                break;
+            }
+        }
+        if (!restarted) {
+            return true;
+        }
+    }
+    cpu_raise_page_fault(ctx, address, MM_PROT_WRITE, true);
+    return false;
+}
+
 inline void write_memory_byte(CPU_CONTEXT* ctx, uint64_t address, uint8_t value) {
     if (cpu_has_exception(ctx)) {
         return;
     }
-    bool is_exec = true;
-    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 1, MM_PROT_WRITE, &is_exec);
+    const uint64_t pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 1, MM_PROT_WRITE);
     if (!ptr) {
         if (cpu_resolve_memory_access(ctx, address, MM_PROT_WRITE, &ptr, address, 1, value) != MM_ACCESS_OK) {
             return;
@@ -211,14 +233,20 @@ inline void write_memory_byte(CPU_CONTEXT* ctx, uint64_t address, uint8_t value)
     }
     if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
         cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 1, value);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != pre_tlb) {
+            if (cpu_resolve_memory_access(ctx, address, MM_PROT_WRITE, &ptr, address, 1, value) != MM_ACCESS_OK) {
+                return;
+            }
+        }
     }
     *ptr = value;
-    if (is_exec) {
-        mm_notify_guest_write(ctx->mem_mgr, address, 1);
-    }
+    mm_notify_guest_write(ctx->mem_mgr, address, 1);
 }
 
-inline uint8_t* cpu_get_contiguous_ptr_impl(CPU_CONTEXT* ctx, uint64_t address, size_t size, uint32_t access, uint64_t value, bool fault_on_split) {
+inline uint8_t* cpu_get_contiguous_ptr_impl(CPU_CONTEXT* ctx, uint64_t address, size_t size, uint32_t access, uint64_t value, bool fault_on_split, int depth = 0) {
     if (!ctx || size == 0 || cpu_has_exception(ctx)) {
         return NULL;
     }
@@ -243,11 +271,21 @@ inline uint8_t* cpu_get_contiguous_ptr_impl(CPU_CONTEXT* ctx, uint64_t address, 
 
         uint8_t* base_ptr = NULL;
         size_t offset = 0;
+        const uint64_t start_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
 
         while (offset < size) {
             uint8_t* page_ptr = NULL;
             const uint64_t current_address = address + offset;
             if (cpu_resolve_memory_access(ctx, current_address, access, &page_ptr, address, size, value) != MM_ACCESS_OK) {
+                return NULL;
+            }
+            if (offset != 0 && ctx->mem_mgr && ctx->mem_mgr->tlb_generation != start_tlb) {
+                if (depth < 4) {
+                    return cpu_get_contiguous_ptr_impl(ctx, address, size, access, value, fault_on_split, depth + 1);
+                }
+                if (fault_on_split) {
+                    cpu_raise_page_fault(ctx, current_address, access, true);
+                }
                 return NULL;
             }
 
@@ -256,8 +294,8 @@ inline uint8_t* cpu_get_contiguous_ptr_impl(CPU_CONTEXT* ctx, uint64_t address, 
             }
             else if (page_ptr != base_ptr + offset) {
                 if (fault_on_split) {
-                    if (cpu_try_handle_invalid_memory_access(ctx, address, access, true, size, value)) {
-                        return cpu_get_contiguous_ptr_impl(ctx, address, size, access, value, true);
+                    if (depth < 4 && cpu_try_handle_invalid_memory_access(ctx, address, access, true, size, value)) {
+                        return cpu_get_contiguous_ptr_impl(ctx, address, size, access, value, true, depth + 1);
                     }
                     cpu_raise_page_fault(ctx, current_address, access, true);
                 }
@@ -271,6 +309,7 @@ inline uint8_t* cpu_get_contiguous_ptr_impl(CPU_CONTEXT* ctx, uint64_t address, 
         return base_ptr;
     }
 
+    const uint64_t slow_start_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
     uint8_t* base_ptr = NULL;
     if (cpu_resolve_memory_access(ctx, address, access, &base_ptr, address, size, value) != MM_ACCESS_OK) {
         return NULL;
@@ -286,10 +325,19 @@ inline uint8_t* cpu_get_contiguous_ptr_impl(CPU_CONTEXT* ctx, uint64_t address, 
         if (cpu_resolve_memory_access(ctx, address + offset, access, &next_ptr, address, size, value) != MM_ACCESS_OK) {
             return NULL;
         }
+        if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != slow_start_tlb) {
+            if (depth < 4) {
+                return cpu_get_contiguous_ptr_impl(ctx, address, size, access, value, fault_on_split, depth + 1);
+            }
+            if (fault_on_split) {
+                cpu_raise_page_fault(ctx, address + offset, access, true);
+            }
+            return NULL;
+        }
         if (next_ptr != base_ptr + offset) {
             if (fault_on_split) {
-                if (cpu_try_handle_invalid_memory_access(ctx, address, access, true, size, value)) {
-                    return cpu_get_contiguous_ptr_impl(ctx, address, size, access, value, true);
+                if (depth < 4 && cpu_try_handle_invalid_memory_access(ctx, address, access, true, size, value)) {
+                    return cpu_get_contiguous_ptr_impl(ctx, address, size, access, value, true, depth + 1);
                 }
                 cpu_raise_page_fault(ctx, address + offset, access, true);
             }
@@ -349,30 +397,48 @@ inline void write_memory_word(CPU_CONTEXT* ctx, uint64_t address, uint16_t value
         return;
     }
 
-    bool is_exec = true;
-    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 2, MM_PROT_WRITE, &is_exec);
+    bool hook_fired = false;
+    const uint64_t pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 2, MM_PROT_WRITE);
     if (!ptr) {
         ptr = cpu_try_get_contiguous_ptr(ctx, address, 2, MM_PROT_WRITE, value);
     }
     if (ptr) {
         if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+            hook_fired = true;
             cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 2, value);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != pre_tlb) {
+                ptr = cpu_try_get_contiguous_ptr(ctx, address, 2, MM_PROT_WRITE, value);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+            }
         }
-        CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
-        if (is_exec) {
+        if (ptr) {
+            CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
             mm_notify_guest_write(ctx->mem_mgr, address, 2);
-        }
-        return;
-    }
-
-    uint8_t* byte_ptrs[2] = {};
-    for (size_t offset = 0; offset < 2; ++offset) {
-        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, 2, value) != MM_ACCESS_OK) {
             return;
         }
     }
-    if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+
+    uint8_t* byte_ptrs[2] = {};
+    if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, 2, byte_ptrs, value)) {
+        return;
+    }
+    if (!hook_fired && cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+        const uint64_t split_pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
         cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 2, value);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != split_pre_tlb) {
+            if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, 2, byte_ptrs, value)) {
+                return;
+            }
+        }
     }
     byte_ptrs[0][0] = (uint8_t)(value & 0xFF);
     byte_ptrs[1][0] = (uint8_t)((value >> 8) & 0xFF);
@@ -412,30 +478,48 @@ inline void write_memory_dword(CPU_CONTEXT* ctx, uint64_t address, uint32_t valu
         return;
     }
 
-    bool is_exec = true;
-    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 4, MM_PROT_WRITE, &is_exec);
+    bool hook_fired = false;
+    const uint64_t pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 4, MM_PROT_WRITE);
     if (!ptr) {
         ptr = cpu_try_get_contiguous_ptr(ctx, address, 4, MM_PROT_WRITE, value);
     }
     if (ptr) {
         if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+            hook_fired = true;
             cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 4, value);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != pre_tlb) {
+                ptr = cpu_try_get_contiguous_ptr(ctx, address, 4, MM_PROT_WRITE, value);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+            }
         }
-        CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
-        if (is_exec) {
+        if (ptr) {
+            CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
             mm_notify_guest_write(ctx->mem_mgr, address, 4);
-        }
-        return;
-    }
-
-    uint8_t* byte_ptrs[4] = {};
-    for (size_t offset = 0; offset < 4; ++offset) {
-        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, 4, value) != MM_ACCESS_OK) {
             return;
         }
     }
-    if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+
+    uint8_t* byte_ptrs[4] = {};
+    if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, 4, byte_ptrs, value)) {
+        return;
+    }
+    if (!hook_fired && cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+        const uint64_t split_pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
         cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 4, value);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != split_pre_tlb) {
+            if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, 4, byte_ptrs, value)) {
+                return;
+            }
+        }
     }
     byte_ptrs[0][0] = (uint8_t)(value & 0xFF);
     byte_ptrs[1][0] = (uint8_t)((value >> 8) & 0xFF);
@@ -477,30 +561,48 @@ inline void write_memory_qword(CPU_CONTEXT* ctx, uint64_t address, uint64_t valu
         return;
     }
 
-    bool is_exec = true;
-    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 8, MM_PROT_WRITE, &is_exec);
+    bool hook_fired = false;
+    const uint64_t pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+    uint8_t* ptr = cpu_try_fast_page_ptr(ctx, address, 8, MM_PROT_WRITE);
     if (!ptr) {
         ptr = cpu_try_get_contiguous_ptr(ctx, address, 8, MM_PROT_WRITE, value);
     }
     if (ptr) {
         if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+            hook_fired = true;
             cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 8, value);
+            if (cpu_has_exception(ctx)) {
+                return;
+            }
+            if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != pre_tlb) {
+                ptr = cpu_try_get_contiguous_ptr(ctx, address, 8, MM_PROT_WRITE, value);
+                if (cpu_has_exception(ctx)) {
+                    return;
+                }
+            }
         }
-        CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
-        if (is_exec) {
+        if (ptr) {
+            CPUEAXH_MEMCPY(ptr, &value, sizeof(value));
             mm_notify_guest_write(ctx->mem_mgr, address, 8);
-        }
-        return;
-    }
-
-    uint8_t* byte_ptrs[8] = {};
-    for (size_t offset = 0; offset < 8; ++offset) {
-        if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, 8, value) != MM_ACCESS_OK) {
             return;
         }
     }
-    if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+
+    uint8_t* byte_ptrs[8] = {};
+    if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, 8, byte_ptrs, value)) {
+        return;
+    }
+    if (!hook_fired && cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+        const uint64_t split_pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
         cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, address, 8, value);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
+        if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != split_pre_tlb) {
+            if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, 8, byte_ptrs, value)) {
+                return;
+            }
+        }
     }
     byte_ptrs[0][0] = (uint8_t)(value & 0xFF);
     byte_ptrs[1][0] = (uint8_t)((value >> 8) & 0xFF);
@@ -560,7 +662,7 @@ inline bool cpu_atomic_compare_exchange_memory(CPU_CONTEXT* ctx, uint64_t addres
 
     uint64_t old_value = 0;
     bool exchanged = false;
-    if (ptr) {
+    if (ptr && ((((uintptr_t)ptr) & (byte_size - 1)) == 0)) {
         switch (operand_size) {
         case 8:
             old_value = cpueaxh_atomic_cmpxchg8(ptr, (uint8_t)desired_value, (uint8_t)expected_value);
@@ -584,10 +686,10 @@ inline bool cpu_atomic_compare_exchange_memory(CPU_CONTEXT* ctx, uint64_t addres
         // byte for write permission first so a mid-access fault leaves memory
         // untouched, then perform compare-and-swap byte-by-byte.
         uint8_t* byte_ptrs[8] = {};
+        if (!cpu_resolve_write_byte_ptrs_stable(ctx, address, byte_size, byte_ptrs, desired_value & mask)) {
+            return false;
+        }
         for (size_t offset = 0; offset < byte_size; ++offset) {
-            if (cpu_resolve_memory_access(ctx, address + offset, MM_PROT_WRITE, &byte_ptrs[offset], address, byte_size, desired_value & mask) != MM_ACCESS_OK) {
-                return false;
-            }
             old_value |= (uint64_t)(*byte_ptrs[offset]) << (offset * 8);
         }
         old_value &= mask;

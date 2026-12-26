@@ -121,7 +121,7 @@ inline const uint8_t* mm_shared_zero_page() {
 
 inline bool mm_patch_range_overlaps(uint64_t left_address, uint64_t left_size, uint64_t right_address, uint64_t right_size);
 inline const MM_PATCH_ENTRY* mm_find_patch_const(const MEMORY_MANAGER* mgr, uint64_t address);
-inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info, bool for_write = false);
+inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info, bool for_write = false, bool is_supervisor = false);
 
 inline bool mm_patch_bounds_may_contain(const MEMORY_MANAGER* mgr, uint64_t address) {
     return mgr && mgr->patch_count != 0 && address >= mgr->patch_min_address && address <= mgr->patch_max_address;
@@ -260,10 +260,16 @@ inline void mm_bump_page_code_version(MEMORY_MANAGER* mgr, uint64_t address) {
 inline size_t mm_cache_slot(uint64_t address);
 inline bool mm_walk_page_tables(MEMORY_MANAGER* mgr, uint64_t linear_addr, bool for_write,
                                 uint64_t* out_phys_addr, uint32_t* out_perms,
-                                uint32_t* out_cpu_attrs, bool* out_is_global = NULL);
+                                uint32_t* out_cpu_attrs, bool* out_is_global = NULL,
+                                bool is_supervisor = false, bool* out_cacheable_write = NULL,
+                                bool update_ad = true);
 
 inline uint64_t mm_translate_to_code_addr(MEMORY_MANAGER* mgr, uint64_t address) {
     if (!mgr || !mgr->paging_enabled) {
+        return address;
+    }
+    const uint64_t top = address >> 47;
+    if (top != 0ULL && top != 0x1FFFFULL) {
         return address;
     }
     const uint64_t page_base = address & CPUEAXH_PAGE_MASK;
@@ -273,24 +279,30 @@ inline uint64_t mm_translate_to_code_addr(MEMORY_MANAGER* mgr, uint64_t address)
     }
     uint64_t phys_addr = address;
     uint32_t perms = 0, attrs = 0;
-    if (mm_walk_page_tables(mgr, address, false, &phys_addr, &perms, &attrs, NULL)) {
+    if (mm_walk_page_tables(mgr, address, false, &phys_addr, &perms, &attrs, NULL, false, NULL, false)) {
         return phys_addr;
     }
     return address;
 }
 
-inline void mm_mark_page_executed(MEMORY_MANAGER* mgr, uint64_t address) {
+inline void mm_mark_phys_page_executed(MEMORY_MANAGER* mgr, uint64_t phys_addr) {
     if (!mgr) {
         return;
     }
-    const uint64_t code_addr = mm_translate_to_code_addr(mgr, address);
-    const uint32_t idx = mm_exec_bloom_index(code_addr);
+    const uint32_t idx = mm_exec_bloom_index(phys_addr);
     const uint64_t bit = (1ULL << (idx & 63u));
     if ((mgr->exec_page_bloom[idx >> 6] & bit) == 0) {
         mgr->exec_page_bloom[idx >> 6] |= bit;
         mgr->has_exec_pages = 1;
         mgr->tlb_generation++;
     }
+}
+
+inline void mm_mark_page_executed(MEMORY_MANAGER* mgr, uint64_t address) {
+    if (!mgr) {
+        return;
+    }
+    mm_mark_phys_page_executed(mgr, mm_translate_to_code_addr(mgr, address));
 }
 
 inline bool mm_is_page_executed(const MEMORY_MANAGER* mgr, uint64_t code_addr) {
@@ -320,6 +332,12 @@ inline void mm_notify_guest_write(MEMORY_MANAGER* mgr, uint64_t address, size_t 
             mgr->smc_last_new_ver = 0;
         }
     }
+    else if (mgr->smc_last_new_ver != 0 && mm_get_page_code_version(mgr, code_addr) == mgr->smc_last_new_ver) {
+        // A second write hit a page (or bloom bucket) before it was re-executed:
+        // invalidate selective SMC survival so entries from before the first write
+        // cannot falsely survive against the first write's stale range.
+        mgr->smc_last_new_ver = 0;
+    }
     // If write lands in the first 15 bytes of a page, a cross-page instruction
     // starting near the end of the previous page may span here even if this page
     // itself was never executed as an instruction start.
@@ -334,6 +352,9 @@ inline void mm_notify_guest_write(MEMORY_MANAGER* mgr, uint64_t address, size_t 
         const uint64_t last_code_addr = mm_translate_to_code_addr(mgr, last_address);
         if (mm_is_page_executed(mgr, last_code_addr)) {
             mm_bump_page_code_version(mgr, last_code_addr);
+            mgr->smc_last_new_ver = 0;
+        }
+        else if (mgr->smc_last_new_ver != 0 && mm_get_page_code_version(mgr, last_code_addr) == mgr->smc_last_new_ver) {
             mgr->smc_last_new_ver = 0;
         }
         if ((last_code_addr & (CPUEAXH_PAGE_SIZE - 1)) < 15u && last_address >= CPUEAXH_PAGE_SIZE) {
@@ -358,13 +379,13 @@ inline void mm_notify_external_write(MEMORY_MANAGER* mgr, uint64_t address, size
         mm_bump_code_version(mgr);
         return;
     }
-    mm_bump_page_code_version(mgr, address);
+    mm_bump_page_code_version(mgr, mm_translate_to_code_addr(mgr, address));
     if ((address & (CPUEAXH_PAGE_SIZE - 1)) < 15u && address >= CPUEAXH_PAGE_SIZE) {
-        mm_bump_page_code_version(mgr, address - CPUEAXH_PAGE_SIZE);
+        mm_bump_page_code_version(mgr, mm_translate_to_code_addr(mgr, address - CPUEAXH_PAGE_SIZE));
     }
     const uint64_t last_address = address + (uint64_t)(size - 1);
     if ((address ^ last_address) >= CPUEAXH_PAGE_SIZE) {
-        mm_bump_page_code_version(mgr, last_address);
+        mm_bump_page_code_version(mgr, mm_translate_to_code_addr(mgr, last_address));
     }
 }
 
@@ -398,14 +419,18 @@ inline void mm_flush_tlb_page(MEMORY_MANAGER* mgr, uint64_t linear_addr) {
         return;
     }
     mgr->tlb_generation++;
+    if (mgr->paging_enabled) {
+        // Flush entire 256-entry page_cache so 2MB/1GB huge-page sub-entries
+        // are always completely invalidated on INVLPG.
+        CPUEAXH_MEMSET(mgr->page_cache, 0, sizeof(mgr->page_cache));
+        return;
+    }
     const uint64_t page_base = align_down_page(linear_addr);
     const size_t slot = (size_t)(((page_base >> 12) ^ ((page_base >> 12) >> 10)) & (MM_PAGE_CACHE_SIZE - 1));
     if (mgr->page_cache[slot].valid && mgr->page_cache[slot].page_base == page_base) {
         mgr->page_cache[slot].valid = 0;
     }
-    if (!mgr->paging_enabled) {
-        mm_bump_page_code_version(mgr, linear_addr);
-    }
+    mm_bump_page_code_version(mgr, linear_addr);
 }
 
 inline void mm_set_paging_state(MEMORY_MANAGER* mgr, bool enabled, uint64_t cr3, bool nxe, bool wp, bool pge = false) {
@@ -1250,8 +1275,15 @@ inline bool mm_walk_page_tables(MEMORY_MANAGER* mgr,
                                 uint64_t* out_phys_addr,
                                 uint32_t* out_perms,
                                 uint32_t* out_cpu_attrs,
-                                bool* out_is_global) {
+                                bool* out_is_global,
+                                bool is_supervisor,
+                                bool* out_cacheable_write,
+                                bool update_ad) {
     if (!mgr || !out_phys_addr || !out_perms || !out_cpu_attrs) {
+        return false;
+    }
+    const uint64_t top = linear_addr >> 47;
+    if (top != 0ULL && top != 0x1FFFFULL) {
         return false;
     }
     const uint64_t kAddrMask = 0x000FFFFFFFFFF000ULL;
@@ -1273,7 +1305,7 @@ inline bool mm_walk_page_tables(MEMORY_MANAGER* mgr,
     for (int level = 0; level < 4; ++level) {
         const uint64_t entry_pa = table_pa + (((linear_addr >> shifts[level]) & 0x1FFULL) << 3);
         MM_ACCESS_INFO pte_info = {};
-        if (!mm_query_physical(mgr, entry_pa, &pte_info, true) || !pte_info.mapped || !pte_info.ptr) {
+        if (!mm_query_physical(mgr, entry_pa, &pte_info, false) || !pte_info.mapped || !pte_info.ptr) {
             return false;
         }
         uint64_t entry = 0;
@@ -1288,12 +1320,20 @@ inline bool mm_walk_page_tables(MEMORY_MANAGER* mgr,
         }
 
         const bool is_leaf = (level == 3) || ((level == 1 || level == 2) && (entry & kBitPS) != 0);
-        uint64_t updated = entry | kBitA;
-        if (is_leaf && for_write && eff_w) {
-            updated |= kBitD;
-        }
-        if (updated != entry && (pte_info.perms & MM_PROT_WRITE) != 0) {
-            CPUEAXH_MEMCPY(pte_info.ptr, &updated, 8);
+        const bool can_write = (eff_u || is_supervisor) && (eff_w || (is_supervisor && !mgr->paging_wp));
+        uint64_t updated = entry;
+        if (update_ad) {
+            updated |= kBitA;
+            if (is_leaf && for_write && can_write) {
+                updated |= kBitD;
+            }
+            if (updated != entry) {
+                MM_ACCESS_INFO pte_w = {};
+                if (mm_query_physical(mgr, entry_pa, &pte_w, true) && pte_w.mapped && pte_w.ptr &&
+                    (pte_w.perms & MM_PROT_WRITE) != 0) {
+                    CPUEAXH_MEMCPY(pte_w.ptr, &updated, 8);
+                }
+            }
         }
 
         if (is_leaf) {
@@ -1309,12 +1349,19 @@ inline bool mm_walk_page_tables(MEMORY_MANAGER* mgr,
             }
             *out_phys_addr = (entry & page_mask) | (linear_addr & off_mask);
             uint32_t perms = MM_PROT_READ;
-            if (eff_w) perms |= MM_PROT_WRITE;
+            // Only grant WRITE permission once PTE.D is set (so read-before-write
+            // still re-walks to set D=1 on the first write). Never cache WRITE
+            // when it was only granted via CR0.WP==0 supervisor override.
+            const bool dirty_set = (updated & kBitD) != 0;
+            if (can_write && dirty_set) perms |= MM_PROT_WRITE;
             if (!eff_nx) perms |= MM_PROT_EXEC;
             *out_perms = perms;
             *out_cpu_attrs = eff_u ? MM_CPU_ATTR_USER : 0u;
             if (out_is_global) {
                 *out_is_global = ((entry & kBitG) != 0);
+            }
+            if (out_cacheable_write) {
+                *out_cacheable_write = eff_w && dirty_set;
             }
             return true;
         }
@@ -1323,7 +1370,7 @@ inline bool mm_walk_page_tables(MEMORY_MANAGER* mgr,
     return false;
 }
 
-inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info, bool for_write) {
+inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_info, bool for_write, bool is_supervisor) {
     if (!mgr || !out_info) {
         return false;
     }
@@ -1345,7 +1392,8 @@ inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_
         uint32_t pt_perms = 0;
         uint32_t pt_attrs = 0;
         bool is_global = false;
-        if (!mm_walk_page_tables(mgr, address, for_write, &phys_addr, &pt_perms, &pt_attrs, &is_global)) {
+        bool cacheable_write = false;
+        if (!mm_walk_page_tables(mgr, address, for_write, &phys_addr, &pt_perms, &pt_attrs, &is_global, is_supervisor, &cacheable_write)) {
             out_info->ptr = NULL;
             out_info->perms = 0;
             out_info->cpu_attrs = 0;
@@ -1365,13 +1413,14 @@ inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_
             return true;
         }
         const uint32_t eff_perms = phys_info.perms & pt_perms;
+        const uint32_t cached_perms = cacheable_write ? eff_perms : (eff_perms & ~MM_PROT_WRITE);
         uint8_t* const host_page = phys_info.ptr - (size_t)(phys_addr & (CPUEAXH_PAGE_SIZE - 1));
         cache_entry->valid = 1;
         cache_entry->is_global = is_global ? 1u : 0u;
         cache_entry->page_base = page_base;
         cache_entry->phys_page_base = phys_addr & CPUEAXH_PAGE_MASK;
         cache_entry->host_page = host_page;
-        cache_entry->perms = (uint8_t)eff_perms;
+        cache_entry->perms = (uint8_t)cached_perms;
         cache_entry->cpu_attrs = (uint8_t)pt_attrs;
 
         out_info->ptr = phys_info.ptr;
@@ -1422,14 +1471,14 @@ inline bool mm_query(MEMORY_MANAGER* mgr, uint64_t address, MM_ACCESS_INFO* out_
     return true;
 }
 
-inline MM_ACCESS_STATUS mm_get_ptr_checked(MEMORY_MANAGER* mgr, uint64_t address, uint32_t perm, uint8_t** out_ptr, uint32_t* out_cpu_attrs = NULL) {
+inline MM_ACCESS_STATUS mm_get_ptr_checked(MEMORY_MANAGER* mgr, uint64_t address, uint32_t perm, uint8_t** out_ptr, uint32_t* out_cpu_attrs = NULL, bool is_supervisor = false) {
     if (!out_ptr) {
         return MM_ACCESS_UNMAPPED;
     }
 
     MM_ACCESS_INFO info = {};
     const bool for_write = (perm & MM_PROT_WRITE) != 0;
-    if (!mm_query(mgr, address, &info, for_write) || !info.mapped) {
+    if (!mm_query(mgr, address, &info, for_write, is_supervisor) || !info.mapped) {
         *out_ptr = NULL;
         if (out_cpu_attrs) {
             *out_cpu_attrs = 0;
@@ -1478,9 +1527,9 @@ inline MM_ACCESS_STATUS mm_read_byte_checked(MEMORY_MANAGER* mgr, uint64_t addre
     return MM_ACCESS_OK;
 }
 
-inline MM_ACCESS_STATUS mm_write_byte_checked(MEMORY_MANAGER* mgr, uint64_t address, uint8_t value, uint32_t* out_cpu_attrs = NULL) {
+inline MM_ACCESS_STATUS mm_write_byte_checked(MEMORY_MANAGER* mgr, uint64_t address, uint8_t value, uint32_t* out_cpu_attrs = NULL, bool is_supervisor = false) {
     uint8_t* ptr = NULL;
-    MM_ACCESS_STATUS status = mm_get_ptr_checked(mgr, address, MM_PROT_WRITE, &ptr, out_cpu_attrs);
+    MM_ACCESS_STATUS status = mm_get_ptr_checked(mgr, address, MM_PROT_WRITE, &ptr, out_cpu_attrs, is_supervisor);
     if (status != MM_ACCESS_OK) {
         return status;
     }

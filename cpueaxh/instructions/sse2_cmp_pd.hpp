@@ -37,7 +37,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -97,28 +97,33 @@ DecodedInstruction decode_sse2_cmp_pd_instruction(CPU_CONTEXT* ctx, uint8_t* cod
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3) {
-            if (*mandatory_prefix == 0 || *mandatory_prefix == prefix) {
-                *mandatory_prefix = prefix;
+            if (prefix == 0xF2 || prefix == 0xF3) {
+                if (*mandatory_prefix == 0 || *mandatory_prefix == 0x66 || *mandatory_prefix == prefix) {
+                    *mandatory_prefix = prefix;
+                }
+                else {
+                    has_unsupported_simd_prefix = true;
+                }
             }
-            else {
-                has_unsupported_simd_prefix = true;
+            else if (*mandatory_prefix == 0) {
+                *mandatory_prefix = 0x66;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -220,6 +225,10 @@ XMMRegister read_sse2_cmp_pd_packed_source(CPU_CONTEXT* ctx, const DecodedInstru
     if (mod == 3) {
         return get_xmm128(ctx, decode_sse2_cmp_pd_xmm_rm_index(ctx, inst->modrm));
     }
+    if ((inst->mem_address & 0x0FULL) != 0ULL) {
+        raise_gp_ctx(ctx, 0);
+        return XMMRegister{};
+    }
 
     return read_xmm_memory(ctx, inst->mem_address);
 }
@@ -254,6 +263,7 @@ inline void execute_sse2_cmp_pd_with_decoded(CPU_CONTEXT* ctx, const DecodedInst
     if (inst.opcode == 0x2E || inst.opcode == 0x2F) {
         double lhs = sse2_cmp_pd_bits_to_double(get_xmm128(ctx, dest).low);
         double rhs = sse2_cmp_pd_bits_to_double(read_sse2_cmp_pd_scalar_source_bits(ctx, &inst));
+        if (cpu_has_exception(ctx)) return;
         update_flags_comisd_ucomisd(ctx, lhs, rhs);
         return;
     }
@@ -262,6 +272,7 @@ inline void execute_sse2_cmp_pd_with_decoded(CPU_CONTEXT* ctx, const DecodedInst
         XMMRegister result = get_xmm128(ctx, dest);
         double lhs = sse2_cmp_pd_bits_to_double(result.low);
         double rhs = sse2_cmp_pd_bits_to_double(read_sse2_cmp_pd_scalar_source_bits(ctx, &inst));
+        if (cpu_has_exception(ctx)) return;
         result.low = evaluate_sse2_cmp_pd_predicate(lhs, rhs, (uint8_t)inst.immediate) ? 0xFFFFFFFFFFFFFFFFULL : 0x0000000000000000ULL;
         set_xmm128(ctx, dest, result);
         return;
@@ -269,6 +280,7 @@ inline void execute_sse2_cmp_pd_with_decoded(CPU_CONTEXT* ctx, const DecodedInst
 
     XMMRegister lhs = get_xmm128(ctx, dest);
     XMMRegister rhs = read_sse2_cmp_pd_packed_source(ctx, &inst);
+    if (cpu_has_exception(ctx)) return;
     XMMRegister result = {};
     for (int lane = 0; lane < 2; lane++) {
         double lhs_lane = sse2_cmp_pd_bits_to_double(get_sse2_cmp_pd_lane_bits(lhs, lane));
@@ -288,6 +300,7 @@ inline DecodedInstruction decode_sse2_cmp_pd_instruction_no_aux(CPU_CONTEXT* ctx
 void execute_sse2_cmp_pd(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     uint8_t mandatory_prefix = 0;
     DecodedInstruction inst = decode_sse2_cmp_pd_instruction(ctx, code, code_size, &mandatory_prefix);
+    if (cpu_has_exception(ctx)) return;
     inst.mandatory_prefix = mandatory_prefix;
     execute_sse2_cmp_pd_with_decoded(ctx, &inst);
 }

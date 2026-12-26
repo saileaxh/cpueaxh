@@ -88,11 +88,12 @@ static inline int evex_decode_vector_bits(CPU_CONTEXT* ctx, const EVEXPrefix* pr
 }
 
 static inline void apply_evex_state(CPU_CONTEXT* ctx, const EVEXPrefix* prefix) {
+    const bool is64 = cpu_is_64bit_code(ctx);
     ctx->rex_present = true;
     ctx->rex_w = ((prefix->byte2 >> 7) & 1) != 0;
-    ctx->rex_r = (prefix->byte1 & 0x80) == 0;
-    ctx->rex_x = (prefix->byte1 & 0x40) == 0;
-    ctx->rex_b = (prefix->byte1 & 0x20) == 0;
+    ctx->rex_r = is64 && ((prefix->byte1 & 0x80) == 0);
+    ctx->rex_x = is64 && ((prefix->byte1 & 0x40) == 0);
+    ctx->rex_b = is64 && ((prefix->byte1 & 0x20) == 0);
     ctx->operand_size_override = false;
     ctx->address_size_override = prefix->addr_size_override;
 }
@@ -108,6 +109,8 @@ static inline bool evex_validate_common(
     bool allow_zeroing,
     EVEXDecodedInstructionInfo* info) {
     if (prefix->opcode != opcode ||
+        (prefix->byte1 & 0x0C) != 0 ||
+        (cpu_is_64bit_code(ctx) && (prefix->byte1 & 0x10) == 0) ||
         (prefix->byte1 & 0x03) != map_select ||
         (prefix->byte2 & 0x03) != mandatory_prefix ||
         (prefix->byte2 & 0x04) == 0 ||
@@ -121,7 +124,12 @@ static inline bool evex_validate_common(
         if (cpu_has_exception(ctx)) {
             return false;
         }
-        info->source1 = evex_source1_index(prefix);
+        const int raw_src1 = evex_source1_index(prefix);
+        if (!cpu_is_64bit_code(ctx) && (raw_src1 & 0x08) != 0) {
+            raise_ud_ctx(ctx);
+            return false;
+        }
+        info->source1 = cpu_is_64bit_code(ctx) ? raw_src1 : (raw_src1 & 0x07);
         info->writemask = evex_writemask_index(prefix);
         info->zeroing = evex_zeroing(prefix);
     }
@@ -131,6 +139,10 @@ static inline bool evex_validate_common(
         return false;
     }
     if (!allow_zeroing && evex_zeroing(prefix)) {
+        raise_ud_ctx(ctx);
+        return false;
+    }
+    if (evex_zeroing(prefix) && evex_writemask_index(prefix) == 0) {
         raise_ud_ctx(ctx);
         return false;
     }
@@ -167,8 +179,31 @@ static inline DecodedInstruction decode_evex_modrm_imm_instruction(
     inst.address_size = cpu_decode_default_address_size(ctx);
 
     size_t offset = info->prefix.modrm_offset;
-    decode_modrm_movdq(ctx, &inst, code, code_size, &offset, false);
+    const bool bcast = (info->prefix.byte3 & 0x10u) != 0;
+    int disp8_scale = bcast ? (ctx->rex_w ? 8 : 4) : (info->vector_bits / 8);
+    if (map_select == 1u && opcode == 0xC4u) {
+        disp8_scale = 2; // VPINSRW: Tuple1 scalar m16
+    }
+    else if (map_select == 3u) {
+        if (opcode == 0x14u || opcode == 0x20u) {
+            disp8_scale = 1; // VPEXTRB / VPINSRB: Tuple1 scalar m8
+        }
+        else if (opcode == 0x15u) {
+            disp8_scale = 2; // VPEXTRW: Tuple1 scalar m16
+        }
+        else if (opcode == 0x16u || opcode == 0x22u) {
+            disp8_scale = ctx->rex_w ? 8 : 4; // VPEXTRD/Q / VPINSRD/Q: Tuple1 scalar m32/m64
+        }
+    }
+    decode_modrm_movdq(ctx, &inst, code, code_size, &offset, false, disp8_scale);
     if (cpu_has_exception(ctx)) {
+        return inst;
+    }
+    const bool rm_is_gpr = (map_select == 1u && opcode == 0xC4u) ||
+                           (map_select == 3u && (opcode == 0x14u || opcode == 0x15u || opcode == 0x16u ||
+                                                 opcode == 0x20u || opcode == 0x22u));
+    if (!rm_is_gpr && cpu_is_64bit_code(ctx) && ((inst.modrm >> 6) & 0x03u) == 3u && (info->prefix.byte1 & 0x40) == 0) {
+        raise_ud_ctx(ctx);
         return inst;
     }
 

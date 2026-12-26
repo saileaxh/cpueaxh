@@ -19,16 +19,59 @@ inline double& isa_x87_st(CPU_CONTEXT* ctx, uint32_t i) {
     return ctx->x87_st[(isa_x87_top(ctx) + i) & 7u];
 }
 
+inline uint16_t isa_x87_get_tag(const CPU_CONTEXT* ctx, uint32_t phys_idx) {
+    return (uint16_t)((ctx->x87_tag_word >> ((phys_idx & 7u) * 2u)) & 3u);
+}
+
 inline void isa_x87_set_tag(CPU_CONTEXT* ctx, uint32_t phys_idx, uint16_t tag2) {
     const uint32_t shift = (phys_idx & 7u) * 2u;
     ctx->x87_tag_word = (uint16_t)((ctx->x87_tag_word & ~(3u << shift)) | ((tag2 & 3u) << shift));
 }
 
+inline void isa_x87_swap_st(CPU_CONTEXT* ctx, uint32_t rm) {
+    const uint32_t p0 = isa_x87_top(ctx);
+    const uint32_t pi = (p0 + rm) & 7u;
+    const double t = ctx->x87_st[p0];
+    ctx->x87_st[p0] = ctx->x87_st[pi];
+    ctx->x87_st[pi] = t;
+    const uint16_t tag0 = isa_x87_get_tag(ctx, p0);
+    const uint16_t tagi = isa_x87_get_tag(ctx, pi);
+    isa_x87_set_tag(ctx, p0, tagi);
+    isa_x87_set_tag(ctx, pi, tag0);
+}
+
+inline void isa_x87_copy_st0_to(CPU_CONTEXT* ctx, uint32_t rm) {
+    const uint32_t p0 = isa_x87_top(ctx);
+    const uint32_t pi = (p0 + rm) & 7u;
+    ctx->x87_st[pi] = ctx->x87_st[p0];
+    isa_x87_set_tag(ctx, pi, isa_x87_get_tag(ctx, p0));
+}
+
+inline uint16_t isa_x87_classify_tag(double val) {
+    uint64_t bits = 0;
+    CPUEAXH_MEMCPY(&bits, &val, 8);
+    const uint32_t exp = (uint32_t)((bits >> 52) & 0x7FFu);
+    const uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
+    if (exp == 0u) {
+        return (frac == 0ULL) ? 1u : 2u; // Zero vs Denormal (Special)
+    }
+    if (exp == 0x7FFu) {
+        return 2u; // NaN / Inf (Special)
+    }
+    return 0u; // Valid
+}
+
+inline void isa_x87_update_tag(CPU_CONTEXT* ctx, uint32_t st_idx) {
+    const uint32_t phys = (isa_x87_top(ctx) + st_idx) & 7u;
+    isa_x87_set_tag(ctx, phys, isa_x87_classify_tag(ctx->x87_st[phys]));
+}
+
 inline void isa_x87_push(CPU_CONTEXT* ctx, double val) {
+    ctx->x87_mmx_active = 0;
     const uint32_t new_top = (isa_x87_top(ctx) - 1u) & 7u;
     isa_x87_set_top(ctx, new_top);
     ctx->x87_st[new_top] = val;
-    isa_x87_set_tag(ctx, new_top, (val == 0.0) ? 1u : 0u);
+    isa_x87_set_tag(ctx, new_top, isa_x87_classify_tag(val));
 }
 
 inline void isa_x87_pop(CPU_CONTEXT* ctx) {
@@ -350,31 +393,47 @@ inline double isa_x87_atan_unit(double t) {
 }
 
 inline double isa_x87_atan2(double y, double x) {
-    static constexpr double PI   = 3.1415926535897932384626433832795;
-    static constexpr double PIO2 = 1.5707963267948966192313216916398;
+    static constexpr double PI    = 3.1415926535897932384626433832795;
+    static constexpr double PIO2  = 1.5707963267948966192313216916398;
+    static constexpr double PIO4  = 0.7853981633974483096156608458199;
+    static constexpr double PI3O4 = 2.3561944901923449288469825374596;
     if (isa_x87_is_nan(y) || isa_x87_is_nan(x)) return isa_x87_qnan();
+    uint64_t xbits = 0, ybits = 0;
+    CPUEAXH_MEMCPY(&xbits, &x, 8);
+    CPUEAXH_MEMCPY(&ybits, &y, 8);
+    const bool xneg = (xbits >> 63) != 0;
+    const bool yneg = (ybits >> 63) != 0;
+    if (isa_x87_is_inf(y) && isa_x87_is_inf(x)) {
+        const double mag = xneg ? PI3O4 : PIO4;
+        return yneg ? -mag : mag;
+    }
     if (x == 0.0) {
         if (y > 0.0) return PIO2;
         if (y < 0.0) return -PIO2;
-        uint64_t xbits = 0, ybits = 0;
-        CPUEAXH_MEMCPY(&xbits, &x, 8);
-        CPUEAXH_MEMCPY(&ybits, &y, 8);
-        const bool xneg = (xbits >> 63) != 0;
-        const bool yneg = (ybits >> 63) != 0;
         if (!xneg) return yneg ? -0.0 : 0.0;
         return yneg ? -PI : PI;
     }
-    double ay = (y < 0.0) ? -y : y;
-    double ax = (x < 0.0) ? -x : x;
+    if (y == 0.0) {
+        if (!xneg) return yneg ? -0.0 : 0.0;
+        return yneg ? -PI : PI;
+    }
+    double ay = yneg ? -y : y;
+    double ax = xneg ? -x : x;
     double a;
-    if (ay <= ax) {
+    if (isa_x87_is_inf(ay)) {
+        a = PIO2;
+    }
+    else if (isa_x87_is_inf(ax)) {
+        a = 0.0;
+    }
+    else if (ay <= ax) {
         a = isa_x87_atan_unit(ay / ax);
     }
     else {
         a = PIO2 - isa_x87_atan_unit(ax / ay);
     }
-    if (x < 0.0) a = PI - a;
-    return (y < 0.0) ? -a : a;
+    if (xneg) a = PI - a;
+    return yneg ? -a : a;
 }
 
 inline double isa_x87_log2(double x) {
@@ -476,6 +535,7 @@ inline void isa_x87_fprem_common(CPU_CONTEXT* ctx, bool ieee_round) {
     double b = isa_x87_st(ctx, 1);
     if (isa_x87_is_nan(a) || isa_x87_is_nan(b) || isa_x87_is_inf(a) || b == 0.0) {
         isa_x87_st(ctx, 0) = isa_x87_qnan();
+        isa_x87_update_tag(ctx, 0);
         isa_x87_set_cc(ctx, false, false, false);
         return;
     }
@@ -514,6 +574,8 @@ inline void isa_x87_fprem_common(CPU_CONTEXT* ctx, bool ieee_round) {
             ra = -ra;
         }
         isa_x87_st(ctx, 0) = ra;
+    isa_x87_update_tag(ctx, 0);
+        isa_x87_update_tag(ctx, 0);
         isa_x87_set_cc(ctx, false, true, false); // C2 = 1 (incomplete reduction)
         ctx->x87_status_word &= (uint16_t)~(1u << 9);
         return;
@@ -563,6 +625,7 @@ inline void isa_x87_fprem_common(CPU_CONTEXT* ctx, bool ieee_round) {
         ra = -ra;
     }
     isa_x87_st(ctx, 0) = ra;
+    isa_x87_update_tag(ctx, 0);
 
     // Set C2=0 (complete reduction), C0=Q2, C3=Q1, C1=Q0 from |Q|
     const bool c0 = (q_low & 4ULL) != 0;
@@ -611,7 +674,29 @@ inline double isa_x87_read_f80(CPU_CONTEXT* ctx, uint64_t addr) {
         return d;
     }
     const int exp64 = exp80 - 16383 + 1023;
-    if (exp64 <= 0) return 0.0;
+    if (exp64 <= 0) {
+        const int shift = 1 - exp64;
+        uint64_t out = sign;
+        if (shift <= 53) {
+            const int rshift = 11 + shift;
+            uint64_t frac = 0;
+            if (rshift == 64) {
+                frac = (mant > 0x8000000000000000ULL) ? 1ULL : 0ULL;
+            }
+            else {
+                frac = mant >> rshift;
+                const uint64_t rem = mant & ((1ULL << rshift) - 1ULL);
+                const uint64_t half = 1ULL << (rshift - 1);
+                if (rem > half || (rem == half && (frac & 1ULL) != 0ULL)) {
+                    frac++;
+                }
+            }
+            out |= frac;
+        }
+        double d = 0.0;
+        CPUEAXH_MEMCPY(&d, &out, 8);
+        return d;
+    }
     if (exp64 >= 2047) {
         uint64_t out = sign | 0x7FF0000000000000ULL;
         double d = 0.0;
@@ -625,7 +710,7 @@ inline double isa_x87_read_f80(CPU_CONTEXT* ctx, uint64_t addr) {
     return d;
 }
 
-inline void isa_x87_write_f80(CPU_CONTEXT* ctx, uint64_t addr, double v) {
+inline void isa_x87_pack_f80_bytes(double v, uint8_t out10[10]) {
     uint64_t bits = 0;
     CPUEAXH_MEMCPY(&bits, &v, 8);
     const uint16_t sign = (uint16_t)((bits >> 63) << 15);
@@ -636,6 +721,16 @@ inline void isa_x87_write_f80(CPU_CONTEXT* ctx, uint64_t addr, double v) {
     if (exp64 == 0 && frac == 0) {
         mant = 0;
     }
+    else if (exp64 == 0) {
+        uint64_t f = frac;
+        int e = -1022;
+        while ((f & 0x0010000000000000ULL) == 0) {
+            f <<= 1;
+            --e;
+        }
+        sexp |= (uint16_t)(e + 16383);
+        mant = f << 11;
+    }
     else if (exp64 == 0x7FF) {
         sexp |= 0x7FFFu;
         mant = 0x8000000000000000ULL | (frac << 11);
@@ -644,22 +739,26 @@ inline void isa_x87_write_f80(CPU_CONTEXT* ctx, uint64_t addr, double v) {
         sexp |= (uint16_t)(exp64 - 1023 + 16383);
         mant = 0x8000000000000000ULL | (frac << 11);
     }
-    write_memory_qword(ctx, addr, mant);
-    if (!cpu_has_exception(ctx)) {
-        write_memory_word(ctx, addr + 8, sexp);
-    }
+    cpu_store_u64_le(out10, mant);
+    cpu_store_u16_le(out10 + 8, sexp);
+}
+
+inline void isa_x87_write_f80(CPU_CONTEXT* ctx, uint64_t addr, double v) {
+    uint8_t out10[10];
+    isa_x87_pack_f80_bytes(v, out10);
+    cpu_write_linear_bytes(ctx, addr, out10, 10, cpu_load_u64_le(out10));
 }
 
 inline void isa_x87_apply_arith(CPU_CONTEXT* ctx, uint8_t reg_op, double& dst, double rhs) {
     switch (reg_op) {
-    case 0: dst = dst + rhs; break; // FADD
-    case 1: dst = dst * rhs; break; // FMUL
+    case 0: dst = dst + rhs; isa_x87_update_tag(ctx, 0); break; // FADD
+    case 1: dst = dst * rhs; isa_x87_update_tag(ctx, 0); break; // FMUL
     case 2: isa_x87_compare(ctx, dst, rhs, false); break; // FCOM
     case 3: isa_x87_compare(ctx, dst, rhs, false); isa_x87_pop(ctx); break; // FCOMP
-    case 4: dst = dst - rhs; break; // FSUB
-    case 5: dst = rhs - dst; break; // FSUBR
-    case 6: dst = dst / rhs; break; // FDIV
-    case 7: dst = rhs / dst; break; // FDIVR
+    case 4: dst = dst - rhs; isa_x87_update_tag(ctx, 0); break; // FSUB
+    case 5: dst = rhs - dst; isa_x87_update_tag(ctx, 0); break; // FSUBR
+    case 6: dst = dst / rhs; isa_x87_update_tag(ctx, 0); break; // FDIV
+    case 7: dst = rhs / dst; isa_x87_update_tag(ctx, 0); break; // FDIVR
     default: break;
     }
 }
@@ -728,46 +827,77 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
             if (reg == 2) { isa_x87_write_f64(ctx, inst.mem_address, isa_x87_st(ctx, 0)); return; }
             if (reg == 3) { isa_x87_write_f64(ctx, inst.mem_address, isa_x87_st(ctx, 0)); if (!cpu_has_exception(ctx)) isa_x87_pop(ctx); return; }
             if (reg == 4) { // FRSTOR m94/108byte
-                const bool env16 = ctx->operand_size_override && !cpu_is_64bit_code(ctx);
+                const bool env16 = ((cpu_default_operand_size(ctx) == 16) != ctx->operand_size_override);
                 const uint64_t reg_off = env16 ? 14ULL : 28ULL;
                 const uint16_t cw = read_memory_word(ctx, inst.mem_address + 0);
                 const uint16_t sw = read_memory_word(ctx, inst.mem_address + (env16 ? 2ULL : 4ULL));
                 const uint16_t tw = read_memory_word(ctx, inst.mem_address + (env16 ? 4ULL : 8ULL));
                 if (cpu_has_exception(ctx)) return;
                 double st_vals[8] = {};
+                uint64_t mants[8] = {};
+                bool all_sexp_ffff = true;
                 for (uint32_t i = 0; i < 8u; ++i) {
-                    st_vals[i] = isa_x87_read_f80(ctx, inst.mem_address + reg_off + (uint64_t)i * 10ULL);
+                    const uint64_t slot_addr = inst.mem_address + reg_off + (uint64_t)i * 10ULL;
+                    mants[i] = read_memory_qword(ctx, slot_addr);
+                    const uint16_t sexp = read_memory_word(ctx, slot_addr + 8ULL);
+                    if (cpu_has_exception(ctx)) return;
+                    if (sexp != 0xFFFFu) all_sexp_ffff = false;
+                    st_vals[i] = isa_x87_read_f80(ctx, slot_addr);
                     if (cpu_has_exception(ctx)) return;
                 }
                 ctx->x87_control_word = cw;
                 ctx->x87_status_word  = sw;
                 ctx->x87_tag_word     = tw;
                 const uint32_t top = isa_x87_top(ctx);
+                const bool mmx_active = (tw == 0u && top == 0u && all_sexp_ffff);
+                ctx->x87_mmx_active   = mmx_active ? 1 : 0;
                 for (uint32_t i = 0; i < 8u; ++i) {
+                    ctx->mm[i] = mants[i];
                     ctx->x87_st[(top + i) & 7u] = st_vals[i];
                 }
                 return;
             }
             if (reg == 6) { // FNSAVE / FSAVE m94/108byte
-                const bool env16 = ctx->operand_size_override && !cpu_is_64bit_code(ctx);
-                const uint64_t reg_off = env16 ? 14ULL : 28ULL;
+                const bool env16 = ((cpu_default_operand_size(ctx) == 16) != ctx->operand_size_override);
+                const size_t reg_off = env16 ? 14u : 28u;
+                const size_t total_size = reg_off + 80u;
+                uint8_t img[108] = {};
                 if (env16) {
-                    write_memory_word(ctx, inst.mem_address + 0, ctx->x87_control_word);
-                    write_memory_word(ctx, inst.mem_address + 2, ctx->x87_status_word);
-                    write_memory_word(ctx, inst.mem_address + 4, ctx->x87_tag_word);
-                    write_memory_qword(ctx, inst.mem_address + 6, 0ULL);
+                    cpu_store_u16_le(img + 0, ctx->x87_control_word);
+                    cpu_store_u16_le(img + 2, ctx->x87_status_word);
+                    cpu_store_u16_le(img + 4, ctx->x87_tag_word);
                 }
                 else {
-                    write_memory_dword(ctx, inst.mem_address + 0,  0xFFFF0000u | ctx->x87_control_word);
-                    write_memory_dword(ctx, inst.mem_address + 4,  0xFFFF0000u | ctx->x87_status_word);
-                    write_memory_dword(ctx, inst.mem_address + 8,  0xFFFF0000u | ctx->x87_tag_word);
-                    write_memory_qword(ctx, inst.mem_address + 12, 0ULL);
-                    write_memory_qword(ctx, inst.mem_address + 20, 0ULL);
+                    cpu_store_u32_le(img + 0, 0xFFFF0000u | ctx->x87_control_word);
+                    cpu_store_u32_le(img + 4, 0xFFFF0000u | ctx->x87_status_word);
+                    cpu_store_u32_le(img + 8, 0xFFFF0000u | ctx->x87_tag_word);
                 }
-                if (cpu_has_exception(ctx)) return;
                 for (uint32_t i = 0; i < 8u; ++i) {
-                    isa_x87_write_f80(ctx, inst.mem_address + reg_off + (uint64_t)i * 10ULL, isa_x87_st(ctx, i));
+                    if (ctx->x87_mmx_active) {
+                        cpu_store_u64_le(img + reg_off + (size_t)i * 10u, ctx->mm[i]);
+                        cpu_store_u16_le(img + reg_off + (size_t)i * 10u + 8u, 0xFFFFu);
+                    }
+                    else {
+                        isa_x87_pack_f80_bytes(isa_x87_st(ctx, i), img + reg_off + (size_t)i * 10u);
+                    }
+                }
+                uint8_t* byte_ptrs[108] = {};
+                if (!cpu_resolve_linear_write_byte_ptrs(ctx, inst.mem_address, total_size, byte_ptrs, cpu_load_u64_le(img))) {
+                    return;
+                }
+                if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_WRITE)) {
+                    const uint64_t pre_tlb = ctx->mem_mgr ? ctx->mem_mgr->tlb_generation : 0ULL;
+                    cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_WRITE, inst.mem_address, total_size, cpu_load_u64_le(img));
                     if (cpu_has_exception(ctx)) return;
+                    if (ctx->mem_mgr && ctx->mem_mgr->tlb_generation != pre_tlb) {
+                        if (!cpu_resolve_linear_write_byte_ptrs(ctx, inst.mem_address, total_size, byte_ptrs, cpu_load_u64_le(img))) {
+                            return;
+                        }
+                    }
+                }
+                cpu_commit_linear_write_bytes(img, total_size, byte_ptrs);
+                if (ctx->mem_mgr) {
+                    mm_notify_guest_write(ctx->mem_mgr, inst.mem_address, total_size);
                 }
                 cpu_reset_x87_state(ctx);
                 return;
@@ -812,8 +942,7 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
                 const double ar = neg ? -r : r;
                 uint8_t bcd[10] = {};
                 if (!(ar >= 0.0 && ar < 1000000000000000000.0)) {
-                    // BCD indefinite encoding: FF FF FF FF FF FF FF C0 FF FF
-                    for (int i = 0; i < 7; ++i) bcd[i] = 0xFFu;
+                    // Intel SDM Vol. 1 Table 4-3 BCD integer indefinite: FFFF C000 0000 0000 0000h
                     bcd[7] = 0xC0u; bcd[8] = 0xFFu; bcd[9] = 0xFFu;
                 }
                 else {
@@ -825,10 +954,8 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
                     }
                     bcd[9] = neg ? 0x80u : 0x00u;
                 }
-                for (size_t i = 0; i < 10u; ++i) {
-                    write_memory_byte(ctx, inst.mem_address + i, bcd[i]);
-                    if (cpu_has_exception(ctx)) return;
-                }
+                cpu_write_linear_bytes(ctx, inst.mem_address, bcd, 10, cpu_load_u64_le(bcd));
+                if (cpu_has_exception(ctx)) return;
                 isa_x87_pop(ctx);
                 return;
             }
@@ -848,11 +975,19 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
         return;
     case 0xD9:
         if (reg == 0) { isa_x87_push(ctx, isa_x87_st(ctx, rm)); return; } // FLD ST(i)
-        if (reg == 1) { double t = isa_x87_st(ctx, 0); isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); isa_x87_st(ctx, rm) = t; return; } // FXCH
+        if (reg == 1) { isa_x87_swap_st(ctx, rm); return; } // FXCH
         if (modrm == 0xD0) return; // FNOP
-        if (reg == 3) { isa_x87_st(ctx, rm) = isa_x87_st(ctx, 0); isa_x87_pop(ctx); return; } // FSTP1 ST(i) alias
+        if (reg == 3) { isa_x87_copy_st0_to(ctx, rm); isa_x87_pop(ctx); return; } // FSTP1 ST(i) alias
         if (modrm == 0xE0) { isa_x87_st(ctx, 0) = -isa_x87_st(ctx, 0); return; } // FCHS
-        if (modrm == 0xE1) { double v = isa_x87_st(ctx, 0); isa_x87_st(ctx, 0) = (v < 0.0) ? -v : v; return; } // FABS
+        if (modrm == 0xE1) { // FABS: unconditionally clear sign bit (including -0.0 and -NaN)
+            double v = isa_x87_st(ctx, 0);
+            uint64_t bits = 0;
+            CPUEAXH_MEMCPY(&bits, &v, 8);
+            bits &= 0x7FFFFFFFFFFFFFFFULL;
+            CPUEAXH_MEMCPY(&v, &bits, 8);
+            isa_x87_st(ctx, 0) = v;
+            return;
+        }
         if (modrm == 0xE4) { isa_x87_compare(ctx, isa_x87_st(ctx, 0), 0.0, false); return; } // FTST
         if (modrm == 0xE5) { // FXAM
             const uint32_t top = isa_x87_top(ctx);
@@ -863,11 +998,13 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
             const bool sign = (bits >> 63) != 0;
             if (sign) ctx->x87_status_word |= (1u << 9);
             else      ctx->x87_status_word &= (uint16_t)~(1u << 9);
-            if (tag == 3u)              isa_x87_set_cc(ctx, true,  false, true);  // Empty (1,0,1)
-            else if (isa_x87_is_nan(v)) isa_x87_set_cc(ctx, false, false, true);  // NaN   (0,0,1)
-            else if (isa_x87_is_inf(v)) isa_x87_set_cc(ctx, false, true,  true);  // Inf   (0,1,1)
-            else if (v == 0.0)          isa_x87_set_cc(ctx, true,  false, false); // Zero  (1,0,0)
-            else                        isa_x87_set_cc(ctx, false, true,  false); // Normal(0,1,0)
+            if (tag == 3u)              isa_x87_set_cc(ctx, true,  false, true);  // Empty    (1,0,1)
+            else if (isa_x87_is_nan(v)) isa_x87_set_cc(ctx, false, false, true);  // NaN      (0,0,1)
+            else if (isa_x87_is_inf(v)) isa_x87_set_cc(ctx, false, true,  true);  // Inf      (0,1,1)
+            else if (v == 0.0)          isa_x87_set_cc(ctx, true,  false, false); // Zero     (1,0,0)
+            else if (((bits >> 52) & 0x7FFu) == 0u)
+                                        isa_x87_set_cc(ctx, true,  true,  false); // Denormal (1,1,0)
+            else                        isa_x87_set_cc(ctx, false, true,  false); // Normal   (0,1,0)
             return;
         }
         if (modrm == 0xE8) { isa_x87_push(ctx, 1.0); return; } // FLD1
@@ -879,12 +1016,14 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
         if (modrm == 0xEE) { isa_x87_push(ctx, 0.0); return; } // FLDZ
         if (modrm == 0xF0) { // F2XM1: ST(0) = 2^ST(0) - 1
             isa_x87_st(ctx, 0) = isa_x87_exp2m1(isa_x87_st(ctx, 0));
+            isa_x87_update_tag(ctx, 0);
             return;
         }
         if (modrm == 0xF1) { // FYL2X: ST(1) = ST(1) * log2(ST(0)), pop
             double res = isa_x87_st(ctx, 1) * isa_x87_log2(isa_x87_st(ctx, 0));
             isa_x87_pop(ctx);
             isa_x87_st(ctx, 0) = res;
+            isa_x87_update_tag(ctx, 0);
             return;
         }
         if (modrm == 0xF2) { // FPTAN: ST(0) = tan(ST(0)), push 1.0, C2=0 (or C2=1 if |x|>=2^63)
@@ -894,6 +1033,7 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
                 return;
             }
             isa_x87_st(ctx, 0) = s / c;
+            isa_x87_update_tag(ctx, 0);
             isa_x87_push(ctx, 1.0);
             ctx->x87_status_word &= (uint16_t)~(1u << 10); // C2 = 0
             return;
@@ -902,16 +1042,19 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
             double res = isa_x87_atan2(isa_x87_st(ctx, 1), isa_x87_st(ctx, 0));
             isa_x87_pop(ctx);
             isa_x87_st(ctx, 0) = res;
+            isa_x87_update_tag(ctx, 0);
             return;
         }
         if (modrm == 0xF4) { // FXTRACT: ST(0) = exp, push significand in [1,2)
             double v = isa_x87_st(ctx, 0);
             if (v == 0.0) {
                 isa_x87_st(ctx, 0) = isa_x87_inf(true);
+                isa_x87_update_tag(ctx, 0);
                 isa_x87_push(ctx, v);
             }
             else if (isa_x87_is_nan(v) || isa_x87_is_inf(v)) {
                 isa_x87_st(ctx, 0) = isa_x87_is_inf(v) ? isa_x87_inf(false) : v;
+                isa_x87_update_tag(ctx, 0);
                 isa_x87_push(ctx, v);
             }
             else {
@@ -927,6 +1070,7 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
                 double sig = 0.0;
                 CPUEAXH_MEMCPY(&sig, &sig_bits, 8);
                 isa_x87_st(ctx, 0) = (double)e;
+                isa_x87_update_tag(ctx, 0);
                 isa_x87_push(ctx, sig);
             }
             return;
@@ -939,9 +1083,10 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
             double res = isa_x87_st(ctx, 1) * isa_x87_log2p1(isa_x87_st(ctx, 0));
             isa_x87_pop(ctx);
             isa_x87_st(ctx, 0) = res;
+            isa_x87_update_tag(ctx, 0);
             return;
         }
-        if (modrm == 0xFA) { isa_x87_st(ctx, 0) = isa_x87_sqrt(isa_x87_st(ctx, 0)); return; } // FSQRT
+        if (modrm == 0xFA) { isa_x87_st(ctx, 0) = isa_x87_sqrt(isa_x87_st(ctx, 0)); isa_x87_update_tag(ctx, 0); return; } // FSQRT
         if (modrm == 0xFB) { // FSINCOS: ST(0) = sin(ST(0)), push cos(ST(0)), C2=0 (or C2=1 if |x|>=2^63)
             double s = 0.0, c = 0.0;
             if (!isa_x87_sin_cos(isa_x87_st(ctx, 0), &s, &c)) {
@@ -949,20 +1094,27 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
                 return;
             }
             isa_x87_st(ctx, 0) = s;
+            isa_x87_update_tag(ctx, 0);
             isa_x87_push(ctx, c);
             ctx->x87_status_word &= (uint16_t)~(1u << 10); // C2 = 0
             return;
         }
-        if (modrm == 0xFC) { isa_x87_st(ctx, 0) = isa_x87_round_fp(ctx, isa_x87_st(ctx, 0), false); return; } // FRNDINT
+        if (modrm == 0xFC) { isa_x87_st(ctx, 0) = isa_x87_round_fp(ctx, isa_x87_st(ctx, 0), false); isa_x87_update_tag(ctx, 0); return; } // FRNDINT
         if (modrm == 0xFD) { // FSCALE: ST(0) = ST(0) * 2^trunc(ST(1))
+            double st0 = isa_x87_st(ctx, 0);
             double st1 = isa_x87_st(ctx, 1);
-            if (isa_x87_is_nan(st1)) {
+            if (isa_x87_is_nan(st0) || isa_x87_is_nan(st1)) {
+                isa_x87_st(ctx, 0) = isa_x87_qnan();
+            }
+            else if ((st0 == 0.0 && isa_x87_is_inf(st1) && st1 > 0.0) ||
+                     (isa_x87_is_inf(st0) && isa_x87_is_inf(st1) && st1 < 0.0)) {
                 isa_x87_st(ctx, 0) = isa_x87_qnan();
             }
             else {
                 int exp_delta = (st1 > 4096.0) ? 4096 : ((st1 < -4096.0) ? -4096 : (int)isa_x87_trunc(st1));
-                isa_x87_st(ctx, 0) = isa_x87_ldexp(isa_x87_st(ctx, 0), exp_delta);
+                isa_x87_st(ctx, 0) = isa_x87_ldexp(st0, exp_delta);
             }
+            isa_x87_update_tag(ctx, 0);
             return;
         }
         if (modrm == 0xFE) { // FSIN
@@ -972,6 +1124,7 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
                 return;
             }
             isa_x87_st(ctx, 0) = s;
+            isa_x87_update_tag(ctx, 0);
             ctx->x87_status_word &= (uint16_t)~(1u << 10); // C2 = 0
             return;
         }
@@ -982,6 +1135,7 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
                 return;
             }
             isa_x87_st(ctx, 0) = c;
+            isa_x87_update_tag(ctx, 0);
             ctx->x87_status_word &= (uint16_t)~(1u << 10); // C2 = 0
             return;
         }
@@ -992,11 +1146,18 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
         const bool cf = (ctx->rflags & RFLAGS_CF) != 0;
         const bool zf = (ctx->rflags & RFLAGS_ZF) != 0;
         const bool pf = (ctx->rflags & RFLAGS_PF) != 0;
-        if (reg == 0) { if (cf) isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); return; }       // FCMOVB
-        if (reg == 1) { if (zf) isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); return; }       // FCMOVE
-        if (reg == 2) { if (cf || zf) isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); return; } // FCMOVBE
-        if (reg == 3) { if (pf) isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); return; }       // FCMOVU
-        raise_ud_ctx(ctx);
+        bool take = false;
+        if (reg == 0) take = cf;                // FCMOVB
+        else if (reg == 1) take = zf;           // FCMOVE
+        else if (reg == 2) take = (cf || zf);   // FCMOVBE
+        else if (reg == 3) take = pf;           // FCMOVU
+        else { raise_ud_ctx(ctx); return; }
+        if (take) {
+            const uint32_t p0 = isa_x87_top(ctx);
+            const uint32_t pi = (p0 + rm) & 7u;
+            ctx->x87_st[p0] = ctx->x87_st[pi];
+            isa_x87_set_tag(ctx, p0, isa_x87_get_tag(ctx, pi));
+        }
         return;
     }
     case 0xDB: {
@@ -1004,10 +1165,20 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
         const bool cf = (ctx->rflags & RFLAGS_CF) != 0;
         const bool zf = (ctx->rflags & RFLAGS_ZF) != 0;
         const bool pf = (ctx->rflags & RFLAGS_PF) != 0;
-        if (reg == 0) { if (!cf) isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); return; }        // FCMOVNB
-        if (reg == 1) { if (!zf) isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); return; }        // FCMOVNE
-        if (reg == 2) { if (!cf && !zf) isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); return; } // FCMOVNBE
-        if (reg == 3) { if (!pf) isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); return; }        // FCMOVNU
+        if (reg <= 3) {
+            bool take = false;
+            if (reg == 0) take = !cf;                // FCMOVNB
+            else if (reg == 1) take = !zf;           // FCMOVNE
+            else if (reg == 2) take = (!cf && !zf);  // FCMOVNBE
+            else if (reg == 3) take = !pf;           // FCMOVNU
+            if (take) {
+                const uint32_t p0 = isa_x87_top(ctx);
+                const uint32_t pi = (p0 + rm) & 7u;
+                ctx->x87_st[p0] = ctx->x87_st[pi];
+                isa_x87_set_tag(ctx, p0, isa_x87_get_tag(ctx, pi));
+            }
+            return;
+        }
         if (reg == 5) { isa_x87_compare(ctx, isa_x87_st(ctx, 0), isa_x87_st(ctx, rm), true); return; } // FUCOMI
         if (reg == 6) { isa_x87_compare(ctx, isa_x87_st(ctx, 0), isa_x87_st(ctx, rm), true); return; } // FCOMI
         raise_ud_ctx(ctx);
@@ -1026,13 +1197,14 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
         else if (reg == 6) d = s / d; // FDIVR ST(i), ST(0)
         else if (reg == 7) d = d / s; // FDIV  ST(i), ST(0)
         else { raise_ud_ctx(ctx); return; }
+        isa_x87_update_tag(ctx, rm);
         return;
     }
     case 0xDD:
         if (reg == 0) { isa_x87_set_tag(ctx, (isa_x87_top(ctx) + rm) & 7u, 3u); return; } // FFREE
-        if (reg == 1) { double t = isa_x87_st(ctx, 0); isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); isa_x87_st(ctx, rm) = t; return; } // FXCH4 alias
-        if (reg == 2) { isa_x87_st(ctx, rm) = isa_x87_st(ctx, 0); return; } // FST ST(i)
-        if (reg == 3) { isa_x87_st(ctx, rm) = isa_x87_st(ctx, 0); isa_x87_pop(ctx); return; } // FSTP ST(i)
+        if (reg == 1) { isa_x87_swap_st(ctx, rm); return; } // FXCH4 alias
+        if (reg == 2) { isa_x87_copy_st0_to(ctx, rm); return; } // FST ST(i)
+        if (reg == 3) { isa_x87_copy_st0_to(ctx, rm); isa_x87_pop(ctx); return; } // FSTP ST(i)
         if (reg == 4) { isa_x87_compare(ctx, isa_x87_st(ctx, 0), isa_x87_st(ctx, rm), false); return; } // FUCOM
         if (reg == 5) { isa_x87_compare(ctx, isa_x87_st(ctx, 0), isa_x87_st(ctx, rm), false); isa_x87_pop(ctx); return; } // FUCOMP
         raise_ud_ctx(ctx);
@@ -1049,13 +1221,14 @@ inline void execute_x87_arith(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size)
         else if (reg == 6) d = s / d; // FDIVRP
         else if (reg == 7) d = d / s; // FDIVP
         else { raise_ud_ctx(ctx); return; }
+        isa_x87_update_tag(ctx, rm);
         isa_x87_pop(ctx);
         return;
     }
     case 0xDF:
         if (reg == 0) { isa_x87_set_tag(ctx, (isa_x87_top(ctx) + rm) & 7u, 3u); isa_x87_pop(ctx); return; } // FFREEP ST(i)
-        if (reg == 1) { double t = isa_x87_st(ctx, 0); isa_x87_st(ctx, 0) = isa_x87_st(ctx, rm); isa_x87_st(ctx, rm) = t; return; } // FXCH7 alias
-        if (reg == 2 || reg == 3) { isa_x87_st(ctx, rm) = isa_x87_st(ctx, 0); isa_x87_pop(ctx); return; } // FSTP8 / FSTP9 aliases
+        if (reg == 1) { isa_x87_swap_st(ctx, rm); return; } // FXCH7 alias
+        if (reg == 2 || reg == 3) { isa_x87_copy_st0_to(ctx, rm); isa_x87_pop(ctx); return; } // FSTP8 / FSTP9 aliases
         if (reg == 5) { isa_x87_compare(ctx, isa_x87_st(ctx, 0), isa_x87_st(ctx, rm), true); isa_x87_pop(ctx); return; } // FUCOMIP
         if (reg == 6) { isa_x87_compare(ctx, isa_x87_st(ctx, 0), isa_x87_st(ctx, rm), true); isa_x87_pop(ctx); return; } // FCOMIP
         raise_ud_ctx(ctx);

@@ -144,8 +144,7 @@ DecodedInstruction decode_shld_shrd_instruction(CPU_CONTEXT* ctx, uint8_t* code,
         break;
     }
 
-    finalize_rip_relative_address(ctx, &inst, (int)offset);
-    ctx->last_inst_size = (int)offset;
+    isa_finalize_ea(ctx, &inst, offset);
     return inst;
 }
 

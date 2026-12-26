@@ -45,7 +45,7 @@ int fetch_instruction_bytes(CPU_CONTEXT* ctx, uint64_t addr, uint8_t* buf) {
         while (n < MAX_INST_FETCH) {
             const uint64_t current_address = addr + (uint64_t)n;
             uint8_t* ptr = NULL;
-            if (cpu_resolve_memory_access(ctx, current_address, MM_PROT_EXEC, &ptr, current_address, 1, 0) != MM_ACCESS_OK) {
+            if (cpu_resolve_memory_access(ctx, current_address, MM_PROT_EXEC, &ptr, current_address, 1, 0, n == 0) != MM_ACCESS_OK) {
                 break;
             }
 
@@ -70,7 +70,7 @@ int fetch_instruction_bytes(CPU_CONTEXT* ctx, uint64_t addr, uint8_t* buf) {
     int n = 0;
     for (int i = 0; i < MAX_INST_FETCH; i++) {
         uint8_t* ptr = NULL;
-        if (cpu_resolve_memory_access(ctx, addr + (uint64_t)i, MM_PROT_EXEC, &ptr, addr + (uint64_t)i, 1, 0) != MM_ACCESS_OK) {
+        if (cpu_resolve_memory_access(ctx, addr + (uint64_t)i, MM_PROT_EXEC, &ptr, addr + (uint64_t)i, 1, 0, i == 0) != MM_ACCESS_OK) {
             break;
         }
         buf[i] = *ptr;
@@ -111,8 +111,15 @@ static inline void cpu_executor_notify_fetched_bytes(CPU_CONTEXT* ctx, uint64_t 
     if (count > (int)decoded->byte_count) {
         count = (int)decoded->byte_count;
     }
+    if (count > MAX_INST_FETCH) {
+        count = MAX_INST_FETCH;
+    }
+    uint8_t local_bytes[MAX_INST_FETCH] = {};
+    if (count > 0) {
+        CPUEAXH_MEMCPY(local_bytes, decoded->bytes, (size_t)count);
+    }
     for (int i = 0; i < count; i++) {
-        cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_FETCH, rip + (uint64_t)i, 1, decoded->bytes[i]);
+        cpu_notify_memory_hook(ctx, CPUEAXH_HOOK_MEM_FETCH, rip + (uint64_t)i, 1, local_bytes[i]);
     }
 }
 
@@ -409,79 +416,116 @@ static inline bool cpu_executor_exec_inline_uop(CPU_CONTEXT* ctx, const DecodedI
         return true;
     }
     case DECODED_INLINE_MOV64_LOAD_DISP: {
-        uint64_t addr = ctx->regs[dec->u_src] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t dst = dec->u_dst;
+        const uint8_t base = dec->u_src;
+        const uint8_t len = dec->length;
+        uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
         if (dec->u_sib_index != 0xFF) {
             addr += ctx->regs[dec->u_sib_index] << dec->u_sib_scale;
         }
+        if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 8)) {
+            return true;
+        }
         const uint64_t val = read_memory_qword(ctx, addr);
         if (!cpu_has_exception(ctx)) {
-            ctx->regs[dec->u_dst] = val;
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->regs[dst] = val;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_MOV64_STORE_DISP: {
-        uint64_t addr = ctx->regs[dec->u_dst] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t base = dec->u_dst;
+        const uint8_t len = dec->length;
+        uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
         if (dec->u_sib_index != 0xFF) {
             addr += ctx->regs[dec->u_sib_index] << dec->u_sib_scale;
         }
+        if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 8)) {
+            return true;
+        }
         write_memory_qword(ctx, addr, ctx->regs[dec->u_src]);
         if (!cpu_has_exception(ctx)) {
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_MOV32_LOAD_DISP: {
-        const uint64_t addr = ctx->regs[dec->u_src] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t dst = dec->u_dst;
+        const uint8_t base = dec->u_src;
+        const uint8_t len = dec->length;
+        const uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 4)) {
+            return true;
+        }
         const uint32_t val = read_memory_dword(ctx, addr);
         if (!cpu_has_exception(ctx)) {
-            ctx->regs[dec->u_dst] = (uint64_t)val;
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->regs[dst] = (uint64_t)val;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_MOV32_STORE_DISP: {
-        const uint64_t addr = ctx->regs[dec->u_dst] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t base = dec->u_dst;
+        const uint8_t len = dec->length;
+        const uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 4)) {
+            return true;
+        }
         write_memory_dword(ctx, addr, (uint32_t)ctx->regs[dec->u_src]);
         if (!cpu_has_exception(ctx)) {
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_ALU64_LOAD_DISP: {
-        const uint64_t addr = ctx->regs[dec->u_src] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t dst = dec->u_dst;
+        const uint8_t base = dec->u_src;
+        const uint8_t op = dec->u_op;
+        const uint8_t len = dec->length;
+        const uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 8)) {
+            return true;
+        }
         const uint64_t rhs = read_memory_qword(ctx, addr);
         if (!cpu_has_exception(ctx)) {
-            const uint8_t dst = dec->u_dst;
-            cpu_executor_apply_alu64(ctx, dec->u_op, dst, ctx->regs[dst], rhs);
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            cpu_executor_apply_alu64(ctx, op, dst, ctx->regs[dst], rhs);
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_PUSH_R64: {
+        const uint8_t len = dec->length;
         const uint64_t val = ctx->regs[dec->u_src];
         const uint64_t new_rsp = ctx->regs[REG_RSP] - 8ULL;
-        ctx->regs[REG_RSP] = new_rsp;
+        if (!cpu_validate_stack_range(ctx, new_rsp, 8)) {
+            return true;
+        }
         write_memory_qword(ctx, new_rsp, val);
         if (!cpu_has_exception(ctx)) {
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->regs[REG_RSP] = new_rsp;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_POP_R64: {
+        const uint8_t dst = dec->u_dst;
+        const uint8_t len = dec->length;
         const uint64_t old_rsp = ctx->regs[REG_RSP];
+        if (!cpu_validate_stack_range(ctx, old_rsp, 8)) {
+            return true;
+        }
         const uint64_t val = read_memory_qword(ctx, old_rsp);
         if (!cpu_has_exception(ctx)) {
             ctx->regs[REG_RSP] = old_rsp + 8ULL;
-            ctx->regs[dec->u_dst] = val;
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->regs[dst] = val;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
@@ -494,9 +538,12 @@ static inline bool cpu_executor_exec_inline_uop(CPU_CONTEXT* ctx, const DecodedI
             return true;
         }
         const uint64_t new_rsp = ctx->regs[REG_RSP] - 8ULL;
-        ctx->regs[REG_RSP] = new_rsp;
+        if (!cpu_validate_stack_range(ctx, new_rsp, 8)) {
+            return true;
+        }
         write_memory_qword(ctx, new_rsp, next_rip);
         if (!cpu_has_exception(ctx)) {
+            ctx->regs[REG_RSP] = new_rsp;
             ctx->rip = target;
         }
         return true;
@@ -561,40 +608,46 @@ static inline bool cpu_executor_exec_inline_uop(CPU_CONTEXT* ctx, const DecodedI
         return true;
     }
     case DECODED_INLINE_MOV64_LOAD_RIP: {
-        const uint64_t addr = rip_pre + (uint64_t)dec->length + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t dst = dec->u_dst;
+        const uint8_t len = dec->length;
+        const uint64_t addr = rip_pre + (uint64_t)len + (uint64_t)(int64_t)dec->inline_jcc_disp32;
         const uint64_t val = read_memory_qword(ctx, addr);
         if (!cpu_has_exception(ctx)) {
-            ctx->regs[dec->u_dst] = val;
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->regs[dst] = val;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_MOV64_STORE_RIP: {
-        const uint64_t addr = rip_pre + (uint64_t)dec->length + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t len = dec->length;
+        const uint64_t addr = rip_pre + (uint64_t)len + (uint64_t)(int64_t)dec->inline_jcc_disp32;
         write_memory_qword(ctx, addr, ctx->regs[dec->u_src]);
         if (!cpu_has_exception(ctx)) {
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_MOV32_LOAD_RIP: {
-        const uint64_t addr = rip_pre + (uint64_t)dec->length + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t dst = dec->u_dst;
+        const uint8_t len = dec->length;
+        const uint64_t addr = rip_pre + (uint64_t)len + (uint64_t)(int64_t)dec->inline_jcc_disp32;
         const uint32_t val = read_memory_dword(ctx, addr);
         if (!cpu_has_exception(ctx)) {
-            ctx->regs[dec->u_dst] = (uint64_t)val;
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->regs[dst] = (uint64_t)val;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_MOV32_STORE_RIP: {
-        const uint64_t addr = rip_pre + (uint64_t)dec->length + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t len = dec->length;
+        const uint64_t addr = rip_pre + (uint64_t)len + (uint64_t)(int64_t)dec->inline_jcc_disp32;
         write_memory_dword(ctx, addr, (uint32_t)ctx->regs[dec->u_src]);
         if (!cpu_has_exception(ctx)) {
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
@@ -613,9 +666,12 @@ static inline bool cpu_executor_exec_inline_uop(CPU_CONTEXT* ctx, const DecodedI
             return true;
         }
         const uint64_t new_rsp = ctx->regs[REG_RSP] - 8ULL;
-        ctx->regs[REG_RSP] = new_rsp;
+        if (!cpu_validate_stack_range(ctx, new_rsp, 8)) {
+            return true;
+        }
         write_memory_qword(ctx, new_rsp, next_rip);
         if (!cpu_has_exception(ctx)) {
+            ctx->regs[REG_RSP] = new_rsp;
             ctx->rip = target;
         }
         return true;
@@ -633,28 +689,40 @@ static inline bool cpu_executor_exec_inline_uop(CPU_CONTEXT* ctx, const DecodedI
         return true;
     }
     case DECODED_INLINE_MOVZX8_LOAD: {
-        uint64_t addr = ctx->regs[dec->u_src] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t dst = dec->u_dst;
+        const uint8_t base = dec->u_src;
+        const uint8_t len = dec->length;
+        uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
         if (dec->u_sib_index != 0xFF) {
             addr += ctx->regs[dec->u_sib_index] << dec->u_sib_scale;
         }
+        if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 1)) {
+            return true;
+        }
         const uint8_t val = read_memory_byte(ctx, addr);
         if (!cpu_has_exception(ctx)) {
-            ctx->regs[dec->u_dst] = (uint64_t)val;
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->regs[dst] = (uint64_t)val;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
     case DECODED_INLINE_MOVZX16_LOAD: {
-        uint64_t addr = ctx->regs[dec->u_src] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+        const uint8_t dst = dec->u_dst;
+        const uint8_t base = dec->u_src;
+        const uint8_t len = dec->length;
+        uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
         if (dec->u_sib_index != 0xFF) {
             addr += ctx->regs[dec->u_sib_index] << dec->u_sib_scale;
         }
+        if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 2)) {
+            return true;
+        }
         const uint16_t val = read_memory_word(ctx, addr);
         if (!cpu_has_exception(ctx)) {
-            ctx->regs[dec->u_dst] = (uint64_t)val;
-            ctx->last_inst_size = dec->length;
-            ctx->rip = rip_pre + (uint64_t)dec->length;
+            ctx->regs[dst] = (uint64_t)val;
+            ctx->last_inst_size = len;
+            ctx->rip = rip_pre + (uint64_t)len;
         }
         return true;
     }
@@ -731,9 +799,16 @@ static inline int cpu_step_dispatch_decoded(CPU_CONTEXT* ctx, DecodedInst* decod
     //   * the prefetch buffer over-read past the instruction (page fast
     //     path), and
     //   * cache hits skipped fetch_instruction_bytes entirely.
-    if (!skip_fetch_notify) {
+    DecodedInst safe_copy;
+    const uint32_t copy_hook_mask = CPU_MEM_CALLBACK_HOOKS_MASK | (1u << CPUEAXH_HOOK_MEM_FETCH);
+    if ((ctx->active_hook_mask & copy_hook_mask) != 0) {
+        safe_copy = *decoded;
+        decoded = &safe_copy;
+    }
+    if (!skip_fetch_notify && cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_FETCH)) {
         cpu_executor_notify_fetched_bytes(ctx, rip_pre, decoded);
     }
+    const uint16_t saved_dec_flags = decoded->flags;
 
     {
         uint8_t* exec_bytes = decoded->bytes;
@@ -812,6 +887,7 @@ static inline int cpu_step_dispatch_decoded(CPU_CONTEXT* ctx, DecodedInst* decod
         // The fast handler is responsible for setting ctx->last_inst_size
         // (typically from dec->length), so the post-handler RIP advance
         // below sees the correct value without re-running the decoder.
+        const uint16_t dec_flags = decoded->flags;
         if (decoded->fast_handler) {
             decoded->fast_handler(ctx, decoded);
         }
@@ -821,14 +897,40 @@ static inline int cpu_step_dispatch_decoded(CPU_CONTEXT* ctx, DecodedInst* decod
         // handler == NULL && no flags: matches the legacy "0x0F1E NOP-like"
         // fallthrough where the original dispatcher invoked nothing yet still
         // advanced past the instruction using last_inst_size.
-    }
 
-    if (cpu_has_exception(ctx)) {
-        goto cpu_step_finish;
-    }
+        if (cpu_has_exception(ctx)) {
+            goto cpu_step_finish_with_flags;
+        }
 
-    if (!(decoded->flags & DECODED_FLAG_BRANCH)) {
-        ctx->rip = rip_pre + (uint64_t)ctx->last_inst_size;
+        if (!(dec_flags & DECODED_FLAG_BRANCH)) {
+            ctx->rip = rip_pre + (uint64_t)ctx->last_inst_size;
+        }
+
+cpu_step_finish_with_flags:
+        if (cpu_has_exception(ctx)) {
+            CPU_EXCEPTION_STATE exception_state = ctx->exception;
+            uint64_t saved_cr2 = ctx->control_regs[REG_CR2];
+            const int fault_inst_size = ctx->last_inst_size;
+            if (scalar_snapshot_valid) {
+                if (dec_flags & DECODED_FLAG_PARTIAL_PROGRESS) {
+                    cpu_restore_decode_transient_snapshot(ctx, &saved_scalar);
+                }
+                else {
+                    cpu_restore_scalar_snapshot(ctx, &saved_scalar);
+                    if (vector_snapshot_valid) {
+                        cpu_restore_vector_snapshot(ctx, &saved_vector);
+                    }
+                }
+            }
+            ctx->exception = exception_state;
+            ctx->control_regs[REG_CR2] = saved_cr2;
+            ctx->last_inst_size = fault_inst_size;
+            ctx->segment_override = -1;
+            return CPU_STEP_EXCEPTION;
+        }
+
+        ctx->segment_override = -1;
+        return result_code;
     }
 
 cpu_step_finish:
@@ -836,7 +938,7 @@ cpu_step_finish:
         CPU_EXCEPTION_STATE exception_state = ctx->exception;
         uint64_t saved_cr2 = ctx->control_regs[REG_CR2];
         if (scalar_snapshot_valid) {
-            if (decoded->flags & DECODED_FLAG_PARTIAL_PROGRESS) {
+            if (saved_dec_flags & DECODED_FLAG_PARTIAL_PROGRESS) {
                 cpu_restore_decode_transient_snapshot(ctx, &saved_scalar);
             }
             else {
@@ -871,8 +973,13 @@ int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, in
     // cpu_raise_exception always overwrites error_code when it fires, so a
     // stale value never reaches the guest.
 
-    if (ctx->pending_irq_valid && cpu_try_deliver_pending_irq(ctx)) {
-        return CPU_STEP_OK;
+    if (ctx->pending_irq_valid) {
+        if (cpu_try_deliver_pending_irq(ctx)) {
+            return CPU_STEP_OK;
+        }
+        if (cpu_has_exception(ctx)) {
+            return CPU_STEP_EXCEPTION;
+        }
     }
     const uint64_t rip_pre = ctx->rip;
 
@@ -919,7 +1026,13 @@ int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, in
         }
         if (fetched == 0) {
             ctx->segment_override = -1;
-            return cpu_has_exception(ctx) ? CPU_STEP_EXCEPTION : CPU_STEP_FETCH_ERR;
+            if (cpu_has_exception(ctx)) {
+                if (cpu_try_deliver_exception_via_idt(ctx)) {
+                    return CPU_STEP_OK;
+                }
+                return CPU_STEP_EXCEPTION;
+            }
+            return CPU_STEP_FETCH_ERR;
         }
         if (cpu_has_exception(ctx)) {
             speculative_fetch_pf = ctx->exception;
@@ -935,10 +1048,22 @@ int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, in
                 ctx->exception = speculative_fetch_pf;
                 ctx->control_regs[REG_CR2] = speculative_fetch_cr2;
                 ctx->segment_override = -1;
+                if (cpu_try_deliver_exception_via_idt(ctx)) {
+                    return CPU_STEP_OK;
+                }
                 return CPU_STEP_EXCEPTION;
             }
             ctx->segment_override = -1;
-            return cpu_has_exception(ctx) ? CPU_STEP_EXCEPTION : CPU_STEP_FETCH_ERR;
+            if (!cpu_has_exception(ctx) && fetched >= MAX_INST_FETCH) {
+                raise_gp_ctx(ctx, 0);
+            }
+            if (cpu_has_exception(ctx)) {
+                if (cpu_try_deliver_exception_via_idt(ctx)) {
+                    return CPU_STEP_OK;
+                }
+                return CPU_STEP_EXCEPTION;
+            }
+            return CPU_STEP_FETCH_ERR;
         }
 
         // Only cache into InstCache when no cross-page prefetch fault occurred,
@@ -971,10 +1096,14 @@ int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, in
         return cpu_has_exception(ctx) ? CPU_STEP_EXCEPTION : CPU_STEP_FETCH_ERR;
     }
 
+    if (speculative_fetch_pf.code != CPU_EXCEPTION_NONE) {
+        ctx->last_inst_size = 0;
+    }
     int dispatch_res = cpu_step_dispatch_decoded(ctx, decoded, rip_pre);
     if (speculative_fetch_pf.code != CPU_EXCEPTION_NONE &&
         dispatch_res == CPU_STEP_EXCEPTION &&
-        ctx->exception.code == CPU_EXCEPTION_GP) {
+        ctx->exception.code == CPU_EXCEPTION_GP &&
+        !(ctx->last_inst_size > 0 && ctx->last_inst_size <= (int)decoded->byte_count)) {
         ctx->exception = speculative_fetch_pf;
         ctx->control_regs[REG_CR2] = speculative_fetch_cr2;
     }
@@ -1025,7 +1154,15 @@ int cpu_step_decoded_slot(CPU_CONTEXT* ctx, InstCacheEntry* slot) {
     return cpu_step_dispatch_decoded(ctx, &slot->decoded, ctx->rip);
 }
 
-DecodedInst* cpu_resolve_decoded_at(CPU_CONTEXT* ctx, uint64_t rip, DecodedInst* local_storage, int* out_error_status) {
+DecodedInst* cpu_resolve_decoded_at(CPU_CONTEXT* ctx, uint64_t rip, DecodedInst* local_storage, int* out_error_status,
+                                    CPU_EXCEPTION_STATE* out_spec_pf = NULL, uint64_t* out_spec_cr2 = NULL) {
+    if (out_spec_pf) {
+        out_spec_pf->code = CPU_EXCEPTION_NONE;
+        out_spec_pf->error_code = 0;
+    }
+    if (out_spec_cr2) {
+        *out_spec_cr2 = 0;
+    }
     if (out_error_status) {
         *out_error_status = CPU_STEP_OK;
     }
@@ -1071,6 +1208,9 @@ DecodedInst* cpu_resolve_decoded_at(CPU_CONTEXT* ctx, uint64_t rip, DecodedInst*
             ctx->exception = speculative_fetch_pf;
             ctx->control_regs[REG_CR2] = speculative_fetch_cr2;
         }
+        else if (!cpu_has_exception(ctx) && fetched >= MAX_INST_FETCH) {
+            raise_gp_ctx(ctx, 0);
+        }
         ctx->segment_override = -1;
         if (out_error_status) {
             *out_error_status = cpu_has_exception(ctx) ? CPU_STEP_EXCEPTION : CPU_STEP_FETCH_ERR;
@@ -1083,21 +1223,12 @@ DecodedInst* cpu_resolve_decoded_at(CPU_CONTEXT* ctx, uint64_t rip, DecodedInst*
             speculative_fetch_pf.code = CPU_EXCEPTION_NONE;
         }
         else {
-            // Execute/fail cleanly without poisoning InstCache; if truncated
-            // mid-instruction, restore the exact cross-page #PF.
-            if (local_storage->handler) {
-                DecoderCtxScratch scratch;
-                decoder_save_ctx_scratch(&scratch, ctx);
-                int probe_st = cpu_step_dispatch_decoded(ctx, local_storage, rip, true);
-                const bool was_trunc_gp = (probe_st == CPU_STEP_EXCEPTION && ctx->exception.code == CPU_EXCEPTION_GP);
-                decoder_restore_ctx_scratch(ctx, &scratch);
-                if (was_trunc_gp) {
-                    ctx->exception = speculative_fetch_pf;
-                    ctx->control_regs[REG_CR2] = speculative_fetch_cr2;
-                    if (out_error_status) *out_error_status = CPU_STEP_EXCEPTION;
-                    return NULL;
-                }
-            }
+            // Do NOT execute local_storage->handler as a live probe here (that
+            // would commit side effects twice!). Propagate the speculative
+            // cross-page #PF to the caller so a truncation #GP during actual
+            // execution is cleanly promoted to the exact cross-page #PF.
+            if (out_spec_pf) *out_spec_pf = speculative_fetch_pf;
+            if (out_spec_cr2) *out_spec_cr2 = speculative_fetch_cr2;
             return local_storage;
         }
     }
@@ -1183,8 +1314,13 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
         }
         if (cpu_has_hook_type(ctx, CPUEAXH_HOOK_CODE_PRE) ||
             cpu_has_hook_type(ctx, CPUEAXH_HOOK_CODE_POST) ||
+            ctx->pending_irq_valid ||
             cpu_has_hook_type(ctx, CPUEAXH_HOOK_MEM_FETCH) ||
             (!require_known_not_escape && cpu_has_any_escape(ctx))) {
+            *io_executed = executed;
+            return CPU_STEP_OK;
+        }
+        if (ctx->inst_cache != cache || cache->slots != slots) {
             *io_executed = executed;
             return CPU_STEP_OK;
         }
@@ -1356,15 +1492,29 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
         // untouched and we can safely skip the ~440-byte scalar snapshot.
         switch (ik) {
         case DECODED_INLINE_MOV64_LOAD_DISP: {
-            const uint64_t addr = ctx->regs[dec->u_src] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+            const uint8_t dst_reg = dec->u_dst;
+            const uint8_t base = dec->u_src;
+            const uint8_t len = dec->length;
+            uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+            if (dec->u_sib_index != 0xFFu) {
+                addr += ctx->regs[dec->u_sib_index] << dec->u_sib_scale;
+            }
+            if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 8)) {
+                *io_executed = executed;
+                return CPU_STEP_EXCEPTION;
+            }
             const uint64_t val = read_memory_qword(ctx, addr);
             if (cpu_has_exception(ctx)) {
                 *io_executed = executed;
                 return CPU_STEP_EXCEPTION;
             }
-            ctx->regs[dec->u_dst] = val;
-            ctx->rip = rip + (uint64_t)dec->length;
+            ctx->regs[dst_reg] = val;
+            ctx->rip = rip + (uint64_t)len;
             executed++;
+            if (ctx->inst_cache != cache || cache->slots != slots) {
+                *io_executed = executed;
+                return CPU_STEP_OK;
+            }
             prev_slot = slot;
             prev_was_taken_branch = false;
             has_hint = slot->has_next != 0;
@@ -1372,14 +1522,27 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
             continue;
         }
         case DECODED_INLINE_MOV64_STORE_DISP: {
-            const uint64_t addr = ctx->regs[dec->u_dst] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+            const uint8_t base = dec->u_dst;
+            const uint8_t len = dec->length;
+            uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+            if (dec->u_sib_index != 0xFFu) {
+                addr += ctx->regs[dec->u_sib_index] << dec->u_sib_scale;
+            }
+            if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 8)) {
+                *io_executed = executed;
+                return CPU_STEP_EXCEPTION;
+            }
             write_memory_qword(ctx, addr, ctx->regs[dec->u_src]);
             if (cpu_has_exception(ctx)) {
                 *io_executed = executed;
                 return CPU_STEP_EXCEPTION;
             }
-            ctx->rip = rip + (uint64_t)dec->length;
+            ctx->rip = rip + (uint64_t)len;
             executed++;
+            if (ctx->inst_cache != cache || cache->slots != slots) {
+                *io_executed = executed;
+                return CPU_STEP_OK;
+            }
             prev_slot = slot;
             prev_was_taken_branch = false;
             has_hint = slot->has_next != 0;
@@ -1387,16 +1550,27 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
             continue;
         }
         case DECODED_INLINE_ALU64_LOAD_DISP: {
-            const uint64_t addr = ctx->regs[dec->u_src] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+            const uint8_t dst = dec->u_dst;
+            const uint8_t base = dec->u_src;
+            const uint8_t op = dec->u_op;
+            const uint8_t len = dec->length;
+            const uint64_t addr = ctx->regs[base] + (uint64_t)(int64_t)dec->inline_jcc_disp32;
+            if ((base == REG_RSP || base == REG_RBP) && !cpu_validate_stack_range(ctx, addr, 8)) {
+                *io_executed = executed;
+                return CPU_STEP_EXCEPTION;
+            }
             const uint64_t rhs = read_memory_qword(ctx, addr);
             if (cpu_has_exception(ctx)) {
                 *io_executed = executed;
                 return CPU_STEP_EXCEPTION;
             }
-            const uint8_t dst = dec->u_dst;
-            cpu_executor_apply_alu64(ctx, dec->u_op, dst, ctx->regs[dst], rhs);
-            ctx->rip = rip + (uint64_t)dec->length;
+            cpu_executor_apply_alu64(ctx, op, dst, ctx->regs[dst], rhs);
+            ctx->rip = rip + (uint64_t)len;
             executed++;
+            if (ctx->inst_cache != cache || cache->slots != slots) {
+                *io_executed = executed;
+                return CPU_STEP_OK;
+            }
             prev_slot = slot;
             prev_was_taken_branch = false;
             has_hint = slot->has_next != 0;
@@ -1404,16 +1578,25 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
             continue;
         }
         case DECODED_INLINE_PUSH_R64: {
+            const uint8_t len = dec->length;
             const uint64_t val = ctx->regs[dec->u_src];
             const uint64_t new_rsp = ctx->regs[REG_RSP] - 8ULL;
+            if (!cpu_validate_stack_range(ctx, new_rsp, 8)) {
+                *io_executed = executed;
+                return CPU_STEP_EXCEPTION;
+            }
             write_memory_qword(ctx, new_rsp, val);
             if (cpu_has_exception(ctx)) {
                 *io_executed = executed;
                 return CPU_STEP_EXCEPTION;
             }
             ctx->regs[REG_RSP] = new_rsp;
-            ctx->rip = rip + (uint64_t)dec->length;
+            ctx->rip = rip + (uint64_t)len;
             executed++;
+            if (ctx->inst_cache != cache || cache->slots != slots) {
+                *io_executed = executed;
+                return CPU_STEP_OK;
+            }
             prev_slot = slot;
             prev_was_taken_branch = false;
             has_hint = slot->has_next != 0;
@@ -1421,16 +1604,26 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
             continue;
         }
         case DECODED_INLINE_POP_R64: {
+            const uint8_t dst_reg = dec->u_dst;
+            const uint8_t len = dec->length;
             const uint64_t old_rsp = ctx->regs[REG_RSP];
+            if (!cpu_validate_stack_range(ctx, old_rsp, 8)) {
+                *io_executed = executed;
+                return CPU_STEP_EXCEPTION;
+            }
             const uint64_t val = read_memory_qword(ctx, old_rsp);
             if (cpu_has_exception(ctx)) {
                 *io_executed = executed;
                 return CPU_STEP_EXCEPTION;
             }
             ctx->regs[REG_RSP] = old_rsp + 8ULL;
-            ctx->regs[dec->u_dst] = val;
-            ctx->rip = rip + (uint64_t)dec->length;
+            ctx->regs[dst_reg] = val;
+            ctx->rip = rip + (uint64_t)len;
             executed++;
+            if (ctx->inst_cache != cache || cache->slots != slots) {
+                *io_executed = executed;
+                return CPU_STEP_OK;
+            }
             prev_slot = slot;
             prev_was_taken_branch = false;
             has_hint = slot->has_next != 0;
@@ -1438,7 +1631,8 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
             continue;
         }
         case DECODED_INLINE_CALL_REL32: {
-            const uint64_t next_rip = rip + (uint64_t)dec->length;
+            const uint8_t len = dec->length;
+            const uint64_t next_rip = rip + (uint64_t)len;
             const uint64_t target = next_rip + (uint64_t)(int64_t)dec->inline_jcc_disp32;
             if (!cpu_is_canonical_address(target)) {
                 raise_gp_ctx(ctx, 0);
@@ -1446,6 +1640,10 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
                 return CPU_STEP_EXCEPTION;
             }
             const uint64_t new_rsp = ctx->regs[REG_RSP] - 8ULL;
+            if (!cpu_validate_stack_range(ctx, new_rsp, 8)) {
+                *io_executed = executed;
+                return CPU_STEP_EXCEPTION;
+            }
             write_memory_qword(ctx, new_rsp, next_rip);
             if (cpu_has_exception(ctx)) {
                 *io_executed = executed;
@@ -1453,8 +1651,12 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
             }
             ctx->regs[REG_RSP] = new_rsp;
             ctx->rip = target;
-            ctx->last_inst_size = dec->length;
+            ctx->last_inst_size = len;
             executed++;
+            if (ctx->inst_cache != cache || cache->slots != slots) {
+                *io_executed = executed;
+                return CPU_STEP_OK;
+            }
             prev_slot = slot;
             prev_was_taken_branch = true;
             has_hint = slot->has_target != 0;
@@ -1463,7 +1665,12 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
         }
         case DECODED_INLINE_RET_NEAR_NO_IMM: {
             if (dec->near_ret_op_size == 64 && ctx->cs.descriptor.long_mode) {
+                const int ret_len = (int)dec->near_ret_prefix_len + 1;
                 const uint64_t old_rsp = ctx->regs[REG_RSP];
+                if (!cpu_validate_stack_range(ctx, old_rsp, 8)) {
+                    *io_executed = executed;
+                    return CPU_STEP_EXCEPTION;
+                }
                 const uint64_t target = read_memory_qword(ctx, old_rsp);
                 if (cpu_has_exception(ctx)) {
                     *io_executed = executed;
@@ -1476,8 +1683,12 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
                 }
                 ctx->regs[REG_RSP] = old_rsp + 8ULL;
                 ctx->rip = target;
-                ctx->last_inst_size = (int)dec->near_ret_prefix_len + 1;
+                ctx->last_inst_size = ret_len;
                 executed++;
+                if (ctx->inst_cache != cache || cache->slots != slots) {
+                    *io_executed = executed;
+                    return CPU_STEP_OK;
+                }
                 prev_slot = NULL;
                 has_hint = false;
                 continue;
@@ -1489,6 +1700,7 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
         }
 
         // General cached dispatch (handles SIMD, fast_handlers, and legacy handlers).
+        const uint16_t dec_flags_saved = dec->flags;
         int status = cpu_step_dispatch_decoded(ctx, dec, rip);
         if (status != CPU_STEP_OK) {
             *io_executed = executed;
@@ -1496,6 +1708,10 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
         }
 
         executed++;
+        if (ctx->inst_cache != cache || cache->slots != slots) {
+            *io_executed = executed;
+            return CPU_STEP_OK;
+        }
         // If a memory hook callback dynamically installed a code/fetch hook,
         // yield back to the outer loop immediately.
         if (require_known_not_escape &&
@@ -1506,7 +1722,7 @@ int cpu_run_fast_burst(CPU_CONTEXT* ctx,
             return CPU_STEP_OK;
         }
 
-        if (!(dec->flags & DECODED_FLAG_BRANCH)) {
+        if (!(dec_flags_saved & DECODED_FLAG_BRANCH)) {
             prev_slot = slot;
             prev_was_taken_branch = false;
             has_hint = slot->has_next != 0;
@@ -1544,7 +1760,7 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
 
     const uint64_t page_base = start_rip & CPUEAXH_PAGE_MASK;
     const uint64_t page_end  = page_base + CPUEAXH_PAGE_SIZE;
-    const uint64_t safe_end  = mem_mgr->paging_enabled ? (page_end - MAX_INST_FETCH) : page_end;
+    const uint64_t safe_end  = (mem_mgr->paging_enabled || ctx->cpl == 3u) ? (page_end - MAX_INST_FETCH) : page_end;
 
     uint64_t cur_rip = start_rip;
     uint8_t  count   = 0;
@@ -1579,6 +1795,10 @@ static bool cpu_bb_compile(CPU_CONTEXT* ctx,
             CPU_EXCEPTION_STATE saved_exc = ctx->exception;
             uint64_t saved_cr2 = ctx->control_regs[REG_CR2];
             int fetched = fetch_instruction_bytes(ctx, cur_rip, local_buf);
+            if (ctx->inst_cache != icache || !icache->slots || !ctx->bb_cache || !ctx->bb_cache->slots) {
+                return false;
+            }
+            slot = &icache->slots[ic_idx];
             if (fetched == 0 || cpu_has_exception(ctx)) {
                 ctx->exception = saved_exc;
                 ctx->control_regs[REG_CR2] = saved_cr2;
@@ -2168,7 +2388,7 @@ static constexpr uint64_t CPU_FAST_TLB_GEN_DISABLED = ~0ULL;
 
 static inline void cpu_fast_tlb_sync(CPU_CONTEXT* ctx) {
     MEMORY_MANAGER* const mem_mgr = ctx->mem_mgr;
-    if ((ctx->active_hook_mask & CPU_MEM_CALLBACK_HOOKS_MASK) != 0 || mem_mgr->patch_count != 0) {
+    if ((ctx->active_hook_mask & CPU_MEM_CALLBACK_HOOKS_MASK) != 0) {
         if (ctx->fast_tlb_gen != CPU_FAST_TLB_GEN_DISABLED) {
             cpu_fast_tlb_flush_all(ctx);
             ctx->fast_tlb_gen = CPU_FAST_TLB_GEN_DISABLED;
@@ -2184,7 +2404,8 @@ static inline void cpu_fast_tlb_sync(CPU_CONTEXT* ctx) {
 
 static inline void cpu_fast_tlb_try_fill(CPU_CONTEXT* ctx, uint64_t addr, bool is_write) {
     MEMORY_MANAGER* const mem_mgr = ctx->mem_mgr;
-    if ((ctx->active_hook_mask & CPU_MEM_CALLBACK_HOOKS_MASK) != 0 ||
+    if (ctx->fast_tlb_gen == CPU_FAST_TLB_GEN_DISABLED ||
+        (ctx->active_hook_mask & CPU_MEM_CALLBACK_HOOKS_MASK) != 0 ||
         mm_page_may_have_patch(mem_mgr, addr) ||
         (cpu_uses_canonical_addresses(ctx) && !cpu_is_canonical_address(addr))) {
         return;
@@ -2293,13 +2514,25 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
             *io_executed = executed;
             return CPU_STEP_OK;
         }
-        if (ctx->pending_irq_valid && cpu_try_deliver_pending_irq(ctx)) {
-            cpu_fast_tlb_sync(ctx);
-            prev_bb = NULL;
-            has_hint = false;
-            continue;
+        if (ctx->pending_irq_valid) {
+            if (cpu_try_deliver_pending_irq(ctx)) {
+                cpu_fast_tlb_sync(ctx);
+                prev_bb = NULL;
+                has_hint = false;
+                continue;
+            }
+            if (cpu_has_exception(ctx)) {
+                *io_executed = executed;
+                return CPU_STEP_EXCEPTION;
+            }
         }
         if ((ctx->active_hook_mask & outer_yield_mask) != 0) {
+            *io_executed = executed;
+            return CPU_STEP_OK;
+        }
+        if (ctx->bb_cache != bb_cache || ctx->inst_cache != icache ||
+            bb_cache->slots != bb_slots || bb_cache->op_pool != bb_op_pool ||
+            !icache->slots) {
             *io_executed = executed;
             return CPU_STEP_OK;
         }
@@ -2368,6 +2601,7 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                             mm_mark_page_executed(mem_mgr, smc_vpage);
                             prev_bb = NULL;
                             has_hint = false;
+                            bool smc_need_fallback = false;
                             for (;;) {
                                 if (max_count != 0 && executed >= max_count) {
                                     *io_executed = executed;
@@ -2395,6 +2629,7 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                                 }
                                 const uint64_t page_off = cur_rip & (CPUEAXH_PAGE_SIZE - 1);
                                 if (page_off > CPUEAXH_PAGE_SIZE - MAX_INST_FETCH) {
+                                    smc_need_fallback = true;
                                     break; // let general path handle cross-page fetch
                                 }
                                 const InstCacheModeKey cur_mode = cpu_inst_cache_mode_key(ctx);
@@ -2407,8 +2642,10 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                                         slot->version + 1ULL == cur_ver &&
                                         cur_ver == mem_mgr->smc_last_new_ver &&
                                         len != 0 &&
+                                        (((cur_rip ^ mem_mgr->smc_last_phys_start) & CPUEAXH_PAGE_MASK) == 0) &&
                                         (cur_rip + len <= mem_mgr->smc_last_phys_start || cur_rip >= mem_mgr->smc_last_phys_end)) {
                                         slot->version = cur_ver;
+                                        mm_mark_page_executed(mem_mgr, cur_rip);
                                     }
                                     else {
                                         slot_hit = false;
@@ -2417,6 +2654,9 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                                 if (!slot_hit) {
                                     cpu_decode_instruction(ctx, page_host + page_off, MAX_INST_FETCH, &slot->decoded);
                                     if (slot->decoded.byte_count == 0) {
+                                        slot->tag = ~0ULL;
+                                        slot->version = 0;
+                                        smc_need_fallback = true;
                                         break;
                                     }
                                     slot->tag      = cur_rip;
@@ -2456,7 +2696,9 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                                 *io_executed = executed;
                                 return st;
                             }
-                            continue;
+                            if (!smc_need_fallback) {
+                                continue;
+                            }
                         }
                     }
                     int st = cpu_step_with_prefetch(ctx, NULL, 0);
@@ -2549,13 +2791,21 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                 const BBMicroOp& slow_op = bb_op_pool[slow_bb->op_offset + op_idx];
                 const uint64_t op_rip = ctx->rip;
                 const uint8_t pre_cpl = ctx->cpl;
+                const uint64_t pre_smc_ver = mem_mgr->smc_last_new_ver;
+                const uint64_t pre_code_ver = mem_mgr->code_version;
+                const uint64_t pre_tlb_gen = mem_mgr->tlb_generation;
 
                 int st;
-                InstCacheEntry* const ic_entry = &icache->slots[slow_op.ic_slot_idx];
+                // Fused CMP/TEST/DEC+JCC ops overwrite `ic_slot_idx` via the union with
+                // `branch_rel32`; never index `icache->slots` with a fused op!
+                const bool is_fused = (slow_op.kind >= BB_OP_CMP64_RR_JCC && slow_op.kind <= BB_OP_DEC32_R_JCC);
+                InstCacheEntry* const ic_entry = (!is_fused && icache->slots)
+                    ? &icache->slots[slow_op.ic_slot_idx & icache->slot_mask]
+                    : NULL;
                 const uint64_t exp_phys = mem_mgr->paging_enabled
                     ? ((slow_bb->phys_tag & CPUEAXH_PAGE_MASK) | (op_rip & (CPUEAXH_PAGE_SIZE - 1)))
                     : op_rip;
-                if (ic_entry->tag == op_rip && ic_entry->phys_tag == exp_phys &&
+                if (ic_entry && ic_entry->tag == op_rip && ic_entry->phys_tag == exp_phys &&
                     ic_entry->version == slow_bb->version && ic_entry->mode.bits == slow_bb->mode_bits) {
                     st = cpu_step_dispatch_decoded(ctx, &ic_entry->decoded, op_rip);
                     if ((st == CPU_STEP_EXCEPTION || st == CPU_STEP_UD) &&
@@ -2573,16 +2823,30 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                     return st;
                 }
                 executed++;
-                if (frame.slow_kind != 0 && ctx->cpl == pre_cpl) {
+                if (ctx->bb_cache != bb_cache || ctx->inst_cache != icache ||
+                    bb_cache->slots != bb_slots || bb_cache->op_pool != bb_op_pool ||
+                    !icache->slots) {
+                    *io_executed = executed;
+                    return CPU_STEP_OK;
+                }
+                // Do not install a write page into fast_tlb_w if this write just
+                // triggered SMC (mm_bump_page_code_version cleared exec_page_bloom).
+                const bool smc_triggered = (mem_mgr->smc_last_new_ver != pre_smc_ver ||
+                                            mem_mgr->code_version != pre_code_ver);
+                if (frame.slow_kind != 0 && ctx->cpl == pre_cpl &&
+                    !(frame.slow_kind == 2u && smc_triggered)) {
                     cpu_fast_tlb_try_fill(ctx, frame.slow_addr, frame.slow_kind == 2u);
                 }
 
                 // Resume directly inside `slow_bb` at `op_idx + 1` whenever the
-                // slow-path instruction fell through cleanly without SMC/hooks/IRQ!
+                // slow-path instruction fell through cleanly without SMC/hooks/IRQ/TLB/mode change!
                 const uint32_t next_op_idx = op_idx + 1u;
+                const bool tlb_and_mode_ok = (mem_mgr->tlb_generation == pre_tlb_gen) &&
+                                             (cpu_inst_cache_mode_key(ctx).bits == slow_bb->mode_bits);
                 if (next_op_idx < slow_bb->count &&
                     !(slow_op.op_flags & BB_OP_FLAG_IS_BRANCH) &&
                     ctx->cpl == pre_cpl &&
+                    tlb_and_mode_ok &&
                     ctx->rip == (op_rip + (uint64_t)slow_op.length) &&
                     !ctx->pending_irq_valid &&
                     !(stop_requested && *stop_requested) &&
@@ -2600,6 +2864,7 @@ int cpu_run_bb_loop(CPU_CONTEXT* ctx,
                 if (next_op_idx == slow_bb->count &&
                     !slow_bb->ends_with_branch &&
                     ctx->cpl == pre_cpl &&
+                    tlb_and_mode_ok &&
                     ctx->rip == slow_bb->end_rip &&
                     mm_get_page_code_version(mem_mgr, slow_bb->phys_tag) == slow_bb->version) {
                     has_hint = slow_bb->has_next != 0;
@@ -2701,12 +2966,22 @@ int cpu_run_code_pre_bb_loop(CPU_CONTEXT* ctx,
             *io_executed = executed;
             return CPU_STEP_OK;
         }
-        if (*p_hook_ver != init_hook_ver) {
+        if (*p_hook_ver != init_hook_ver ||
+            (ctx->active_hook_mask & ((1u << CPUEAXH_HOOK_MEM_FETCH_UNMAPPED) | (1u << CPUEAXH_HOOK_MEM_FETCH_PROT))) != 0 ||
+            ctx->bb_cache != bb_cache || ctx->inst_cache != icache ||
+            bb_cache->slots != bb_slots || bb_cache->op_pool != bb_op_pool ||
+            !icache->slots) {
             *io_executed = executed;
             return CPU_STEP_OK;
         }
-        if (ctx->pending_irq_valid && cpu_try_deliver_pending_irq(ctx)) {
-            continue;
+        if (ctx->pending_irq_valid) {
+            if (cpu_try_deliver_pending_irq(ctx)) {
+                continue;
+            }
+            if (cpu_has_exception(ctx)) {
+                *io_executed = executed;
+                return CPU_STEP_EXCEPTION;
+            }
         }
 
         const bool check_canon = cpu_uses_canonical_addresses(ctx);
@@ -2723,6 +2998,11 @@ int cpu_run_code_pre_bb_loop(CPU_CONTEXT* ctx,
         if (!(cand->start_rip == rip && cand->phys_tag == phys_tag &&
               cand->version == ver && cand->mode_bits == trace_mode_bits && cand->count != 0)) {
             if (!cpu_bb_compile(ctx, cand, rip, mode, false, true)) {
+                *io_executed = executed;
+                return CPU_STEP_OK;
+            }
+            if (*p_hook_ver != init_hook_ver || (stop_requested && *stop_requested) ||
+                ctx->bb_cache != bb_cache || bb_cache->slots != bb_slots || bb_cache->op_pool != bb_op_pool) {
                 *io_executed = executed;
                 return CPU_STEP_OK;
             }
@@ -2759,6 +3039,7 @@ int cpu_run_code_pre_bb_loop(CPU_CONTEXT* ctx,
                 const BBMicroOp& slow_op = bb_op_pool[slow_bb->op_offset + op_idx];
                 const uint64_t op_rip = ctx->rip;
                 const uint8_t pre_cpl = ctx->cpl;
+                const uint64_t pre_tlb_gen = mem_mgr->tlb_generation;
 
                 int st;
                 InstCacheEntry* const ic_entry = &icache->slots[slow_op.ic_slot_idx];
@@ -2783,6 +3064,12 @@ int cpu_run_code_pre_bb_loop(CPU_CONTEXT* ctx,
                     return st;
                 }
                 executed++;
+                if (ctx->bb_cache != bb_cache || ctx->inst_cache != icache ||
+                    bb_cache->slots != bb_slots || bb_cache->op_pool != bb_op_pool ||
+                    !icache->slots || *p_hook_ver != init_hook_ver) {
+                    *io_executed = executed;
+                    return CPU_STEP_OK;
+                }
 
                 const uint32_t next_op_idx = op_idx + 1u;
                 if (next_op_idx < slow_bb->count &&
@@ -2792,6 +3079,8 @@ int cpu_run_code_pre_bb_loop(CPU_CONTEXT* ctx,
                     !ctx->pending_irq_valid &&
                     !(stop_requested && *stop_requested) &&
                     *p_hook_ver == init_hook_ver &&
+                    mem_mgr->tlb_generation == pre_tlb_gen &&
+                    (uint8_t)(cpu_inst_cache_mode_key(ctx).bits | 0x80u) == slow_bb->mode_bits &&
                     (max_count == 0 || executed < max_count) &&
                     mm_get_page_code_version(mem_mgr, slow_bb->phys_tag) == slow_bb->version) {
                     frame.cur_bb     = slow_bb;

@@ -8,15 +8,7 @@ int decode_enter_operand_size(CPU_CONTEXT* ctx) {
 }
 
 int decode_enter_stack_addr_size(CPU_CONTEXT* ctx) {
-    if (cpu_is_64bit_code(ctx)) {
-        return ctx->address_size_override ? 32 : 64;
-    }
-
-    int default_size = ctx->ss.descriptor.db ? 32 : 16;
-    if (ctx->address_size_override) {
-        return default_size == 32 ? 16 : 32;
-    }
-    return default_size;
+    return cpu_stack_address_size(ctx);
 }
 
 uint64_t enter_get_stack_pointer_value(CPU_CONTEXT* ctx, int stack_addr_size) {
@@ -85,15 +77,19 @@ uint64_t enter_sub_frame_pointer_value(uint64_t rbp_value, int operand_size) {
 
 uint64_t enter_read_frame_value(CPU_CONTEXT* ctx, int operand_size, int stack_addr_size, uint64_t rbp_value) {
     const uint64_t address = enter_get_frame_pointer_address_from_value(rbp_value, stack_addr_size);
+    const size_t size = (operand_size == 16) ? 2 : ((operand_size == 32) ? 4 : 8);
+    if (operand_size == 64 && stack_addr_size == 16) {
+        raise_gp_ctx(ctx, 0);
+        return 0;
+    }
+    if (stack_addr_size == 64 && !cpu_validate_stack_range(ctx, address, size)) {
+        return 0;
+    }
     if (operand_size == 16) {
         return read_memory_word(ctx, address);
     }
     if (operand_size == 32) {
         return read_memory_dword(ctx, address);
-    }
-    if (stack_addr_size == 16) {
-        raise_gp_ctx(ctx, 0);
-        return 0;
     }
     return read_memory_qword(ctx, address);
 }
@@ -101,6 +97,9 @@ uint64_t enter_read_frame_value(CPU_CONTEXT* ctx, int operand_size, int stack_ad
 void enter_push16(CPU_CONTEXT* ctx, int stack_addr_size, uint16_t value) {
     uint64_t sp = enter_get_stack_pointer_value(ctx, stack_addr_size);
     sp = enter_sub_stack_pointer_value(stack_addr_size, sp, 2);
+    if (stack_addr_size == 64 && !cpu_validate_stack_range(ctx, sp, 2)) {
+        return;
+    }
     write_memory_word(ctx, sp, value);
     if (!cpu_has_exception(ctx)) {
         enter_set_stack_pointer_value(ctx, stack_addr_size, sp);
@@ -110,6 +109,9 @@ void enter_push16(CPU_CONTEXT* ctx, int stack_addr_size, uint16_t value) {
 void enter_push32(CPU_CONTEXT* ctx, int stack_addr_size, uint32_t value) {
     uint64_t sp = enter_get_stack_pointer_value(ctx, stack_addr_size);
     sp = enter_sub_stack_pointer_value(stack_addr_size, sp, 4);
+    if (stack_addr_size == 64 && !cpu_validate_stack_range(ctx, sp, 4)) {
+        return;
+    }
     write_memory_dword(ctx, sp, value);
     if (!cpu_has_exception(ctx)) {
         enter_set_stack_pointer_value(ctx, stack_addr_size, sp);
@@ -124,6 +126,9 @@ void enter_push64(CPU_CONTEXT* ctx, int stack_addr_size, uint64_t value) {
 
     uint64_t sp = enter_get_stack_pointer_value(ctx, stack_addr_size);
     sp = enter_sub_stack_pointer_value(stack_addr_size, sp, 8);
+    if (stack_addr_size == 64 && !cpu_validate_stack_range(ctx, sp, 8)) {
+        return;
+    }
     write_memory_qword(ctx, sp, value);
     if (!cpu_has_exception(ctx)) {
         enter_set_stack_pointer_value(ctx, stack_addr_size, sp);
@@ -157,22 +162,22 @@ DecodedInstruction decode_enter_instruction(CPU_CONTEXT* ctx, uint8_t* code, siz
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;

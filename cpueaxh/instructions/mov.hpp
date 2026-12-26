@@ -90,7 +90,13 @@ void mov_r64_cr(CPU_CONTEXT* ctx, uint8_t modrm) {
         return;
     }
 
-    set_reg64(ctx, general_register, get_control_register(ctx, control_register));
+    const uint64_t val = get_control_register(ctx, control_register);
+    if (cpu_is_64bit_code(ctx)) {
+        set_reg64(ctx, general_register, val);
+    }
+    else {
+        set_reg32(ctx, general_register, (uint32_t)val);
+    }
 }
 
 void mov_cr_r64(CPU_CONTEXT* ctx, uint8_t modrm) {
@@ -100,7 +106,8 @@ void mov_cr_r64(CPU_CONTEXT* ctx, uint8_t modrm) {
         return;
     }
 
-    uint64_t value = get_reg64(ctx, general_register);
+    uint64_t value = cpu_is_64bit_code(ctx) ? get_reg64(ctx, general_register)
+                                            : (uint64_t)get_reg32(ctx, general_register);
     if (!mov_validate_control_register_write(ctx, control_register, value)) {
         return;
     }
@@ -298,8 +305,9 @@ void mov_rm16_sreg(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, u
     }
 
     SegmentRegister* sreg = get_segment_register(ctx, reg);
-    if (!sreg) {
-        raise_gp_ctx(ctx, 0);
+    if (!sreg || cpu_has_exception(ctx)) {
+        if (!cpu_has_exception(ctx)) raise_gp_ctx(ctx, 0);
+        return;
     }
 
     uint16_t value = sreg->selector;
@@ -322,8 +330,9 @@ void mov_r32_sreg(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, ui
     }
 
     SegmentRegister* sreg = get_segment_register(ctx, reg);
-    if (!sreg) {
-        raise_gp_ctx(ctx, 0);
+    if (!sreg || cpu_has_exception(ctx)) {
+        if (!cpu_has_exception(ctx)) raise_gp_ctx(ctx, 0);
+        return;
     }
 
     uint32_t value = sreg->selector;
@@ -346,8 +355,9 @@ void mov_r64_sreg(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, ui
     }
 
     SegmentRegister* sreg = get_segment_register(ctx, reg);
-    if (!sreg) {
-        raise_gp_ctx(ctx, 0);
+    if (!sreg || cpu_has_exception(ctx)) {
+        if (!cpu_has_exception(ctx)) raise_gp_ctx(ctx, 0);
+        return;
     }
 
     uint64_t value = sreg->selector;
@@ -371,6 +381,7 @@ void mov_sreg_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, u
 
     if (reg == SEG_CS) {
         raise_ud_ctx(ctx);
+        return;
     }
 
     uint16_t selector;
@@ -379,6 +390,9 @@ void mov_sreg_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, u
     }
     else {
         selector = read_memory_word(ctx, mem_addr);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
     }
 
     load_segment_register(ctx, reg, selector);
@@ -395,6 +409,7 @@ void mov_sreg_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, u
 
     if (reg == SEG_CS) {
         raise_ud_ctx(ctx);
+        return;
     }
 
     uint16_t selector;
@@ -403,6 +418,9 @@ void mov_sreg_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, u
     }
     else {
         selector = read_memory_word(ctx, mem_addr);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
     }
 
     load_segment_register(ctx, reg, selector);
@@ -410,21 +428,25 @@ void mov_sreg_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, u
 
 void mov_al_moffs8(CPU_CONTEXT* ctx, uint64_t offset) {
     uint8_t value = read_memory_byte(ctx, offset);
+    if (cpu_has_exception(ctx)) return;
     ctx->regs[REG_RAX] = (ctx->regs[REG_RAX] & ~0xFFULL) | value;
 }
 
 void mov_ax_moffs16(CPU_CONTEXT* ctx, uint64_t offset) {
     uint16_t value = read_memory_word(ctx, offset);
+    if (cpu_has_exception(ctx)) return;
     ctx->regs[REG_RAX] = (ctx->regs[REG_RAX] & ~0xFFFFULL) | value;
 }
 
 void mov_eax_moffs32(CPU_CONTEXT* ctx, uint64_t offset) {
     uint32_t value = read_memory_dword(ctx, offset);
+    if (cpu_has_exception(ctx)) return;
     ctx->regs[REG_RAX] = value;
 }
 
 void mov_rax_moffs64(CPU_CONTEXT* ctx, uint64_t offset) {
     uint64_t value = read_memory_qword(ctx, offset);
+    if (cpu_has_exception(ctx)) return;
     ctx->regs[REG_RAX] = value;
 }
 
@@ -554,7 +576,7 @@ return;
     }
 
     // Determine displacement size
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -618,11 +640,11 @@ DecodedInstruction decode_mov_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
@@ -638,7 +660,7 @@ DecodedInstruction decode_mov_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
                 ctx->segment_override = seg;
             }
 
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;

@@ -124,7 +124,7 @@ inline bool isa_parse_modrm_disp(CPU_CONTEXT* ctx,
         inst->sib = code[offset++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07u) == 5u) {
@@ -448,9 +448,13 @@ inline void isa_exec_alu_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction
 
     uint64_t dst = isa_read_rm(ctx, inst->modrm, inst->mem_address, w);
     if (cpu_has_exception(ctx)) return;
+    const uint64_t saved_rflags = ctx->rflags;
     uint64_t res = isa_alu_compute_and_flags<Kind>(ctx, w, dst, src);
     if (writes_result) {
         isa_write_rm(ctx, inst->modrm, inst->mem_address, w, res);
+        if (cpu_has_exception(ctx)) {
+            ctx->rflags = saved_rflags;
+        }
     }
 }
 
@@ -754,10 +758,11 @@ inline void execute_adx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
 
     ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false;
     ctx->operand_size_override = ctx->address_size_override = false;
+    bool has_66 = false, has_f2 = false, has_f3 = false;
     while (offset < code_size) {
         const uint8_t p = code[offset];
-        if (p == 0x66) { ctx->operand_size_override = true; offset++; }
-        else if (p == 0x67) { ctx->address_size_override = true; offset++; }
+        if (p == 0x66) { ctx->operand_size_override = true; has_66 = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0x67) { ctx->address_size_override = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else if (allow_rex && p >= 0x40 && p <= 0x4F) {
             ctx->rex_present = true;
             ctx->rex_w = ((p >> 3) & 1) != 0;
@@ -766,18 +771,19 @@ inline void execute_adx(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
             ctx->rex_b = (p & 1) != 0;
             offset++;
         }
-        else if (p == 0xF0) { has_lock = true; offset++; }
+        else if (p == 0xF0) { has_lock = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0xF2) { has_f2 = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0xF3) { has_f3 = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E ||
-                 p == 0x64 || p == 0x65 || p == 0xF2 || p == 0xF3) { offset++; }
+                 p == 0x64 || p == 0x65) { ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else break;
     }
-    const uint8_t mandatory = peek_mandatory_prefix(code, (int)offset);
-    if (has_lock || (mandatory != 0x66 && mandatory != 0xF3) || offset + 3 > code_size ||
+    if (has_lock || has_f2 || (has_66 == has_f3) || offset + 3 > code_size ||
         code[offset] != 0x0F || code[offset + 1] != 0x38 || code[offset + 2] != 0xF6) {
         raise_ud_ctx(ctx);
         return;
     }
-    const bool is_adcx = (mandatory == 0x66);
+    const bool is_adcx = has_66;
     offset += 3;
     inst.operand_size = ctx->rex_w ? 64 : 32;
     inst.address_size = cpu_decode_default_address_size(ctx);
@@ -852,18 +858,24 @@ inline bool try_execute_vex_bmi(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
         return true;
     }
 
+    const bool is64 = cpu_is_64bit_code(ctx);
+    const int raw_vvvv = (int)((~(b2 >> 3)) & 0x0Fu);
+    if (!is64 && (raw_vvvv & 0x08) != 0) {
+        raise_ud_ctx(ctx);
+        return true;
+    }
     ctx->rex_present = true;
-    ctx->rex_w = W;
-    ctx->rex_r = (b1 & 0x80u) == 0;
-    ctx->rex_x = (b1 & 0x40u) == 0;
-    ctx->rex_b = (b1 & 0x20u) == 0;
+    ctx->rex_w = is64 && W;
+    ctx->rex_r = is64 && ((b1 & 0x80u) == 0);
+    ctx->rex_x = is64 && ((b1 & 0x40u) == 0);
+    ctx->rex_b = is64 && ((b1 & 0x20u) == 0);
     ctx->operand_size_override = false;
     ctx->address_size_override = addr_ov;
 
-    const int w = W ? 64 : 32;
+    const int w = (is64 && W) ? 64 : 32;
     const uint64_t mask = isa_width_mask(w);
     const uint64_t sign_bit = 1ULL << (w - 1);
-    const int vvvv = (int)((~(b2 >> 3)) & 0x0Fu);
+    const int vvvv = is64 ? raw_vvvv : (raw_vvvv & 0x07);
 
     DecodedInstruction inst = {};
     inst.opcode = opc;
@@ -876,6 +888,19 @@ inline bool try_execute_vex_bmi(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     }
     isa_finalize_ea(ctx, &inst, offset);
 
+    // Validate #UD encoding constraints BEFORE reading memory operands!
+    if (map == 3u && vvvv != 0) {
+        raise_ud_ctx(ctx);
+        return true;
+    }
+    if (map == 2u && opc == 0xF3) {
+        const uint8_t ext = (inst.modrm >> 3) & 0x07u;
+        if (ext < 1u || ext > 3u) {
+            raise_ud_ctx(ctx);
+            return true;
+        }
+    }
+
     const int reg = isa_reg_index(ctx, inst.modrm);
     const uint64_t rm_val = isa_read_rm(ctx, inst.modrm, inst.mem_address, w) & mask;
     if (cpu_has_exception(ctx)) return true;
@@ -883,7 +908,6 @@ inline bool try_execute_vex_bmi(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
 
     if (map == 3u) {
         // RORX r, r/m, imm8 (no flags)
-        if (vvvv != 0) { raise_ud_ctx(ctx); return true; }
         const uint32_t cnt = (uint32_t)(inst.immediate & (uint64_t)(w - 1));
         const uint64_t res = (cnt == 0) ? rm_val : (((rm_val >> cnt) | (rm_val << ((uint32_t)w - cnt))) & mask);
         isa_write_reg(ctx, reg, w, res);
@@ -1092,8 +1116,18 @@ inline void execute_fsgsbase(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) 
     switch (reg) {
     case 0: isa_write_reg(ctx, rm, w, ctx->fs.descriptor.base); return; // RDFSBASE
     case 1: isa_write_reg(ctx, rm, w, ctx->gs.descriptor.base); return; // RDGSBASE
-    case 2: ctx->fs.descriptor.base = isa_read_reg(ctx, rm, w); return; // WRFSBASE
-    case 3: ctx->gs.descriptor.base = isa_read_reg(ctx, rm, w); return; // WRGSBASE
+    case 2: { // WRFSBASE
+        const uint64_t val = isa_read_reg(ctx, rm, w);
+        if (w == 64 && !cpu_is_canonical_address(val)) { raise_gp_ctx(ctx, 0); return; }
+        ctx->fs.descriptor.base = val;
+        return;
+    }
+    case 3: { // WRGSBASE
+        const uint64_t val = isa_read_reg(ctx, rm, w);
+        if (w == 64 && !cpu_is_canonical_address(val)) { raise_gp_ctx(ctx, 0); return; }
+        ctx->gs.descriptor.base = val;
+        return;
+    }
     default: raise_ud_ctx(ctx); return;
     }
 }
@@ -1119,7 +1153,7 @@ inline void execute_sys_store_desc(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     const uint8_t reg = (inst.modrm >> 3) & 7u;
     if (op2 == 0x00 && reg == 0) { // SLDT r/m16 (or r32/r64 zero-ext)
         const int w = (mod == 3) ? cpu_decode_default_operand_size(ctx) : 16;
-        isa_write_rm(ctx, inst.modrm, inst.mem_address, w, (uint64_t)ctx->ldtr_limit);
+        isa_write_rm(ctx, inst.modrm, inst.mem_address, w, (uint64_t)ctx->ldtr_selector);
         return;
     }
     if (op2 == 0x01 && reg == 4) { // SMSW r/m16 (or r32/r64)
@@ -1128,12 +1162,18 @@ inline void execute_sys_store_desc(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
         return;
     }
     if (op2 == 0x01 && (reg == 0 || reg == 1) && mod != 3) { // SGDT / SIDT m
-        const uint16_t lim = (reg == 0) ? ctx->gdtr_limit : 0x0FFF;
-        const uint64_t base = (reg == 0) ? ctx->gdtr_base : 0ULL;
-        write_memory_word(ctx, inst.mem_address, lim);
-        if (cpu_has_exception(ctx)) return;
-        if (cpu_is_64bit_code(ctx)) write_memory_qword(ctx, inst.mem_address + 2, base);
-        else                        write_memory_dword(ctx, inst.mem_address + 2, (uint32_t)base);
+        const uint16_t lim = (reg == 0) ? ctx->gdtr_limit : ctx->idtr_limit;
+        const uint64_t base = (reg == 0) ? ctx->gdtr_base : ctx->idtr_base;
+        uint8_t buf[10];
+        cpu_store_u16_le(buf, lim);
+        if (cpu_is_64bit_code(ctx)) {
+            cpu_store_u64_le(buf + 2, base);
+            cpu_write_linear_bytes(ctx, inst.mem_address, buf, 10, base);
+        }
+        else {
+            cpu_store_u32_le(buf + 2, (uint32_t)base);
+            cpu_write_linear_bytes(ctx, inst.mem_address, buf, 6, (uint32_t)base);
+        }
         return;
     }
     raise_ud_ctx(ctx);

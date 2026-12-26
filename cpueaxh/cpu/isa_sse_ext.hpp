@@ -59,11 +59,11 @@ inline void execute_crc32_movbe(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     ctx->operand_size_override = ctx->address_size_override = false;
     while (offset < code_size) {
         const uint8_t p = code[offset];
-        if (p == 0x66) { ctx->operand_size_override = true; offset++; }
-        else if (p == 0x67) { ctx->address_size_override = true; offset++; }
-        else if (p == 0xF2) { has_f2 = true; offset++; }
-        else if (p == 0xF3) { has_f3 = true; offset++; }
-        else if (p == 0xF0) { has_lock = true; offset++; }
+        if (p == 0x66) { ctx->operand_size_override = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0x67) { ctx->address_size_override = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0xF2) { has_f2 = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0xF3) { has_f3 = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0xF0) { has_lock = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else if (allow_rex && p >= 0x40 && p <= 0x4F) {
             ctx->rex_present = true;
             ctx->rex_w = ((p >> 3) & 1) != 0;
@@ -72,7 +72,7 @@ inline void execute_crc32_movbe(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
             ctx->rex_b = (p & 1) != 0;
             offset++;
         }
-        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) { offset++; }
+        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) { ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else break;
     }
 
@@ -190,6 +190,10 @@ inline void execute_sse_0f38_ext(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
     uint8_t r[64] = {};
     isa_vec_read_reg(ctx, dst_reg, 128, d);
     if (is_mem) {
+        if (mem_bytes == 16 && (inst.mem_address & 0x0FULL) != 0ULL) {
+            raise_gp_ctx(ctx, 0);
+            return;
+        }
         if (!isa_vec_read_mem(ctx, inst.mem_address, mem_bytes, s)) return;
     }
     else {
@@ -514,6 +518,7 @@ inline void execute_sse_0f3a_ext(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
         }
     }
     else if (op3 == 0x40) { // DPPS
+        CpuMxcsrRoundingGuard mxcsr_guard(ctx);
         float sum = 0.0f;
         for (size_t i = 0; i < 4; ++i) {
             if ((imm >> (4 + i)) & 1u) {
@@ -529,6 +534,7 @@ inline void execute_sse_0f3a_ext(CPU_CONTEXT* ctx, uint8_t* code, size_t code_si
         }
     }
     else if (op3 == 0x41) { // DPPD
+        CpuMxcsrRoundingGuard mxcsr_guard(ctx);
         double sum = 0.0;
         for (size_t i = 0; i < 2; ++i) {
             if ((imm >> (4 + i)) & 1u) {
@@ -598,10 +604,10 @@ inline void execute_mmx_core(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) 
     ctx->operand_size_override = ctx->address_size_override = false;
     while (offset < code_size) {
         const uint8_t p = code[offset];
-        if (p == 0x66) { ctx->operand_size_override = true; offset++; }
-        else if (p == 0x67) { ctx->address_size_override = true; offset++; }
-        else if (p == 0xF2 || p == 0xF3) { has_rep = true; offset++; }
-        else if (p == 0xF0) { has_lock = true; offset++; }
+        if (p == 0x66) { ctx->operand_size_override = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0x67) { ctx->address_size_override = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0xF2 || p == 0xF3) { has_rep = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0xF0) { has_lock = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else if (allow_rex && p >= 0x40 && p <= 0x4F) {
             ctx->rex_present = true;
             ctx->rex_w = ((p >> 3) & 1) != 0;
@@ -610,7 +616,7 @@ inline void execute_mmx_core(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) 
             ctx->rex_b = (p & 1) != 0;
             offset++;
         }
-        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) { offset++; }
+        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) { ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else break;
     }
 
@@ -624,6 +630,7 @@ inline void execute_mmx_core(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) 
     if (op2 == 0x77) { // EMMS
         ctx->last_inst_size = (int)offset;
         ctx->x87_tag_word = 0xFFFFu;
+        ctx->x87_mmx_active = 0;
         return;
     }
 
@@ -647,6 +654,8 @@ inline void execute_mmx_core(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) 
             ctx->mm[mm_rm] = val;
         }
         ctx->x87_tag_word = 0u;
+        ctx->x87_status_word &= (uint16_t)~(7u << 11);
+        ctx->x87_mmx_active = 1;
         return;
     }
 
@@ -662,6 +671,8 @@ inline void execute_mmx_core(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) 
     default: raise_ud_ctx(ctx); return;
     }
     ctx->x87_tag_word = 0u;
+    ctx->x87_status_word &= (uint16_t)~(7u << 11);
+    ctx->x87_mmx_active = 1;
 }
 
 // ============================================================================
@@ -679,9 +690,9 @@ inline void execute_sse3_legacy(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     ctx->operand_size_override = ctx->address_size_override = false;
     while (offset < code_size) {
         const uint8_t p = code[offset];
-        if (p == 0x66) { ctx->operand_size_override = true; offset++; }
-        else if (p == 0x67) { ctx->address_size_override = true; offset++; }
-        else if (p == 0xF0) { has_lock = true; offset++; }
+        if (p == 0x66) { ctx->operand_size_override = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0x67) { ctx->address_size_override = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
+        else if (p == 0xF0) { has_lock = true; ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else if (allow_rex && p >= 0x40 && p <= 0x4F) {
             ctx->rex_present = true;
             ctx->rex_w = ((p >> 3) & 1) != 0;
@@ -691,7 +702,7 @@ inline void execute_sse3_legacy(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
             offset++;
         }
         else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E ||
-                 p == 0x64 || p == 0x65 || p == 0xF2 || p == 0xF3) { offset++; }
+                 p == 0x64 || p == 0x65 || p == 0xF2 || p == 0xF3) { ctx->rex_present = ctx->rex_w = ctx->rex_r = ctx->rex_x = ctx->rex_b = false; offset++; }
         else break;
     }
 
@@ -755,6 +766,7 @@ inline void execute_sse3_legacy(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     }
 
     if ((op2 == 0x7C || op2 == 0x7D || op2 == 0xD0) && mp == 0x66) { // HADDPD / HSUBPD / ADDSUBPD
+        CpuMxcsrRoundingGuard mxcsr_guard(ctx);
         double d0 = 0, d1 = 0, s0 = 0, s1 = 0, r0 = 0, r1 = 0;
         CPUEAXH_MEMCPY(&d0, d + 0, 8); CPUEAXH_MEMCPY(&d1, d + 8, 8);
         CPUEAXH_MEMCPY(&s0, s + 0, 8); CPUEAXH_MEMCPY(&s1, s + 8, 8);
@@ -767,6 +779,7 @@ inline void execute_sse3_legacy(CPU_CONTEXT* ctx, uint8_t* code, size_t code_siz
     }
 
     if ((op2 == 0x7C || op2 == 0x7D || op2 == 0xD0) && mp == 0xF2) { // HADDPS / HSUBPS / ADDSUBPS
+        CpuMxcsrRoundingGuard mxcsr_guard(ctx);
         float df[4] = {}, sf[4] = {}, rf[4] = {};
         CPUEAXH_MEMCPY(df, d, 16);
         CPUEAXH_MEMCPY(sf, s, 16);

@@ -172,9 +172,8 @@ void call_far_mem(CPU_CONTEXT* ctx, uint64_t mem_addr, int operand_size, uint64_
         return;
     }
 
-    // Push old CS and RIP (return address)
-    // In 64-bit mode, CS is pushed as 64-bit (padded with 48 high-order bits of 0)
-    if (cpu_is_64bit_code(ctx)) {
+    // Push old CS and RIP (return address) matching the far call operand size
+    if (operand_size == 64) {
         push_two_stack_values(ctx, (uint64_t)ctx->cs.selector, return_rip, 8);
     }
     else if (operand_size == 32) {
@@ -293,7 +292,7 @@ return;
     }
 
     // Determine displacement size
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -341,11 +340,11 @@ DecodedInstruction decode_call_instruction(CPU_CONTEXT* ctx, uint8_t* code, size
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
@@ -353,11 +352,11 @@ DecodedInstruction decode_call_instruction(CPU_CONTEXT* ctx, uint8_t* code, size
         else if (prefix == 0xF0) {
             // LOCK prefix is #UD for CALL
             raise_ud_ctx(ctx);
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
             prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;

@@ -77,22 +77,22 @@ static inline DecodedInstruction decode_palignr_instruction(CPU_CONTEXT* ctx, ui
             if (prefix == 0x66) {
                 ctx->operand_size_override = true;
             }
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            ++offset;
+            cpu_clear_rex_prefix(ctx); ++offset;
         }
         else {
             break;
@@ -161,6 +161,9 @@ static inline void execute_palignr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
         const XMMRegister src2 = (mod == 0x03)
             ? get_xmm128(ctx, decode_movdq_xmm_rm_index(ctx, inst.modrm))
             : read_xmm_memory(ctx, inst.mem_address);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         set_xmm128(ctx, dest, apply_avx2_palignr128(src1, src2, imm8));
         return;
     }
@@ -170,6 +173,9 @@ static inline void execute_palignr(CPU_CONTEXT* ctx, uint8_t* code, size_t code_
     const uint64_t src2 = (mod == 0x03)
         ? get_mm64(ctx, decode_movdq_mm_rm_index(inst.modrm))
         : read_memory_qword(ctx, inst.mem_address);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     set_mm64(ctx, dest, apply_palignr64(src1, src2, imm8));
 }
 
@@ -239,26 +245,47 @@ static inline void execute_evex_palignr(CPU_CONTEXT* ctx, uint8_t* code, size_t 
     const int src2_index = decode_movdq_xmm_rm_index(ctx, inst.modrm);
     ZMMRegister dest_old = get_zmm512(ctx, dest);
     ZMMRegister src1_value = get_zmm512(ctx, src1);
+    const int active_bytes = info.vector_bits / 8;
+    const bool has_writemask = writemask != 0;
+    const uint64_t mask_bits = has_writemask ? get_opmask64(ctx, writemask) : ~0ull;
+
     ZMMRegister src2_value = {};
-    if (info.vector_bits == 512) {
-        src2_value = (mod == 0x03) ? get_zmm512(ctx, src2_index) : read_zmm_memory(ctx, inst.mem_address);
-    }
-    else if (info.vector_bits == 256) {
-        const AVXRegister256 src2_ymm = (mod == 0x03) ? get_ymm256(ctx, src2_index) : read_ymm_memory(ctx, inst.mem_address);
-        src2_value.xmm0 = src2_ymm.low;
-        src2_value.xmm1 = src2_ymm.high;
+    if (mod == 0x03) {
+        if (info.vector_bits == 512) {
+            src2_value = get_zmm512(ctx, src2_index);
+        }
+        else if (info.vector_bits == 256) {
+            const AVXRegister256 src2_ymm = get_ymm256(ctx, src2_index);
+            src2_value.xmm0 = src2_ymm.low;
+            src2_value.xmm1 = src2_ymm.high;
+        }
+        else {
+            src2_value.xmm0 = get_xmm128(ctx, src2_index);
+        }
     }
     else {
-        src2_value.xmm0 = (mod == 0x03) ? get_xmm128(ctx, src2_index) : read_xmm_memory(ctx, inst.mem_address);
+        // Intel SDM: EVEX VPALIGNR uses TupleType FVM (Full Mem), which does
+        // NOT support memory fault suppression even when k1 == 0 or imm8 >= 16.
+        if (info.vector_bits == 512) {
+            src2_value = read_zmm_memory(ctx, inst.mem_address);
+        }
+        else if (info.vector_bits == 256) {
+            const AVXRegister256 src2_ymm = read_ymm_memory(ctx, inst.mem_address);
+            src2_value.xmm0 = src2_ymm.low;
+            src2_value.xmm1 = src2_ymm.high;
+        }
+        else {
+            src2_value.xmm0 = read_xmm_memory(ctx, inst.mem_address);
+        }
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
     }
 
     const ZMMRegister computed = apply_palignr512(src1_value, src2_value, info.vector_bits, imm8);
     uint8_t final_bytes[64] = {};
     uint8_t computed_bytes[64] = {};
     uint8_t dest_bytes[64] = {};
-    const int active_bytes = info.vector_bits / 8;
-    const bool has_writemask = writemask != 0;
-    const uint64_t mask_bits = has_writemask ? get_opmask64(ctx, writemask) : ~0ull;
 
     palignr_pack_zmm_to_bytes(dest_old, dest_bytes);
     palignr_pack_zmm_to_bytes(computed, computed_bytes);

@@ -211,8 +211,9 @@ inline uint64_t cpueaxh_udiv128_fallback(uint64_t high, uint64_t low, uint64_t d
     uint64_t quotient = 0;
     uint64_t rem = high;
     for (int bit = 63; bit >= 0; --bit) {
+        const uint64_t carry = rem >> 63;
         rem = (rem << 1) | ((low >> bit) & 1ULL);
-        if (rem >= divisor) {
+        if (carry || rem >= divisor) {
             rem -= divisor;
             quotient |= (1ULL << bit);
         }

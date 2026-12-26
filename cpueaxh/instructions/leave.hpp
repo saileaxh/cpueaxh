@@ -8,15 +8,7 @@ int decode_leave_operand_size(CPU_CONTEXT* ctx) {
 }
 
 int decode_leave_stack_addr_size(CPU_CONTEXT* ctx) {
-    if (cpu_is_64bit_code(ctx)) {
-        return ctx->address_size_override ? 32 : 64;
-    }
-
-    int default_size = ctx->ss.descriptor.db ? 32 : 16;
-    if (ctx->address_size_override) {
-        return default_size == 32 ? 16 : 32;
-    }
-    return default_size;
+    return cpu_stack_address_size(ctx);
 }
 
 void leave_set_stack_pointer(CPU_CONTEXT* ctx, int stack_addr_size) {
@@ -45,6 +37,9 @@ uint64_t leave_get_frame_pointer_value(CPU_CONTEXT* ctx, int stack_addr_size) {
 
 uint16_t leave_pop16(CPU_CONTEXT* ctx, int stack_addr_size) {
     if (stack_addr_size == 64) {
+        if (!cpu_validate_stack_range(ctx, ctx->regs[REG_RSP], 2)) {
+            return 0;
+        }
         uint16_t value = read_memory_word(ctx, ctx->regs[REG_RSP]);
         if (cpu_has_exception(ctx)) {
             return 0;
@@ -75,6 +70,9 @@ uint16_t leave_pop16(CPU_CONTEXT* ctx, int stack_addr_size) {
 
 uint32_t leave_pop32(CPU_CONTEXT* ctx, int stack_addr_size) {
     if (stack_addr_size == 64) {
+        if (!cpu_validate_stack_range(ctx, ctx->regs[REG_RSP], 4)) {
+            return 0;
+        }
         uint32_t value = read_memory_dword(ctx, ctx->regs[REG_RSP]);
         if (cpu_has_exception(ctx)) {
             return 0;
@@ -105,6 +103,9 @@ uint32_t leave_pop32(CPU_CONTEXT* ctx, int stack_addr_size) {
 
 uint64_t leave_pop64(CPU_CONTEXT* ctx, int stack_addr_size) {
     if (stack_addr_size == 64) {
+        if (!cpu_validate_stack_range(ctx, ctx->regs[REG_RSP], 8)) {
+            return 0;
+        }
         uint64_t value = read_memory_qword(ctx, ctx->regs[REG_RSP]);
         if (cpu_has_exception(ctx)) {
             return 0;
@@ -139,22 +140,22 @@ DecodedInstruction decode_leave_instruction(CPU_CONTEXT* ctx, uint8_t* code, siz
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -191,10 +192,16 @@ inline void execute_leave_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructio
     size_t value_size = 0;
     if (inst.operand_size == 16) {
         value_size = 2;
+        if (inst.address_size == 64 && !cpu_validate_stack_range(ctx, frame_sp, 2)) {
+            return;
+        }
         value = read_memory_word(ctx, frame_sp);
     }
     else if (inst.operand_size == 32) {
         value_size = 4;
+        if (inst.address_size == 64 && !cpu_validate_stack_range(ctx, frame_sp, 4)) {
+            return;
+        }
         value = read_memory_dword(ctx, frame_sp);
     }
     else {
@@ -203,6 +210,9 @@ inline void execute_leave_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructio
             return;
         }
         value_size = 8;
+        if (inst.address_size == 64 && !cpu_validate_stack_range(ctx, frame_sp, 8)) {
+            return;
+        }
         value = read_memory_qword(ctx, frame_sp);
     }
     if (cpu_has_exception(ctx)) {

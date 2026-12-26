@@ -34,10 +34,12 @@ int fetch_instruction_bytes(CPU_CONTEXT* ctx, uint64_t addr, uint8_t* buf);
 int cpu_step(CPU_CONTEXT* ctx);
 int cpu_step_with_prefetch(CPU_CONTEXT* ctx, const uint8_t* prefetched_bytes, int prefetched_size);
 int cpu_step_decoded_slot(CPU_CONTEXT* ctx, InstCacheEntry* slot);
-DecodedInst* cpu_resolve_decoded_at(CPU_CONTEXT* ctx, uint64_t rip, DecodedInst* local_storage, int* out_error_status);
+DecodedInst* cpu_resolve_decoded_at(CPU_CONTEXT* ctx, uint64_t rip, DecodedInst* local_storage, int* out_error_status,
+                                    CPU_EXCEPTION_STATE* out_spec_pf = NULL, uint64_t* out_spec_cr2 = NULL);
 int cpu_step_resolved_decoded(CPU_CONTEXT* ctx, DecodedInst* decoded, uint64_t rip_pre, bool skip_fetch_notify = false);
 void cpu_notify_decoded_fetch(CPU_CONTEXT* ctx, uint64_t rip, const DecodedInst* decoded);
 bool cpu_try_deliver_exception_via_idt(CPU_CONTEXT* ctx);
+bool cpu_try_deliver_pending_irq(CPU_CONTEXT* ctx);
 int cpu_run_fast_burst(CPU_CONTEXT* ctx,
                        uint64_t until,
                        size_t max_count,

@@ -34,18 +34,19 @@ bool pop_compute_memory_destination_after_stack_advance(
     uint8_t* sib,
     int32_t* disp,
     int address_size,
+    int inst_size,
     uint64_t final_sp,
     uint64_t* mem_addr) {
     const int stack_addr_size = get_stack_addr_size(ctx);
     const uint64_t saved_rsp = ctx->regs[REG_RSP];
     cpu_set_stack_pointer_value(ctx, stack_addr_size, final_sp);
-    *mem_addr = get_effective_address(ctx, modrm, sib, disp, address_size);
+    *mem_addr = get_effective_address(ctx, modrm, sib, disp, address_size, inst_size);
     ctx->regs[REG_RSP] = saved_rsp;
     return !cpu_has_exception(ctx);
 }
 
 // 8F /0 - POP r/m16
-void pop_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_t mem_addr, int address_size) {
+void pop_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_t mem_addr, int address_size, int inst_size) {
     uint8_t mod = (modrm >> 6) & 0x03;
     uint8_t rm = modrm & 0x07;
 
@@ -65,7 +66,7 @@ void pop_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         set_reg16(ctx, rm, value);
     }
     else {
-        if (!pop_compute_memory_destination_after_stack_advance(ctx, modrm, &sib, &disp, address_size, final_sp, &mem_addr)) {
+        if (!pop_compute_memory_destination_after_stack_advance(ctx, modrm, &sib, &disp, address_size, inst_size, final_sp, &mem_addr)) {
             return;
         }
         if (!pop_write_memory_value(ctx, mem_addr, 16, value)) {
@@ -76,7 +77,7 @@ void pop_rm16(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
 }
 
 // 8F /0 - POP r/m32 (not encodable in 64-bit mode)
-void pop_rm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_t mem_addr, int address_size) {
+void pop_rm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_t mem_addr, int address_size, int inst_size) {
     uint8_t mod = (modrm >> 6) & 0x03;
     uint8_t rm = modrm & 0x07;
 
@@ -96,7 +97,7 @@ void pop_rm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         set_reg32(ctx, rm, value);
     }
     else {
-        if (!pop_compute_memory_destination_after_stack_advance(ctx, modrm, &sib, &disp, address_size, final_sp, &mem_addr)) {
+        if (!pop_compute_memory_destination_after_stack_advance(ctx, modrm, &sib, &disp, address_size, inst_size, final_sp, &mem_addr)) {
             return;
         }
         if (!pop_write_memory_value(ctx, mem_addr, 32, value)) {
@@ -107,7 +108,7 @@ void pop_rm32(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
 }
 
 // 8F /0 - POP r/m64
-void pop_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_t mem_addr, int address_size) {
+void pop_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64_t mem_addr, int address_size, int inst_size) {
     uint8_t mod = (modrm >> 6) & 0x03;
     uint8_t rm = modrm & 0x07;
 
@@ -126,7 +127,7 @@ void pop_rm64(CPU_CONTEXT* ctx, uint8_t modrm, uint8_t sib, int32_t disp, uint64
         set_reg64(ctx, rm, value);
     }
     else {
-        if (!pop_compute_memory_destination_after_stack_advance(ctx, modrm, &sib, &disp, address_size, final_sp, &mem_addr)) {
+        if (!pop_compute_memory_destination_after_stack_advance(ctx, modrm, &sib, &disp, address_size, inst_size, final_sp, &mem_addr)) {
             return;
         }
         if (!pop_write_memory_value(ctx, mem_addr, 64, value)) {
@@ -234,7 +235,7 @@ return;
     }
 
     // Determine displacement size
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -280,11 +281,11 @@ DecodedInstruction decode_pop_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
@@ -296,7 +297,7 @@ DecodedInstruction decode_pop_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
             prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -403,6 +404,7 @@ return inst;
         raise_ud_ctx(ctx);
     }
 
+    inst.inst_size = (int)offset;
     finalize_rip_relative_address(ctx, &inst, (int)offset);
     ctx->last_inst_size = (int)offset;
     return inst;
@@ -447,13 +449,13 @@ inline void execute_pop_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction*
     // 8F /0 - POP r/m16 / POP r/m32 / POP r/m64
     case 0x8F:
         if (inst.operand_size == 64) {
-            pop_rm64(ctx, inst.modrm, inst.sib, inst.displacement, inst.mem_address, inst.address_size);
+            pop_rm64(ctx, inst.modrm, inst.sib, inst.displacement, inst.mem_address, inst.address_size, inst.inst_size);
         }
         else if (inst.operand_size == 16) {
-            pop_rm16(ctx, inst.modrm, inst.sib, inst.displacement, inst.mem_address, inst.address_size);
+            pop_rm16(ctx, inst.modrm, inst.sib, inst.displacement, inst.mem_address, inst.address_size, inst.inst_size);
         }
         else {
-            pop_rm32(ctx, inst.modrm, inst.sib, inst.displacement, inst.mem_address, inst.address_size);
+            pop_rm32(ctx, inst.modrm, inst.sib, inst.displacement, inst.mem_address, inst.address_size, inst.inst_size);
         }
         break;
 

@@ -68,24 +68,24 @@ DecodedInstruction decode_xlat_instruction(CPU_CONTEXT* ctx, uint8_t* code, size
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_decode_segment_override(prefix) >= 0) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -120,7 +120,11 @@ inline void execute_xlat_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction
     if (!cpu_validate_linear_address(ctx, address, (int)inst.immediate)) {
         return;
     }
-    set_reg8(ctx, REG_RAX, read_memory_byte(ctx, address));
+    const uint8_t val = read_memory_byte(ctx, address);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
+    set_reg8(ctx, REG_RAX, val);
 }
 
 void execute_xlat(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {

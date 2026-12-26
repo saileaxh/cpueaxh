@@ -105,9 +105,10 @@ inline uint8_t peek_modrm_mod_field(const uint8_t* buf, int fetched, int prefix_
     return (pos < fetched) ? (uint8_t)((buf[pos] >> 6) & 0x03) : 0xFF;
 }
 
-inline int decode_near_ret_operand_size(CPU_CONTEXT* ctx, const uint8_t* buf, int fetched, int* prefix_len_out) {
+inline int decode_near_ret_operand_size(CPU_CONTEXT* ctx, const uint8_t* buf, int fetched, int* prefix_len_out, bool* has_lock_out = NULL) {
     int prefix_len = 0;
     bool operand_size_override = false;
+    bool has_lock = false;
     while (prefix_len < fetched) {
         const uint8_t prefix = buf[prefix_len];
         if (prefix == 0x66) {
@@ -115,7 +116,12 @@ inline int decode_near_ret_operand_size(CPU_CONTEXT* ctx, const uint8_t* buf, in
             prefix_len++;
             continue;
         }
-        if (prefix == 0x67 || prefix == 0xF0 || prefix == 0xF2 || prefix == 0xF3 ||
+        if (prefix == 0xF0) {
+            has_lock = true;
+            prefix_len++;
+            continue;
+        }
+        if (prefix == 0x67 || prefix == 0xF2 || prefix == 0xF3 ||
             prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
             prefix == 0x64 || prefix == 0x65) {
             prefix_len++;
@@ -130,6 +136,9 @@ inline int decode_near_ret_operand_size(CPU_CONTEXT* ctx, const uint8_t* buf, in
 
     if (prefix_len_out) {
         *prefix_len_out = prefix_len;
+    }
+    if (has_lock_out) {
+        *has_lock_out = has_lock;
     }
     if (cpu_is_64bit_code(ctx)) {
         return operand_size_override ? 16 : 64;

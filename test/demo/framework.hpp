@@ -7239,7 +7239,7 @@ inline bool run_manual_special_tests(const HostFeatures& features, std::uint64_t
     const std::vector<std::uint8_t> vpinsrd_xmm1_xmm2_mem = { 0xC4, 0xE3, 0x69, 0x22, 0x4C, 0x24, 0x40, 0x03 };
     const std::vector<std::uint8_t> vpinsrq_xmm1_xmm2_rax = { 0xC4, 0xE3, 0xE9, 0x22, 0xC8, 0x01 };
     const std::vector<std::uint8_t> evex_vpinsrb_xmm1_xmm2_rax = { 0x62, 0xF3, 0x6D, 0x08, 0x20, 0xC8, 0x0C };
-    const std::vector<std::uint8_t> evex_vpinsrd_xmm1_xmm2_mem = { 0x62, 0xF3, 0x6D, 0x08, 0x22, 0x4C, 0x24, 0x40, 0x01 };
+    const std::vector<std::uint8_t> evex_vpinsrd_xmm1_xmm2_mem = { 0x62, 0xF3, 0x6D, 0x08, 0x22, 0x4C, 0x24, 0x10, 0x01 };
     const std::vector<std::uint8_t> evex_vpinsrq_xmm1_xmm2_rax = { 0x62, 0xF3, 0xED, 0x08, 0x22, 0xC8, 0x01 };
     const std::vector<std::uint8_t> invalid_vpinsrb_l = { 0xC4, 0xE3, 0x6D, 0x20, 0xC8, 0x00 };
     const std::vector<std::uint8_t> invalid_evex_vpinsrb_ymm = { 0x62, 0xF3, 0x6D, 0x28, 0x20, 0xC8, 0x00 };
@@ -7260,7 +7260,7 @@ inline bool run_manual_special_tests(const HostFeatures& features, std::uint64_t
     const std::vector<std::uint8_t> vpextrd_rax_xmm2 = { 0xC4, 0xE3, 0x79, 0x16, 0xD0, 0x03 };
     const std::vector<std::uint8_t> vpextrq_rsp_xmm3 = { 0xC4, 0xE3, 0xF9, 0x16, 0x5C, 0x24, 0x40, 0x01 };
     const std::vector<std::uint8_t> evex_vpextrb_rax_xmm1 = { 0x62, 0xF3, 0x7D, 0x08, 0x14, 0xC8, 0x0D };
-    const std::vector<std::uint8_t> evex_vpextrd_rsp_xmm2 = { 0x62, 0xF3, 0x7D, 0x08, 0x16, 0x54, 0x24, 0x40, 0x02 };
+    const std::vector<std::uint8_t> evex_vpextrd_rsp_xmm2 = { 0x62, 0xF3, 0x7D, 0x08, 0x16, 0x54, 0x24, 0x10, 0x02 };
     const std::vector<std::uint8_t> evex_vpextrq_rax_xmm3 = { 0x62, 0xF3, 0xFD, 0x08, 0x16, 0xD8, 0x01 };
     const std::vector<std::uint8_t> invalid_vpextrb_l = { 0xC4, 0xE3, 0x7D, 0x14, 0xC8, 0x00 };
     const std::vector<std::uint8_t> invalid_evex_vpextrd_vvvv = { 0x62, 0xF3, 0x6D, 0x08, 0x16, 0xD0, 0x00 };
@@ -8680,10 +8680,10 @@ inline bool run_manual_special_tests(const HostFeatures& features, std::uint64_t
         if (!tick(run_far_call_stack_split_exception_case("far_call_stack_split_pf:" + std::to_string(seed_far_call_stack_split), seed_far_call_stack_split, failure), failure)) return false;
 
         const std::uint64_t seed_far_ret_stack_split = seeded(seed_index, 0xE064);
-        if (!tick(run_multi_pop_stack_split_exception_case("far_ret_stack_split_pf:" + std::to_string(seed_far_ret_stack_split), { 0xCB }, seed_far_ret_stack_split, failure), failure)) return false;
+        if (!tick(run_multi_pop_stack_split_exception_case("far_ret_stack_split_pf:" + std::to_string(seed_far_ret_stack_split), { 0x48, 0xCB }, seed_far_ret_stack_split, failure), failure)) return false;
 
         const std::uint64_t seed_iret_stack_split = seeded(seed_index, 0xE065);
-        if (!tick(run_multi_pop_stack_split_exception_case("iret_stack_split_pf:" + std::to_string(seed_iret_stack_split), { 0xCF }, seed_iret_stack_split, failure), failure)) return false;
+        if (!tick(run_multi_pop_stack_split_exception_case("iret_stack_split_pf:" + std::to_string(seed_iret_stack_split), { 0x48, 0xCF }, seed_iret_stack_split, failure), failure)) return false;
 
         const std::uint64_t seed_enter_stack_write = seeded(seed_index, 0xE066);
         if (!tick(run_enter_stack_write_exception_case("enter_stack_write_pf:" + std::to_string(seed_enter_stack_write), seed_enter_stack_write, failure), failure)) return false;

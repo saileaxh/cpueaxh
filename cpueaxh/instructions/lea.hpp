@@ -64,7 +64,7 @@ uint64_t calculate_lea_address(CPU_CONTEXT* ctx, uint8_t modrm, bool has_sib, ui
             }
         }
         else if (mod == 0 && raw_rm == 5) {
-            if (address_size == 64) {
+            if (ctx->cs.descriptor.long_mode) {
                 addr = next_rip + (uint64_t)(int64_t)(int32_t)disp;
             }
             else {
@@ -138,7 +138,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -199,7 +199,10 @@ DecodedInstruction decode_lea_instruction(CPU_CONTEXT* ctx, uint8_t* code, size_
 
     decode_modrm_lea(ctx, &inst, code, code_size, &offset, has_lock_prefix);
 
-    finalize_rip_relative_address(ctx, &inst, (int)offset);
+    inst.inst_size = (int)offset;
+    if (!cpu_has_exception(ctx) && inst.has_modrm) {
+        inst.mem_address = calculate_lea_address(ctx, inst.modrm, inst.has_sib, inst.sib, inst.displacement, inst.address_size, ctx->rip + (uint64_t)offset);
+    }
     ctx->last_inst_size = (int)offset;
     return inst;
 }

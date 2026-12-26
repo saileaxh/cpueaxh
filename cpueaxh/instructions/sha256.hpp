@@ -136,22 +136,22 @@ static inline DecodedInstruction decode_sha256_instruction(CPU_CONTEXT* ctx, uin
             if (prefix == 0x66) {
                 ctx->operand_size_override = true;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -200,6 +200,10 @@ static inline DecodedInstruction decode_sha256_instruction(CPU_CONTEXT* ctx, uin
 static inline XMMRegister read_sha256_source_operand(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     if (((inst->modrm >> 6) & 0x03) == 0x03) {
         return get_xmm128(ctx, decode_movdq_xmm_rm_index(ctx, inst->modrm));
+    }
+    if ((inst->mem_address & 0x0FULL) != 0ULL) {
+        raise_gp_ctx(ctx, 0);
+        return XMMRegister{};
     }
     return read_xmm_memory(ctx, inst->mem_address);
 }
@@ -403,11 +407,11 @@ static inline void execute_sha1rnds4(CPU_CONTEXT* ctx, uint8_t* code, size_t cod
     ctx->operand_size_override = ctx->address_size_override = false;
     while (offset < code_size) {
         const uint8_t p = code[offset];
-        if (p == 0x66 || p == 0xF2 || p == 0xF3) { has_simd_pfx = true; offset++; }
-        else if (p == 0x67) { ctx->address_size_override = true; offset++; }
+        if (p == 0x66 || p == 0xF2 || p == 0xF3) { has_simd_pfx = true; cpu_clear_rex_prefix(ctx); offset++; }
+        else if (p == 0x67) { ctx->address_size_override = true; cpu_clear_rex_prefix(ctx); offset++; }
         else if (cpu_try_apply_rex_prefix(ctx, p)) { offset++; }
-        else if (p == 0xF0) { has_lock = true; offset++; }
-        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) { offset++; }
+        else if (p == 0xF0) { has_lock = true; cpu_clear_rex_prefix(ctx); offset++; }
+        else if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) { cpu_clear_rex_prefix(ctx); offset++; }
         else break;
     }
     if (has_lock || has_simd_pfx) { raise_ud_ctx(ctx); return; }

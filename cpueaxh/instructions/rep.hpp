@@ -15,7 +15,7 @@ uint8_t decode_rep_prefix(CPU_CONTEXT* ctx, const uint8_t* code, size_t code_siz
         }
         else if (prefix == 0xF2 || prefix == 0xF3) {
             rep_prefix = prefix;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -314,8 +314,12 @@ void execute_rep(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     size_t prefix_len = 0;
     cpu_reset_prefix_state(ctx);
     uint8_t rep_prefix = decode_rep_prefix(ctx, code, code_size, &prefix_len);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     if (rep_prefix != 0xF2 && rep_prefix != 0xF3) {
         raise_ud_ctx(ctx);
+        return;
     }
 
     if (prefix_len >= code_size) {
@@ -326,9 +330,13 @@ void execute_rep(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     uint8_t opcode = code[prefix_len];
     if (!is_rep_string_opcode(opcode)) {
         raise_ud_ctx(ctx);
+        return;
     }
 
     DecodedInstruction inst = decode_rep_target(ctx, opcode, code, code_size);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     uint64_t count = get_rep_count(ctx, inst.address_size);
     if (count == 0) {
         return;

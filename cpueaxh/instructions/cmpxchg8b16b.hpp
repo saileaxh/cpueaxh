@@ -39,7 +39,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -91,22 +91,22 @@ DecodedInstruction decode_cmpxchg8b16b_instruction(CPU_CONTEXT* ctx, uint8_t* co
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -136,34 +136,47 @@ return inst;
     }
 
     decode_modrm_cmpxchg8b16b(ctx, &inst, code, code_size, &offset);
-
-    if (inst.operand_size == 128 && (inst.mem_address & 0x0FULL) != 0) {
-        raise_gp_ctx(ctx, 0);
-return inst;
+    if (cpu_has_exception(ctx)) {
+        return inst;
     }
-    if (inst.operand_size == 128 && !cpu_has_cmpxchg16b_feature()) {
-        raise_gp_ctx(ctx, 0);
-return inst;
-    }
-
-    (void)has_lock_prefix;
 
     inst.inst_size = (int)offset;
     finalize_rip_relative_address(ctx, &inst, (int)offset);
     ctx->last_inst_size = (int)offset;
+
+    if (inst.operand_size == 128 && !cpu_has_cmpxchg16b_feature()) {
+        raise_ud_ctx(ctx);
+        return inst;
+    }
+    if (inst.operand_size == 128 && (inst.mem_address & 0x0FULL) != 0) {
+        raise_gp_ctx(ctx, 0);
+        return inst;
+    }
+
+    (void)has_lock_prefix;
     return inst;
 }
 
 void execute_cmpxchg8b_memory(CPU_CONTEXT* ctx, uint64_t mem_address) {
     uint64_t destination = read_memory_qword(ctx, mem_address);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     uint64_t compare_value = ((uint64_t)get_reg32(ctx, REG_RDX) << 32) | (uint64_t)get_reg32(ctx, REG_RAX);
 
     if (destination == compare_value) {
         uint64_t source_value = ((uint64_t)get_reg32(ctx, REG_RCX) << 32) | (uint64_t)get_reg32(ctx, REG_RBX);
         write_memory_qword(ctx, mem_address, source_value);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         set_flag(ctx, RFLAGS_ZF, true);
     }
     else {
+        write_memory_qword(ctx, mem_address, destination);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         set_reg32(ctx, REG_RAX, (uint32_t)destination);
         set_reg32(ctx, REG_RDX, (uint32_t)(destination >> 32));
         set_flag(ctx, RFLAGS_ZF, false);
@@ -172,6 +185,9 @@ void execute_cmpxchg8b_memory(CPU_CONTEXT* ctx, uint64_t mem_address) {
 
 void execute_cmpxchg16b_memory(CPU_CONTEXT* ctx, uint64_t mem_address) {
     XMMRegister destination = read_xmm_memory(ctx, mem_address);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
     uint64_t compare_low = get_reg64(ctx, REG_RAX);
     uint64_t compare_high = get_reg64(ctx, REG_RDX);
 
@@ -180,9 +196,16 @@ void execute_cmpxchg16b_memory(CPU_CONTEXT* ctx, uint64_t mem_address) {
         source.low = get_reg64(ctx, REG_RBX);
         source.high = get_reg64(ctx, REG_RCX);
         write_xmm_memory(ctx, mem_address, source);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         set_flag(ctx, RFLAGS_ZF, true);
     }
     else {
+        write_xmm_memory(ctx, mem_address, destination);
+        if (cpu_has_exception(ctx)) {
+            return;
+        }
         set_reg64(ctx, REG_RAX, destination.low);
         set_reg64(ctx, REG_RDX, destination.high);
         set_flag(ctx, RFLAGS_ZF, false);

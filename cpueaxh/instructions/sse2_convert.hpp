@@ -37,7 +37,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -97,28 +97,33 @@ DecodedInstruction decode_sse2_convert_instruction(CPU_CONTEXT* ctx, uint8_t* co
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3) {
-            if (*mandatory_prefix == 0 || *mandatory_prefix == prefix) {
-                *mandatory_prefix = prefix;
+            if (prefix == 0xF2 || prefix == 0xF3) {
+                if (*mandatory_prefix == 0 || *mandatory_prefix == 0x66 || *mandatory_prefix == prefix) {
+                    *mandatory_prefix = prefix;
+                }
+                else {
+                    has_unsupported_simd_prefix = true;
+                }
             }
-            else {
-                has_unsupported_simd_prefix = true;
+            else if (*mandatory_prefix == 0) {
+                *mandatory_prefix = 0x66;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -249,10 +254,77 @@ uint64_t sse2_convert_read_low64_source(CPU_CONTEXT* ctx, const DecodedInstructi
     return read_memory_qword(ctx, inst->mem_address);
 }
 
+inline uint32_t sse2_convert_double_bits_to_float_bits_mxcsr(uint64_t bits, uint32_t mxcsr) {
+    const uint32_t sign = (uint32_t)((bits >> 63) & 1ULL);
+    const uint32_t sign32 = sign << 31;
+    const int exp64 = (int)((bits >> 52) & 0x7FFu);
+    const uint64_t frac64 = bits & 0x000FFFFFFFFFFFFFULL;
+    const uint32_t rc = (mxcsr >> 13) & 3u;
+
+    if (exp64 == 0x7FF) {
+        if (frac64 == 0) return sign32 | 0x7F800000u;
+        uint32_t qnan = (uint32_t)(frac64 >> 29) | 0x00400000u;
+        return sign32 | 0x7F800000u | qnan;
+    }
+    if (exp64 == 0 && frac64 == 0) {
+        return sign32;
+    }
+
+    auto round_inc = [&](bool is_odd, uint64_t rem, uint64_t half) -> bool {
+        if (rem == 0) return false;
+        if (rc == 0u) return rem > half || (rem == half && is_odd);
+        if (rc == 1u) return sign != 0u;
+        if (rc == 2u) return sign == 0u;
+        return false;
+    };
+
+    const int exp32 = exp64 - 1023 + 127;
+    if (exp32 >= 255) {
+        const bool to_max = (rc == 3u) || (rc == 1u && sign == 0u) || (rc == 2u && sign != 0u);
+        return sign32 | (to_max ? 0x7F7FFFFFu : 0x7F800000u);
+    }
+    if (exp32 <= 0) {
+        const int shift = 1 - exp32;
+        if (shift > 24) {
+            const bool to_min = (rc == 1u && sign != 0u) || (rc == 2u && sign == 0u);
+            return sign32 | (to_min ? 1u : 0u);
+        }
+        const uint64_t sig64 = 0x0010000000000000ULL | frac64;
+        const int rshift = 29 + shift;
+        uint32_t frac32 = (uint32_t)(sig64 >> rshift);
+        const uint64_t rem = sig64 & ((1ULL << rshift) - 1ULL);
+        const uint64_t half = 1ULL << (rshift - 1);
+        if (round_inc((frac32 & 1u) != 0u, rem, half)) {
+            frac32++;
+        }
+        return sign32 | frac32;
+    }
+
+    uint32_t frac32 = (uint32_t)(frac64 >> 29);
+    const uint64_t rem = frac64 & ((1ULL << 29) - 1ULL);
+    const uint64_t half = 1ULL << 28;
+    if (round_inc((frac32 & 1u) != 0u, rem, half)) {
+        frac32++;
+        if (frac32 == 0x00800000u) {
+            frac32 = 0;
+            if (exp32 + 1 >= 255) {
+                const bool to_max = (rc == 3u) || (rc == 1u && sign == 0u) || (rc == 2u && sign != 0u);
+                return sign32 | (to_max ? 0x7F7FFFFFu : 0x7F800000u);
+            }
+            return sign32 | ((uint32_t)(exp32 + 1) << 23);
+        }
+    }
+    return sign32 | ((uint32_t)exp32 << 23) | frac32;
+}
+
 XMMRegister sse2_convert_read_xmm_source(CPU_CONTEXT* ctx, const DecodedInstruction* inst) {
     uint8_t mod = (inst->modrm >> 6) & 0x03;
     if (mod == 3) {
         return get_xmm128(ctx, decode_sse2_convert_xmm_rm_index(ctx, inst->modrm));
+    }
+    if ((inst->mem_address & 0x0FULL) != 0ULL) {
+        raise_gp_ctx(ctx, 0);
+        return XMMRegister{};
     }
     return read_xmm_memory(ctx, inst->mem_address);
 }
@@ -336,6 +408,7 @@ bool sse2_convert_round_fp_to_integer(double source, int dest_bits, bool truncat
 }
 
 inline void execute_sse2_convert_with_decoded(CPU_CONTEXT* ctx, const DecodedInstruction* inst_ptr) {
+    CpuMxcsrRoundingGuard mxcsr_guard(ctx);
     const DecodedInstruction& inst = *inst_ptr;
     const uint8_t mandatory_prefix = inst.mandatory_prefix;
     int dest = decode_sse2_convert_xmm_reg_index(ctx, inst.modrm);
@@ -353,9 +426,10 @@ inline void execute_sse2_convert_with_decoded(CPU_CONTEXT* ctx, const DecodedIns
         }
 
         XMMRegister source = sse2_convert_read_xmm_source(ctx, &inst);
+        if (cpu_has_exception(ctx)) return;
         XMMRegister result = {};
-        sse2_convert_set_ps_lane_bits(&result, 0, sse2_convert_float_to_bits((float)sse2_convert_bits_to_double(source.low)));
-        sse2_convert_set_ps_lane_bits(&result, 1, sse2_convert_float_to_bits((float)sse2_convert_bits_to_double(source.high)));
+        sse2_convert_set_ps_lane_bits(&result, 0, sse2_convert_double_bits_to_float_bits_mxcsr(source.low, ctx->mxcsr));
+        sse2_convert_set_ps_lane_bits(&result, 1, sse2_convert_double_bits_to_float_bits_mxcsr(source.high, ctx->mxcsr));
         set_xmm128(ctx, dest, result);
         return;
     }

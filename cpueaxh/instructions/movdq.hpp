@@ -32,7 +32,7 @@ int decode_movdq_mm_rm_index(uint8_t modrm) {
     return modrm & 0x07;
 }
 
-void decode_modrm_movdq(CPU_CONTEXT* ctx, DecodedInstruction* inst, uint8_t* code, size_t code_size, size_t* offset, bool has_lock_prefix) {
+void decode_modrm_movdq(CPU_CONTEXT* ctx, DecodedInstruction* inst, uint8_t* code, size_t code_size, size_t* offset, bool has_lock_prefix, int disp8_scale = 1) {
     if (*offset >= code_size) {
         raise_gp_ctx(ctx, 0);
 return;
@@ -53,7 +53,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -78,7 +78,7 @@ return;
         }
 
         if (inst->disp_size == 1) {
-            inst->displacement = (int8_t)inst->displacement;
+            inst->displacement = (int32_t)((int8_t)inst->displacement) * disp8_scale;
         }
         else if (inst->disp_size == 2) {
             inst->displacement = (int16_t)inst->displacement;
@@ -113,28 +113,33 @@ DecodedInstruction decode_movdq_instruction(CPU_CONTEXT* ctx, uint8_t* code, siz
     while (offset < code_size) {
         uint8_t prefix = code[offset];
         if (prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3) {
-            if (*mandatory_prefix == 0 || *mandatory_prefix == prefix) {
-                *mandatory_prefix = prefix;
+            if (prefix == 0xF2 || prefix == 0xF3) {
+                if (*mandatory_prefix == 0 || *mandatory_prefix == 0x66 || *mandatory_prefix == prefix) {
+                    *mandatory_prefix = prefix;
+                }
+                else {
+                    has_unsupported_simd_prefix = true;
+                }
             }
-            else {
-                has_unsupported_simd_prefix = true;
+            else if (*mandatory_prefix == 0) {
+                *mandatory_prefix = 0x66;
             }
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
@@ -296,6 +301,7 @@ inline void execute_movdq_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructio
     if (mandatory_prefix == 0xF2 && inst.opcode == 0xD6) {
         if (((inst.modrm >> 6) & 0x03) != 3) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         int dest = decode_movdq_mm_reg_index(inst.modrm);
@@ -307,6 +313,7 @@ inline void execute_movdq_with_decoded(CPU_CONTEXT* ctx, const DecodedInstructio
     if (mandatory_prefix == 0xF3 && inst.opcode == 0xD6) {
         if (((inst.modrm >> 6) & 0x03) != 3) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         int dest = decode_movdq_xmm_reg_index(ctx, inst.modrm);
@@ -330,9 +337,14 @@ inline void execute_movdq_fast(CPU_CONTEXT* ctx, const DecodedInst* dec) {
 void execute_movdq(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     uint8_t mandatory_prefix = 0;
     DecodedInstruction inst = decode_movdq_instruction(ctx, code, code_size, &mandatory_prefix);
+    if (cpu_has_exception(ctx)) {
+        return;
+    }
 
     if (mandatory_prefix == 0x00 && inst.opcode == 0x6E) {
-        set_mm64(ctx, decode_movdq_mm_reg_index(inst.modrm), read_movdq_gpr_or_mem(ctx, &inst, ctx->rex_w ? 64 : 32));
+        uint64_t value = read_movdq_gpr_or_mem(ctx, &inst, ctx->rex_w ? 64 : 32);
+        if (cpu_has_exception(ctx)) return;
+        set_mm64(ctx, decode_movdq_mm_reg_index(inst.modrm), value);
         return;
     }
 
@@ -344,6 +356,7 @@ void execute_movdq(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (mandatory_prefix == 0x66 && inst.opcode == 0x6E) {
         XMMRegister result = {};
         result.low = read_movdq_gpr_or_mem(ctx, &inst, ctx->rex_w ? 64 : 32);
+        if (cpu_has_exception(ctx)) return;
         result.high = 0;
         set_xmm128(ctx, decode_movdq_xmm_reg_index(ctx, inst.modrm), result);
         return;
@@ -358,6 +371,7 @@ void execute_movdq(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (mandatory_prefix == 0xF3 && inst.opcode == 0x7E) {
         XMMRegister result = {};
         result.low = read_movdq_xmm_low_or_mem64(ctx, &inst);
+        if (cpu_has_exception(ctx)) return;
         result.high = 0;
         set_xmm128(ctx, decode_movdq_xmm_reg_index(ctx, inst.modrm), result);
         return;
@@ -372,6 +386,7 @@ void execute_movdq(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (mandatory_prefix == 0xF2 && inst.opcode == 0xD6) {
         if (((inst.modrm >> 6) & 0x03) != 3) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         int dest = decode_movdq_mm_reg_index(inst.modrm);
@@ -383,6 +398,7 @@ void execute_movdq(CPU_CONTEXT* ctx, uint8_t* code, size_t code_size) {
     if (mandatory_prefix == 0xF3 && inst.opcode == 0xD6) {
         if (((inst.modrm >> 6) & 0x03) != 3) {
             raise_ud_ctx(ctx);
+            return;
         }
 
         int dest = decode_movdq_xmm_reg_index(ctx, inst.modrm);

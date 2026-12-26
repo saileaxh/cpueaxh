@@ -122,10 +122,21 @@ void xadd_rm_reg(CPU_CONTEXT* ctx, uint8_t modrm, uint64_t mem_addr, int operand
     if (cpu_has_exception(ctx)) {
         return;
     }
+    const uint64_t saved_rflags = ctx->rflags;
     uint64_t result = xadd_compute_result(ctx, operand_size, dst_value, src_value);
 
-    write_xadd_reg_operand(ctx, reg_index, operand_size, dst_value);
+    if (((modrm >> 6) & 0x03) == 3) {
+        write_xadd_reg_operand(ctx, reg_index, operand_size, dst_value);
+        write_xadd_rm_operand(ctx, modrm, mem_addr, operand_size, result);
+        return;
+    }
+
     write_xadd_rm_operand(ctx, modrm, mem_addr, operand_size, result);
+    if (cpu_has_exception(ctx)) {
+        ctx->rflags = saved_rflags;
+        return;
+    }
+    write_xadd_reg_operand(ctx, reg_index, operand_size, dst_value);
 }
 
 void decode_modrm_xadd(CPU_CONTEXT* ctx, DecodedInstruction* inst, uint8_t* code, size_t code_size, size_t* offset, bool has_lock_prefix) {
@@ -148,7 +159,7 @@ return;
         inst->sib = code[(*offset)++];
     }
 
-    if (mod == 0 && rm == 5) {
+    if (mod == 0 && ((inst->address_size == 16 && rm == 6) || (inst->address_size != 16 && rm == 5))) {
         inst->disp_size = (inst->address_size == 16) ? 2 : 4;
     }
     else if (mod == 0 && inst->has_sib && (inst->sib & 0x07) == 5) {
@@ -204,22 +215,22 @@ DecodedInstruction decode_xadd_instruction(CPU_CONTEXT* ctx, uint8_t* code, size
         uint8_t prefix = code[offset];
         if (prefix == 0x66) {
             ctx->operand_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x67) {
             ctx->address_size_override = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (cpu_try_apply_rex_prefix(ctx, prefix)) {
             offset++;
         }
         else if (prefix == 0xF0) {
             has_lock_prefix = true;
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else if (prefix == 0x26 || prefix == 0x2E || prefix == 0x36 || prefix == 0x3E ||
                  prefix == 0x64 || prefix == 0x65 || prefix == 0xF2 || prefix == 0xF3) {
-            offset++;
+            cpu_clear_rex_prefix(ctx); offset++;
         }
         else {
             break;
